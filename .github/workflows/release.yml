@@ -5,13 +5,88 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      bump:
+        description: SemVer bump to apply (auto infers from Conventional Commits)
+        required: true
+        type: choice
+        options:
+          - auto
+          - patch
+          - minor
+          - major
+        default: auto
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    name: Prepare release tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+    steps:
+      - name: Use pushed tag
+        id: tag_push
+        if: github.event_name == 'push'
+        run: |
+          echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: github.event_name == 'workflow_dispatch'
+
+      - uses: Swatinem/rust-cache@v2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          key: prepare
+
+      - name: Bump version, commit, tag, and push
+        id: bump
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          BUMP: ${{ inputs.bump }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 scripts/bump-version.py "${BUMP}"
+          VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          TAG="v${VER}"
+          git add Cargo.toml Cargo.lock CHANGELOG.md
+          git commit -m "chore(release): ${TAG}"
+          git tag -a "${TAG}" -m "${TAG}"
+          SHA="$(git rev-parse HEAD)"
+          git push origin "HEAD:refs/heads/main" "refs/tags/${TAG}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve release outputs
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ steps.bump.outputs.tag }}" >> "$GITHUB_OUTPUT"
+            echo "sha=${{ steps.bump.outputs.sha }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${{ steps.tag_push.outputs.tag }}" >> "$GITHUB_OUTPUT"
+            echo "sha=${{ steps.tag_push.outputs.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.name }}
+    needs: prepare
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.os != 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -28,6 +103,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -38,6 +115,8 @@ jobs:
           key: ${{ matrix.name }}
 
       - name: Build and package release binaries
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           BIN_NAME="flow"
           OUT_DIR="dist"
@@ -45,7 +124,7 @@ jobs:
           for TARGET in ${{ matrix.targets }}; do
             echo "::group::Building ${TARGET}"
             cargo build --release --locked --target "${TARGET}"
-            ASSET_NAME="flow-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
+            ASSET_NAME="flow-${RELEASE_TAG}-${TARGET}.tar.gz"
             tar -czf "${OUT_DIR}/${ASSET_NAME}" -C "target/${TARGET}/release" "${BIN_NAME}"
             shasum -a 256 "${OUT_DIR}/${ASSET_NAME}" > "${OUT_DIR}/${ASSET_NAME}.sha256"
             echo "::endgroup::"
@@ -58,8 +137,8 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build]
+    if: startsWith(needs.prepare.outputs.tag, 'v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -70,5 +149,6 @@ jobs:
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
           generate_release_notes: true
           files: dist/*
