@@ -84,6 +84,12 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.2.2] (2026-12-23)
+
+* 3a8aa12 ci(release): support manual SemVer bump via workflow_dispatch
+* be336c4 fix: persist effective max turns in run parameters (#1)
+
+
 ## [1.0.4] (2026-12-23)
 
 * 6145f51 feat(engine): add live tool-loop circuit breaker, turn cap abort, and pidev kill_on_drop
