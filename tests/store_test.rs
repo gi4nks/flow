@@ -346,3 +346,142 @@ fn store_list_runs_with_summaries_matches_single_run_and_handles_empty() {
         .phase_summary
         .contains("t=pack:12ms,llm:340ms,verify:90ms"));
 }
+
+#[test]
+fn store_queue_fifo_cancel_link_and_interrupted_recovery() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("queue.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let id1 = store
+        .enqueue_job("/repo/a", r#"["plan","first"]"#)
+        .expect("enqueue 1");
+    let id2 = store
+        .enqueue_job("/repo/b", r#"["fix","second"]"#)
+        .expect("enqueue 2");
+    let id3 = store
+        .enqueue_job("/repo/a", r#"["step"]"#)
+        .expect("enqueue 3");
+    assert!(id1 < id2 && id2 < id3);
+
+    // FIFO returns oldest pending job first.
+    let next = store.next_pending_job().expect("next").expect("exists");
+    assert_eq!(next.id, id1);
+    assert_eq!(next.repo_path, "/repo/a");
+    assert_eq!(next.args_json, r#"["plan","first"]"#);
+    assert_eq!(next.status, "pending");
+
+    // Cancel pending job 2; cannot cancel non-pending later.
+    assert!(store.cancel_queue_job(id2).expect("cancel id2"));
+    assert!(!store.cancel_queue_job(id2).expect("cancel id2 twice"));
+    let job2 = store.get_queue_job(id2).expect("get id2").expect("exists");
+    assert_eq!(job2.status, "cancelled");
+    assert!(job2.finished_at.is_some());
+
+    // Mark job 1 running, link a run, then verify stale running recovery.
+    store
+        .mark_queue_job_running(id1, "/tmp/queue-logs/1.log")
+        .expect("mark running");
+    assert!(!store.cancel_queue_job(id1).expect("cannot cancel running"));
+    let run = store
+        .create_run("a", "/repo/a", Some("first"), "plan", "running")
+        .expect("create run");
+    store.link_queue_job_run(id1, &run.id).expect("link run");
+
+    let job1 = store.get_queue_job(id1).expect("get id1").expect("exists");
+    assert_eq!(job1.status, "running");
+    assert_eq!(job1.log_path.as_deref(), Some("/tmp/queue-logs/1.log"));
+    assert_eq!(job1.run_id.as_deref(), Some(run.id.as_str()));
+    assert!(job1.started_at.is_some());
+
+    // Next pending skips running (id1) and cancelled (id2).
+    let next = store.next_pending_job().expect("next").expect("exists");
+    assert_eq!(next.id, id3);
+
+    // Recover stale running jobs -> interrupted.
+    let recovered = store
+        .mark_running_queue_interrupted()
+        .expect("recover running");
+    assert_eq!(recovered, 1);
+    let job1_after = store.get_queue_job(id1).expect("get id1").expect("exists");
+    assert_eq!(job1_after.status, "interrupted");
+    assert!(job1_after.finished_at.is_some());
+
+    // Finish job 3 with error.
+    store
+        .mark_queue_job_running(id3, "/tmp/queue-logs/3.log")
+        .expect("run id3");
+    store
+        .finish_queue_job(id3, "failed", Some("exit code 1"))
+        .expect("finish id3");
+    let job3 = store.get_queue_job(id3).expect("get id3").expect("exists");
+    assert_eq!(job3.status, "failed");
+    assert_eq!(job3.last_error.as_deref(), Some("exit code 1"));
+    assert!(job3.finished_at.is_some());
+
+    assert!(store.next_pending_job().expect("none left").is_none());
+    let jobs = store.list_queue_jobs(10).expect("list");
+    assert_eq!(jobs.len(), 3);
+    assert_eq!(jobs[0].id, id3);
+    assert_eq!(jobs[1].id, id2);
+    assert_eq!(jobs[2].id, id1);
+}
+
+#[test]
+fn store_v2_to_v3_migration_creates_queue_table() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("v2.db");
+    {
+        let conn = Connection::open(&db_path).expect("open v2");
+        conn.execute_batch(
+            "CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                goal TEXT,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE phases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                exit_code INTEGER,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                repair_iterations INTEGER NOT NULL DEFAULT 0,
+                pack_ms INTEGER NOT NULL DEFAULT 0,
+                llm_ttft_ms INTEGER NOT NULL DEFAULT 0,
+                llm_total_ms INTEGER NOT NULL DEFAULT 0,
+                tools_ms INTEGER NOT NULL DEFAULT 0,
+                verify_ms INTEGER NOT NULL DEFAULT 0,
+                git_ms INTEGER NOT NULL DEFAULT 0,
+                human_wait_ms INTEGER NOT NULL DEFAULT 0
+            );
+            PRAGMA user_version = 2;",
+        )
+        .expect("seed v2");
+    }
+
+    let store = RunStore::open(&db_path).expect("migrate v2->v3");
+    let id = store
+        .enqueue_job("/repo/migrated", r#"["queue"]"#)
+        .expect("enqueue after migration");
+    assert!(id > 0);
+    drop(store);
+
+    let conn = Connection::open(&db_path).expect("inspect db");
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("user_version");
+    assert_eq!(version, SCHEMA_VERSION);
+    assert_eq!(SCHEMA_VERSION, 3);
+}

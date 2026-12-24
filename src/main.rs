@@ -183,6 +183,39 @@ pub enum Commands {
         #[command(subcommand)]
         action: BenchmarkAction,
     },
+    /// Enqueue a flow command into the persistent FIFO queue
+    Enqueue {
+        /// Raw arguments to pass to `flow` (use `--` before flags)
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<String>,
+    },
+    /// Inspect, run, or cancel jobs in the persistent FIFO queue
+    Queue {
+        #[command(subcommand)]
+        action: Option<QueueAction>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum QueueAction {
+    /// Run queued jobs strictly FIFO
+    Run {
+        /// Keep polling for newly enqueued jobs
+        #[arg(long)]
+        watch: bool,
+        /// Stop running further jobs for a repo after it fails
+        #[arg(long = "stop-on-fail")]
+        stop_on_fail: bool,
+    },
+    /// Cancel a pending queued job by ID
+    Cancel {
+        /// Job ID to cancel
+        id: i64,
+    },
 }
 
 #[tokio::main]
@@ -236,6 +269,20 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
         Some(Commands::Benchmark { action }) => {
             cli::benchmark::run(global_path.as_deref(), &cwd, action)
         }
+        Some(Commands::Enqueue { args }) => {
+            cli::queue::enqueue(global_path.as_deref(), &cwd, &args)?;
+            Ok(())
+        }
+        Some(Commands::Queue { action }) => match action {
+            None => cli::queue::list(global_path.as_deref(), &cwd),
+            Some(QueueAction::Run {
+                watch,
+                stop_on_fail,
+            }) => cli::queue::run_queue(global_path.as_deref(), &cwd, watch, stop_on_fail),
+            Some(QueueAction::Cancel { id }) => {
+                cli::queue::cancel(global_path.as_deref(), &cwd, id)
+            }
+        },
         Some(Commands::Analyze {
             query,
             out,
@@ -352,7 +399,7 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Commands};
+    use super::{Cli, Commands, QueueAction};
 
     #[test]
     fn cli_parses_top_level_profile_override() {
@@ -392,6 +439,70 @@ mod tests {
                 max_steps: Some(5),
                 dry_run: true,
                 ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_parses_enqueue_raw_args_and_queue_subcommands() {
+        let enq = Cli::try_parse_from([
+            "flow",
+            "enqueue",
+            "--",
+            "--resume",
+            "--max-steps",
+            "3",
+            "--profile",
+            "agy",
+            "ship feature",
+        ])
+        .unwrap();
+        match enq.command {
+            Some(Commands::Enqueue { args }) => {
+                assert_eq!(
+                    args,
+                    vec![
+                        "--resume",
+                        "--max-steps",
+                        "3",
+                        "--profile",
+                        "agy",
+                        "ship feature"
+                    ]
+                );
+            }
+            other => panic!("expected Enqueue, got {other:?}"),
+        }
+
+        let enq_help = Cli::try_parse_from(["flow", "enqueue", "--", "--help"]).unwrap();
+        match enq_help.command {
+            Some(Commands::Enqueue { args }) => assert_eq!(args, vec!["--help"]),
+            other => panic!("expected Enqueue, got {other:?}"),
+        }
+
+        let q_list = Cli::try_parse_from(["flow", "queue"]).unwrap();
+        assert!(matches!(
+            q_list.command,
+            Some(Commands::Queue { action: None })
+        ));
+
+        let q_cancel = Cli::try_parse_from(["flow", "queue", "cancel", "7"]).unwrap();
+        assert!(matches!(
+            q_cancel.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Cancel { id: 7 })
+            })
+        ));
+
+        let q_run =
+            Cli::try_parse_from(["flow", "queue", "run", "--watch", "--stop-on-fail"]).unwrap();
+        assert!(matches!(
+            q_run.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Run {
+                    watch: true,
+                    stop_on_fail: true
+                })
             })
         ));
     }

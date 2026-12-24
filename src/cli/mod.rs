@@ -6,6 +6,7 @@ pub mod context;
 pub mod craft;
 pub mod history;
 pub mod loop_cmd;
+pub mod queue;
 
 use std::path::Path;
 
@@ -79,6 +80,11 @@ pub async fn execute_workflow_with_bump(
         .map(|r| r.id);
 
     if let (Some(s), Some(id)) = (store.as_ref(), run_id.as_deref()) {
+        if let Ok(raw_job_id) = std::env::var(queue::FLOW_QUEUE_JOB_ID_ENV) {
+            if let Ok(job_id) = raw_job_id.trim().parse::<i64>() {
+                let _ = s.link_queue_job_run(job_id, id);
+            }
+        }
         let provider = provider_for_phase(resolved, PhaseKind::Step);
         let run_params = RunParams {
             temperature: provider.map(|p| p.temperature),

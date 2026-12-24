@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::error::FlowError;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
-pub const SCHEMA_VERSION: i32 = 2;
+pub const SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunRecord {
@@ -54,6 +54,20 @@ pub struct ArtifactRecord {
     pub kind: String,
     pub url_or_path: String,
     pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QueueJob {
+    pub id: i64,
+    pub repo_path: String,
+    pub args_json: String,
+    pub status: String,
+    pub log_path: Option<String>,
+    pub run_id: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -798,6 +812,150 @@ impl RunStore {
             .map_err(map_sql)?;
         Ok(changed)
     }
+
+    pub fn enqueue_job(&self, repo_path: &str, args_json: &str) -> Result<i64, FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "INSERT INTO queue (repo_path, args_json, status, created_at)
+             VALUES (?1, ?2, 'pending', ?3)",
+            params![repo_path, args_json, now],
+        )
+        .map_err(map_sql)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_queue_jobs(&self, limit: usize) -> Result<Vec<QueueJob>, FlowError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, repo_path, args_json, status, log_path, run_id,
+                        created_at, started_at, finished_at, last_error
+                 FROM queue ORDER BY id DESC LIMIT ?1",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![limit as i64], row_to_queue_job)
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sql)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_queue_job(&self, id: i64) -> Result<Option<QueueJob>, FlowError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, repo_path, args_json, status, log_path, run_id,
+                        created_at, started_at, finished_at, last_error
+                 FROM queue WHERE id = ?1",
+            )
+            .map_err(map_sql)?;
+        let mut rows = stmt.query(params![id]).map_err(map_sql)?;
+        if let Some(row) = rows.next().map_err(map_sql)? {
+            Ok(Some(row_to_queue_job(row).map_err(map_sql)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn cancel_queue_job(&self, id: i64) -> Result<bool, FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE queue SET status = 'cancelled', finished_at = ?1
+                 WHERE id = ?2 AND status = 'pending'",
+                params![now, id],
+            )
+            .map_err(map_sql)?;
+        Ok(changed > 0)
+    }
+
+    pub fn next_pending_job(&self) -> Result<Option<QueueJob>, FlowError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, repo_path, args_json, status, log_path, run_id,
+                        created_at, started_at, finished_at, last_error
+                 FROM queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1",
+            )
+            .map_err(map_sql)?;
+        let mut rows = stmt.query([]).map_err(map_sql)?;
+        if let Some(row) = rows.next().map_err(map_sql)? {
+            Ok(Some(row_to_queue_job(row).map_err(map_sql)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn mark_queue_job_running(&self, id: i64, log_path: &str) -> Result<(), FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE queue SET status = 'running', log_path = ?1, started_at = ?2
+             WHERE id = ?3 AND status = 'pending'",
+            params![log_path, now, id],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn finish_queue_job(
+        &self,
+        id: i64,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<(), FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE queue SET status = ?1, finished_at = ?2, last_error = ?3 WHERE id = ?4",
+            params![status, now, last_error, id],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn mark_running_queue_interrupted(&self) -> Result<usize, FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE queue SET status = 'interrupted', finished_at = ?1
+                 WHERE status = 'running'",
+                params![now],
+            )
+            .map_err(map_sql)?;
+        Ok(changed)
+    }
+
+    pub fn link_queue_job_run(&self, id: i64, run_id: &str) -> Result<(), FlowError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE queue SET run_id = ?1 WHERE id = ?2",
+            params![run_id, id],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+}
+
+fn row_to_queue_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueJob> {
+    Ok(QueueJob {
+        id: row.get(0)?,
+        repo_path: row.get(1)?,
+        args_json: row.get(2)?,
+        status: row.get(3)?,
+        log_path: row.get(4)?,
+        run_id: row.get(5)?,
+        created_at: row.get(6)?,
+        started_at: row.get(7)?,
+        finished_at: row.get(8)?,
+        last_error: row.get(9)?,
+    })
 }
 
 fn format_phase_count(name: &str, total: i64, ok: i64) -> String {
