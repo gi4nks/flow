@@ -359,7 +359,7 @@ pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
 
 /// Read chunks from `reader` immediately flushing raw bytes to `parent` and
 /// ANSI-stripped bytes to the mutex-serialized `log`.
-pub fn tee_stream_shared<R: Read, P: Write, L: Write>(
+pub fn tee_stream<R: Read, P: Write, L: Write>(
     mut reader: R,
     parent: &mut P,
     log: &Arc<Mutex<L>>,
@@ -386,15 +386,6 @@ pub fn tee_stream_shared<R: Read, P: Write, L: Write>(
         log.flush().map_err(FlowError::Io)?;
     }
     Ok(())
-}
-
-/// Temporary shim delegating to [`tee_stream_shared`].
-pub fn tee_stream<R: Read, P: Write, L: Write>(
-    reader: R,
-    parent: &mut P,
-    log: &mut L,
-) -> Result<(), FlowError> {
-    tee_stream_shared(reader, parent, &Arc::new(Mutex::new(log)))
 }
 
 fn short_command(cmd: &str) -> String {
@@ -475,11 +466,11 @@ pub fn execute_job(
                 let stderr_log = shared_log.clone();
 
                 let stdout_thread = std::thread::spawn(move || {
-                    tee_stream_shared(child_stdout, &mut io::stdout(), &stdout_log)
+                    tee_stream(child_stdout, &mut io::stdout(), &stdout_log)
                 });
                 std::thread::sleep(Duration::from_millis(5));
                 let stderr_thread = std::thread::spawn(move || {
-                    tee_stream_shared(child_stderr, &mut io::stderr(), &stderr_log)
+                    tee_stream(child_stderr, &mut io::stderr(), &stderr_log)
                 });
 
                 let status = child.wait();
@@ -713,16 +704,16 @@ mod tests {
         let stderr_payload = b"\x1b[1;31mstderr\x1b[0m \x1b]0;title\x07oops\n";
 
         let mut parent_out = Vec::new();
-        let mut log_out = Vec::new();
-        tee_stream(&stdout_payload[..], &mut parent_out, &mut log_out).unwrap();
+        let log_out = Arc::new(Mutex::new(Vec::new()));
+        tee_stream(&stdout_payload[..], &mut parent_out, &log_out).unwrap();
         assert_eq!(parent_out, stdout_payload);
-        assert_eq!(log_out, b"stdout caf\xc3\xa9\n");
+        assert_eq!(log_out.lock().unwrap().as_slice(), b"stdout caf\xc3\xa9\n");
 
         let mut parent_err = Vec::new();
-        let mut log_err = Vec::new();
-        tee_stream(&stderr_payload[..], &mut parent_err, &mut log_err).unwrap();
+        let log_err = Arc::new(Mutex::new(Vec::new()));
+        tee_stream(&stderr_payload[..], &mut parent_err, &log_err).unwrap();
         assert_eq!(parent_err, stderr_payload);
-        assert_eq!(log_err, b"stderr oops\n");
+        assert_eq!(log_err.lock().unwrap().as_slice(), b"stderr oops\n");
     }
 
     /// Yields at most `chunk_size` bytes per read so each write to the shared log
@@ -744,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn tee_stream_shared_serializes_concurrent_stdout_and_stderr_log_writes() {
+    fn tee_stream_serializes_concurrent_stdout_and_stderr_log_writes() {
         let line_len = "\x1b[1;36mstdout-line-0000\x1b[0m\n".len();
         assert_eq!(line_len, "\x1b[1;31mstderr-line-0000\x1b[0m\n".len());
 
@@ -776,12 +767,12 @@ mod tests {
 
         let stdout_thread = std::thread::spawn(move || {
             let mut parent = Vec::new();
-            tee_stream_shared(stdout_reader, &mut parent, &stdout_log).unwrap();
+            tee_stream(stdout_reader, &mut parent, &stdout_log).unwrap();
             parent
         });
         let stderr_thread = std::thread::spawn(move || {
             let mut parent = Vec::new();
-            tee_stream_shared(stderr_reader, &mut parent, &stderr_log).unwrap();
+            tee_stream(stderr_reader, &mut parent, &stderr_log).unwrap();
             parent
         });
 
