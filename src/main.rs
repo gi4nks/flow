@@ -222,6 +222,9 @@ pub enum QueueAction {
         /// Write output only to the job log file (no terminal mirroring)
         #[arg(long)]
         quiet: bool,
+        /// Kill a job after this many seconds (0 = no timeout)
+        #[arg(long = "job-timeout", value_name = "SECONDS", default_value_t = 0)]
+        job_timeout: u64,
     },
     /// List queued jobs (optionally filtered)
     List {
@@ -336,13 +339,22 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
                 watch,
                 stop_on_fail,
                 quiet,
-            }) => cli::queue::run_queue_with_options(
-                global_path.as_deref(),
-                &cwd,
-                watch,
-                stop_on_fail,
-                quiet,
-            ),
+                job_timeout,
+            }) => {
+                cli::queue::install_sigint_handler();
+                tokio::task::spawn_blocking(move || {
+                    cli::queue::run_queue_with_options_ext(
+                        global_path.as_deref(),
+                        &cwd,
+                        watch,
+                        stop_on_fail,
+                        quiet,
+                        job_timeout,
+                    )
+                })
+                .await
+                .map_err(|e| FlowError::Runner(format!("queue runner task failed: {e}")))?
+            }
             Some(QueueAction::Cancel { id }) => {
                 cli::queue::cancel(global_path.as_deref(), &cwd, id)
             }
@@ -579,7 +591,8 @@ mod tests {
                 action: Some(QueueAction::Run {
                     watch: true,
                     stop_on_fail: true,
-                    quiet: true
+                    quiet: true,
+                    job_timeout: 0
                 }),
                 ..
             })
@@ -592,8 +605,19 @@ mod tests {
                 action: Some(QueueAction::Run {
                     watch: false,
                     stop_on_fail: false,
-                    quiet: false
+                    quiet: false,
+                    job_timeout: 0
                 }),
+                ..
+            })
+        ));
+
+        let q_run_timeout =
+            Cli::try_parse_from(["flow", "queue", "run", "--job-timeout", "5"]).unwrap();
+        assert!(matches!(
+            q_run_timeout.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Run { job_timeout: 5, .. }),
                 ..
             })
         ));
