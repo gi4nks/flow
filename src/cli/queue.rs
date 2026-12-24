@@ -2,7 +2,8 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +18,42 @@ pub const FLOW_QUEUE_JOB_ID_ENV: &str = "FLOW_QUEUE_JOB_ID";
 pub const DEFAULT_LIST_LIMIT: usize = 20;
 const WATCH_POLL_INITIAL: Duration = Duration::from_millis(100);
 const WATCH_POLL_MAX: Duration = Duration::from_secs(2);
+const POLL_STEP: Duration = Duration::from_millis(100);
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Install a SIGINT handler that requests graceful queue shutdown.
+pub fn install_sigint_handler() {
+    unsafe {
+        libc::signal(libc::SIGINT, sigint_handler as *const () as usize);
+    }
+}
+
+extern "C" fn sigint_handler(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
+}
+
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub fn reset_shutdown_flag() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+}
+
+/// Sleep up to `duration` in short steps, returning early when shutdown is requested.
+fn sleep_with_shutdown(duration: Duration) {
+    let mut remaining = duration;
+    while !shutdown_requested() && !remaining.is_zero() {
+        let step = remaining.min(POLL_STEP);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+}
 
 /// Exclusive kernel lock guard backed by Unix `flock(2)`.
 /// Automatically released when dropped or when the process exits/crashes.
@@ -235,6 +272,17 @@ pub fn run_queue_with_options(
     stop_on_fail: bool,
     quiet: bool,
 ) -> Result<(), FlowError> {
+    run_queue_with_options_ext(global_path, cwd, watch, stop_on_fail, quiet, 0)
+}
+
+pub fn run_queue_with_options_ext(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+    _job_timeout_secs: u64,
+) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
     if !quiet {
         println!(
@@ -247,7 +295,15 @@ pub fn run_queue_with_options(
     let store = RunStore::open(&db_path)?;
     let exe = std::env::current_exe()
         .map_err(|e| FlowError::Runner(format!("failed to resolve current executable: {e}")))?;
-    run_queue_with_exe_options(&store, &state_dir, &exe, watch, stop_on_fail, quiet)
+    run_queue_with_exe_options_ext(
+        &store,
+        &state_dir,
+        &exe,
+        watch,
+        stop_on_fail,
+        quiet,
+        _job_timeout_secs,
+    )
 }
 
 pub fn run_queue_with_exe_options(
@@ -257,6 +313,18 @@ pub fn run_queue_with_exe_options(
     watch: bool,
     stop_on_fail: bool,
     quiet: bool,
+) -> Result<(), FlowError> {
+    run_queue_with_exe_options_ext(store, state_dir, exe, watch, stop_on_fail, quiet, 0)
+}
+
+pub fn run_queue_with_exe_options_ext(
+    store: &RunStore,
+    state_dir: &Path,
+    exe: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+    _job_timeout_secs: u64,
 ) -> Result<(), FlowError> {
     let _lock = QueueLock::try_acquire(&state_dir.join("queue.lock"))?;
     let recovered = store.mark_running_queue_interrupted()?;
@@ -272,10 +340,16 @@ pub fn run_queue_with_exe_options(
     let mut failed_repos: HashSet<String> = HashSet::new();
     let mut poll_interval = WATCH_POLL_INITIAL;
     loop {
+        if shutdown_requested() {
+            break;
+        }
         let maybe_job = next_eligible_pending_job(store, &failed_repos)?;
         let Some(job) = maybe_job else {
             if watch {
-                std::thread::sleep(poll_interval);
+                sleep_with_shutdown(poll_interval);
+                if shutdown_requested() {
+                    break;
+                }
                 if poll_interval < WATCH_POLL_MAX {
                     poll_interval = (poll_interval * 2).min(WATCH_POLL_MAX);
                 }
@@ -396,6 +470,28 @@ fn short_command(cmd: &str) -> String {
     }
 }
 
+/// Poll a spawned child every 100ms. On shutdown, let the child finish naturally
+/// rather than killing it, so its output is flushed and the job result is recorded.
+fn wait_for_child(child: &mut Child) -> Result<(), String> {
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("wait error: {e}"))? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(format!("exit status: {status}"))
+            };
+        }
+        if shutdown_requested() {
+            return match child.wait() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("exit status: {status}")),
+                Err(e) => Err(format!("wait error: {e}")),
+            };
+        }
+        std::thread::sleep(POLL_STEP);
+    }
+}
+
 pub fn execute_job(
     store: &RunStore,
     logs_dir: &Path,
@@ -446,18 +542,16 @@ pub fn execute_job(
     }
 
     let result: Result<(), String> = if quiet {
-        let stderr_file = log_file.try_clone()?;
-        match cmd
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(stderr_file))
-            .status()
-        {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("exit status: {s}")),
+        let stdout_file = log_file.try_clone()?;
+        cmd.stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(log_file));
+        match cmd.spawn() {
+            Ok(mut child) => wait_for_child(&mut child),
             Err(e) => Err(format!("spawn error: {e}")),
         }
     } else {
-        match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        match cmd.spawn() {
             Ok(mut child) => {
                 let child_stdout = child.stdout.take().expect("piped stdout");
                 let child_stderr = child.stderr.take().expect("piped stderr");
@@ -473,7 +567,7 @@ pub fn execute_job(
                     tee_stream(child_stderr, &mut io::stderr(), &stderr_log)
                 });
 
-                let status = child.wait();
+                let status_result = wait_for_child(&mut child);
                 let tee_result: Result<(), String> = (|| {
                     let stdout_res = stdout_thread
                         .join()
@@ -485,11 +579,6 @@ pub fn execute_job(
                     stderr_res.map_err(|e| format!("stderr tee error: {e}"))?;
                     Ok(())
                 })();
-                let status_result = match status {
-                    Ok(s) if s.success() => Ok(()),
-                    Ok(s) => Err(format!("exit status: {s}")),
-                    Err(e) => Err(format!("spawn error: {e}")),
-                };
                 tee_result.and(status_result)
             }
             Err(e) => Err(format!("spawn error: {e}")),
