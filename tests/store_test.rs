@@ -563,3 +563,85 @@ fn store_v2_to_v3_migration_creates_queue_table() {
     assert_eq!(version, SCHEMA_VERSION);
     assert_eq!(SCHEMA_VERSION, 4);
 }
+
+#[test]
+fn store_queue_status_counts_and_active_first_ordering() {
+    use std::collections::HashMap;
+
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("counts.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    // Empty queue produces zero rows.
+    assert!(store
+        .queue_status_counts()
+        .expect("empty counts")
+        .is_empty());
+
+    let mut ids = Vec::new();
+    for i in 1..=8 {
+        ids.push(
+            store
+                .enqueue_job(&format!("/repo/{i}"), r#"["step"]"#)
+                .expect("enqueue"),
+        );
+    }
+    let [id1, id2, id3, id4, id5, id6, id7, id8] = [
+        ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
+    ];
+
+    store.finish_queue_job(id1, "done", None).expect("finish 1");
+    store
+        .finish_queue_job(id3, "failed", Some("exit code 1"))
+        .expect("finish 3");
+    assert!(store
+        .mark_queue_job_running(id5, "/tmp/queue/5.log")
+        .expect("run 5"));
+    assert_eq!(
+        store.mark_running_queue_interrupted().expect("interrupt 5"),
+        1
+    );
+    assert!(store
+        .mark_queue_job_running(id6, "/tmp/queue/6.log")
+        .expect("run 6"));
+    assert!(store.cancel_queue_job(id7).expect("cancel 7"));
+    store.finish_queue_job(id8, "done", None).expect("finish 8");
+
+    // Counts cover the whole queue, independent of listing limits, and omit zero-count statuses.
+    let counts: HashMap<String, i64> = store
+        .queue_status_counts()
+        .expect("counts")
+        .into_iter()
+        .collect();
+    assert_eq!(counts.len(), 6);
+    assert_eq!(counts.get("pending"), Some(&2));
+    assert_eq!(counts.get("running"), Some(&1));
+    assert_eq!(counts.get("interrupted"), Some(&1));
+    assert_eq!(counts.get("failed"), Some(&1));
+    assert_eq!(counts.get("done"), Some(&2));
+    assert_eq!(counts.get("cancelled"), Some(&1));
+    assert_eq!(counts.values().sum::<i64>(), 8);
+    assert_eq!(counts.get("unknown"), None);
+    assert_eq!(
+        store.list_queue_jobs_filtered(None, 2).expect("page").len(),
+        2
+    );
+
+    // Active-first ordering: pending, running, interrupted, failed, done, other;
+    // id DESC within each status.
+    let ordered = store.list_queue_jobs_filtered(None, 20).expect("ordered");
+    let ordered_ids: Vec<i64> = ordered.iter().map(|j| j.id).collect();
+    assert_eq!(ordered_ids, vec![id4, id2, id6, id5, id3, id8, id1, id7]);
+
+    // Same-status filtering preserves id DESC.
+    let done = store
+        .list_queue_jobs_filtered(Some("done"), 20)
+        .expect("done");
+    let done_ids: Vec<i64> = done.iter().map(|j| j.id).collect();
+    assert_eq!(done_ids, vec![id8, id1]);
+
+    // A page keeps the active-first priority.
+    let page = store.list_queue_jobs_filtered(None, 3).expect("page");
+    let page_ids: Vec<i64> = page.iter().map(|j| j.id).collect();
+    assert_eq!(page_ids, vec![id4, id2, id6]);
+}

@@ -120,8 +120,22 @@ fn enqueue_preserves_raw_args_and_queue_lists_jobs() {
     let list_out = env.flow(&env.repo_a, &["queue"]);
     assert!(list_out.status.success());
     let stdout = String::from_utf8_lossy(&list_out.stdout);
-    assert!(stdout.contains("#1 [pending]"));
-    assert!(stdout.contains("--dry-run --max-steps 3 --profile agy ship"));
+    assert!(
+        stdout.contains(" ID   STATUS    REPO        GOAL"),
+        "missing column header: {stdout}"
+    );
+    assert!(stdout.contains("#1"), "missing id: {stdout}");
+    assert!(stdout.contains("pending"), "missing status: {stdout}");
+    assert!(stdout.contains("repo-a"), "missing repo basename: {stdout}");
+    assert!(stdout.contains("ship"), "goal was not extracted: {stdout}");
+    assert!(
+        !stdout.contains(&fs::canonicalize(&env.repo_a).unwrap().display().to_string()),
+        "full repo path leaked into compact row: {stdout}"
+    );
+    assert!(
+        stdout.contains("Summary: pending=1 running=0 failed=0 interrupted=0 done=0 cancelled=0"),
+        "unexpected summary: {stdout}"
+    );
 
     let empty_out = env.flow(&env.repo_a, &["enqueue", "--"]);
     assert!(!empty_out.status.success());
@@ -146,7 +160,13 @@ fn queue_cancel_marks_pending_and_rejects_invalid_cancels() {
     );
 
     let list_out = env.flow(&env.repo_a, &["queue"]);
-    assert!(String::from_utf8_lossy(&list_out.stdout).contains(&format!("#{id} [cancelled]")));
+    let stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(stdout.contains(&format!("#{id}")), "missing id: {stdout}");
+    assert!(stdout.contains("cancelled"), "missing status: {stdout}");
+    assert!(
+        stdout.contains("cancelled=1"),
+        "unexpected summary: {stdout}"
+    );
 
     let repeat = env.flow(&env.repo_a, &["queue", "cancel", &id.to_string()]);
     assert!(!repeat.status.success());
@@ -389,23 +409,30 @@ fn queue_list_supports_status_limit_and_quiet_run() {
     let run = env.flow(&env.repo_a, &["queue", "run"]);
     assert!(run.status.success());
 
-    // --status done lists all three completed jobs plus the summary line.
+    // --status done lists all three completed jobs plus the global summary line.
     let done = env.flow(&env.repo_a, &["queue", "--status", "done"]);
     assert!(done.status.success());
     let out = String::from_utf8_lossy(&done.stdout);
-    assert!(out.contains(&format!("#{id1} [done]")));
-    assert!(out.contains(&format!("#{id2} [done]")));
-    assert!(out.contains(&format!("#{id3} [done]")));
-    assert!(out.contains("Summary: pending=0 running=0 failed=0 interrupted=0 done=3 cancelled=0"));
+    let plain = strip_ansi(&out);
+    let lines: Vec<&str> = plain.lines().collect();
+    for id in [id1, id2, id3] {
+        assert!(row_for_id(&lines, id).contains("done"));
+    }
+    assert!(
+        plain.contains("Summary: pending=0 running=0 failed=0 interrupted=0 done=3 cancelled=0")
+    );
 
-    // --limit caps rows (newest first).
+    // --limit caps rows (newest first), while the summary counts the whole queue.
     let limited = env.flow(&env.repo_a, &["queue", "--limit", "2"]);
     assert!(limited.status.success());
-    let out = String::from_utf8_lossy(&limited.stdout);
-    assert!(out.contains(&format!("#{id3} [done]")));
-    assert!(out.contains(&format!("#{id2} [done]")));
-    assert!(!out.contains(&format!("#{id1} [done]")));
-    assert!(out.contains("done=2"));
+    let plain = strip_ansi(&String::from_utf8_lossy(&limited.stdout));
+    let lines: Vec<&str> = plain.lines().collect();
+    assert!(row_for_id(&lines, id3).contains("done"));
+    assert!(row_for_id(&lines, id2).contains("done"));
+    assert!(!lines.iter().any(|line| line.contains(&format!("#{id1}"))));
+    assert!(
+        plain.contains("Summary: pending=0 running=0 failed=0 interrupted=0 done=3 cancelled=0")
+    );
 
     // Cancelled jobs are visible via --status cancelled only.
     let id4 = env.enqueue(&env.repo_a, &["history"]);
@@ -413,9 +440,10 @@ fn queue_list_supports_status_limit_and_quiet_run() {
     assert!(cancel.status.success());
     let cancelled = env.flow(&env.repo_a, &["queue", "--status", "cancelled"]);
     assert!(cancelled.status.success());
-    let out = String::from_utf8_lossy(&cancelled.stdout);
-    assert!(out.contains(&format!("#{id4} [cancelled]")));
-    assert!(!out.contains(&format!("#{id1} [done]")));
+    let plain = strip_ansi(&String::from_utf8_lossy(&cancelled.stdout));
+    let lines: Vec<&str> = plain.lines().collect();
+    assert!(row_for_id(&lines, id4).contains("cancelled"));
+    assert!(!lines.iter().any(|line| line.contains(&format!("#{id1}"))));
 
     // --quiet suppresses the banner and per-job lines while still executing.
     let id5 = env.enqueue(&env.repo_a, &["history"]);
@@ -489,11 +517,12 @@ fn queue_run_prints_status_lines_and_mirrors_dry_run_stdout() {
 
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
-        stdout.contains(&format!(
-            "[queue #{id}] {} — --dry-run",
-            fs::canonicalize(&env.repo_a).unwrap().display()
-        )),
+        stdout.contains(&format!("▶ #{id} · repo-a · --dry-run")),
         "unexpected stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains(&fs::canonicalize(&env.repo_a).unwrap().display().to_string()),
+        "full repo path leaked into compact start line: {stdout}"
     );
     assert!(stdout.contains("Dry run: 1 unchecked task(s) in PLAN.md"));
     assert!(stdout.contains("task-live"));
@@ -937,5 +966,281 @@ fn watch_shutdown_still_enforces_job_timeout_on_hung_job() {
             .contains("timed out"),
         "unexpected last_error: {:?}",
         job.last_error
+    );
+}
+
+fn row_for_id<'a>(lines: &[&'a str], id: i64) -> &'a str {
+    let needle = format!("#{id}");
+    lines
+        .iter()
+        .copied()
+        .find(|line| line.contains(&needle))
+        .unwrap_or_else(|| panic!("row for {needle} not found in {lines:?}"))
+}
+
+fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+            i += 2;
+            while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn queue_list_table_aligns_rows_and_extracts_goals() {
+    let env = TestEnv::new();
+    let id1 = env.enqueue(
+        &env.repo_a,
+        &[
+            "-y",
+            "--dry-run",
+            "--max-steps",
+            "3",
+            "--profile",
+            "agy",
+            "ship the feature",
+        ],
+    );
+    let id2 = env.enqueue(
+        &env.repo_b,
+        &[
+            "-w",
+            "default",
+            "--bump",
+            "patch",
+            "--plan-profile",
+            "fast",
+            "a very long free-form goal description that must be truncated at a word boundary",
+        ],
+    );
+
+    let out = env.flow(&env.repo_a, &["queue"]);
+    assert!(out.status.success());
+    let plain = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let lines: Vec<&str> = plain.lines().collect();
+    let header_idx = lines
+        .iter()
+        .position(|l| {
+            *l == " ID   STATUS    REPO        GOAL                                        AGE"
+        })
+        .expect("expected exact column header");
+    let row1 = row_for_id(&lines, id1);
+    let row2 = row_for_id(&lines, id2);
+
+    assert_eq!(header_idx, 1, "header should follow the startup banner");
+    assert!(row1.contains("pending"));
+    assert!(row1.contains("repo-a"));
+    assert!(row1.contains("ship the feature"));
+    assert!(row2.contains("pending"));
+    assert!(row2.contains("repo-b"));
+    // Columns start at fixed offsets and AGE is a compact relative duration.
+    let header = lines[header_idx];
+    let long_goal =
+        "a very long free-form goal description that must be truncated at a word boundary";
+    let goal_start = header.find("GOAL").unwrap();
+    let goal_end = header.find("AGE").unwrap();
+    let rendered_goal: String = row2
+        .chars()
+        .skip(goal_start)
+        .take(goal_end - goal_start)
+        .collect();
+    let rendered_goal = rendered_goal.trim();
+    assert!(
+        rendered_goal.ends_with('…'),
+        "goal should be truncated with an ellipsis: {row2:?}"
+    );
+    assert_eq!(rendered_goal.matches('…').count(), 1);
+    assert!(
+        rendered_goal.chars().count() <= 44,
+        "goal exceeds column width: {rendered_goal:?}"
+    );
+    let prefix = rendered_goal.trim_end_matches('…');
+    assert!(
+        long_goal.starts_with(prefix)
+            && !long_goal[prefix.len()..].starts_with(|c: char| c.is_alphanumeric()),
+        "goal must truncate at a word boundary: {rendered_goal:?}"
+    );
+    for row in [row1, row2] {
+        assert_eq!(
+            header.find("STATUS"),
+            row.find("pending").or_else(|| row.find("running"))
+        );
+        assert_eq!(
+            header.find("REPO"),
+            row.find("repo-a").or_else(|| row.find("repo-b"))
+        );
+        assert_eq!(
+            header.find("GOAL"),
+            row.find("ship").or_else(|| row.find("a very"))
+        );
+        let age_start = header.find("AGE").unwrap();
+        let age_cell: String = row.chars().skip(age_start).collect();
+        assert!(age_cell.trim().ends_with('s'));
+    }
+    assert!(!plain.contains(&fs::canonicalize(&env.repo_a).unwrap().display().to_string()));
+}
+
+#[test]
+fn queue_list_uses_distinct_status_colors_and_honors_no_color() {
+    let env = TestEnv::new();
+
+    // done and failed
+    let done_id = env.enqueue(&env.repo_a, &["history"]);
+    let failed_id = env.enqueue(&env.repo_a, &["queue", "cancel", "99999"]);
+    assert!(env.flow(&env.repo_a, &["queue", "run"]).status.success());
+    assert_eq!(
+        env.open_store()
+            .get_queue_job(done_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "done"
+    );
+    assert_eq!(
+        env.open_store()
+            .get_queue_job(failed_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "failed"
+    );
+
+    // cancelled
+    let cancelled_id = env.enqueue(&env.repo_a, &["history"]);
+    assert!(env
+        .flow(&env.repo_a, &["queue", "cancel", &cancelled_id.to_string()])
+        .status
+        .success());
+
+    // interrupted (via stale running recovery)
+    let interrupted_id = env.enqueue(&env.repo_a, &["history"]);
+    assert!(env
+        .open_store()
+        .mark_queue_job_running(interrupted_id, "stale.log")
+        .unwrap());
+    assert!(env.flow(&env.repo_a, &["queue", "run"]).status.success());
+    assert_eq!(
+        env.open_store()
+            .get_queue_job(interrupted_id)
+            .unwrap()
+            .unwrap()
+            .status,
+        "interrupted"
+    );
+
+    // pending and running
+    let pending_id = env.enqueue(&env.repo_a, &["history"]);
+    let running_id = env.enqueue(&env.repo_b, &["history"]);
+    assert!(env
+        .open_store()
+        .mark_queue_job_running(running_id, "inflight.log")
+        .unwrap());
+    assert!(pending_id != running_id);
+
+    let forced = env.flow_with_env(&env.repo_a, &["queue"], &[("CLICOLOR_FORCE", "1")]);
+    assert!(forced.status.success());
+    let colored = String::from_utf8_lossy(&forced.stdout);
+    let expected = [
+        ("pending", "\x1b[33mpending \x1b[0m"),
+        ("running", "\x1b[36mrunning \x1b[0m"),
+        ("interrupted", "\x1b[1;33minterrupted\x1b[0m"),
+        ("failed", "\x1b[1;31mfailed  \x1b[0m"),
+        ("done", "\x1b[1;32mdone    \x1b[0m"),
+        ("cancelled", "\x1b[2mcancelled\x1b[0m"),
+    ];
+    let mut codes = std::collections::HashSet::new();
+    for (status, cell) in expected {
+        assert!(
+            colored.contains(cell),
+            "missing colored {status}: {colored:?}"
+        );
+        codes.insert(cell.split('m').next().unwrap().trim_start_matches('\x1b'));
+    }
+    assert_eq!(codes.len(), 6, "status colors must be distinct");
+    assert!(
+        colored.contains("\x1b[1;35m ID   STATUS"),
+        "header must be accent-colored"
+    );
+    assert!(
+        colored.contains("pending=\x1b[33m1\x1b[0m")
+            && colored.contains("running=\x1b[36m1\x1b[0m")
+            && colored.contains("failed=\x1b[1;31m1\x1b[0m")
+            && colored.contains("interrupted=\x1b[1;33m1\x1b[0m")
+            && colored.contains("done=\x1b[1;32m1\x1b[0m")
+            && colored.contains("cancelled=\x1b[2m1\x1b[0m"),
+        "summary counts should use status colors: {colored:?}"
+    );
+
+    let plain_out = env.flow_with_env(
+        &env.repo_a,
+        &["queue"],
+        &[("CLICOLOR_FORCE", "1"), ("NO_COLOR", "1")],
+    );
+    assert!(plain_out.status.success());
+    let plain = String::from_utf8_lossy(&plain_out.stdout);
+    assert!(!plain.contains('\x1b'), "NO_COLOR leaked ANSI: {plain:?}");
+    assert!(plain.contains(" ID   STATUS    REPO        GOAL"));
+    assert!(
+        plain.contains("Summary: pending=1 running=1 failed=1 interrupted=1 done=1 cancelled=1")
+    );
+}
+
+#[test]
+fn queue_list_verbose_shows_full_paths_timestamps_and_log() {
+    let env = TestEnv::new();
+    fs::write(env.repo_a.join("PLAN.md"), "- [ ] task-verbose\n").unwrap();
+    let id = env.enqueue(&env.repo_a, &["--dry-run", "verbose goal"]);
+    assert!(env.flow(&env.repo_a, &["queue", "run"]).status.success());
+
+    let out = env.flow(&env.repo_a, &["queue", "--verbose"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let full_path = fs::canonicalize(&env.repo_a).unwrap().display().to_string();
+    assert!(stdout.contains(&format!("#{id} [done] {full_path}")));
+    assert!(stdout.contains("created="));
+    assert!(stdout.contains("finished="));
+    assert!(stdout.contains("log="));
+    assert!(!stdout.contains(" ID   STATUS    REPO"));
+    assert!(
+        stdout.contains("Summary: pending=0 running=0 failed=0 interrupted=0 done=1 cancelled=0")
+    );
+}
+
+#[test]
+fn queue_list_orders_active_jobs_first_with_global_summary() {
+    let env = TestEnv::new();
+    let done = env.enqueue(&env.repo_a, &["history"]);
+    assert!(env.flow(&env.repo_a, &["queue", "run"]).status.success());
+    let failed = env.enqueue(&env.repo_a, &["queue", "cancel", "99999"]);
+    assert!(env.flow(&env.repo_a, &["queue", "run"]).status.success());
+    let pending1 = env.enqueue(&env.repo_a, &["history"]);
+    let pending2 = env.enqueue(&env.repo_b, &["history"]);
+    assert!(done < failed && failed < pending1 && pending1 < pending2);
+
+    let out = env.flow(&env.repo_a, &["queue", "--limit", "2"]);
+    assert!(out.status.success());
+    let plain = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let lines: Vec<&str> = plain.lines().collect();
+    let row_start = lines
+        .iter()
+        .position(|l| l.starts_with(" ID   STATUS"))
+        .expect("header");
+    assert!(lines[row_start + 1].contains(&format!("#{pending2}")));
+    assert!(lines[row_start + 2].contains(&format!("#{pending1}")));
+    assert!(
+        plain.contains("Summary: pending=2 running=0 failed=1 interrupted=0 done=1 cancelled=0")
     );
 }

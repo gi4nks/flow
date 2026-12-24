@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+
 use crate::config::{expand_tilde, load_resolved_config};
 use crate::error::FlowError;
 use crate::store::{QueueJob, RunStore};
@@ -162,12 +164,16 @@ pub fn list(
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
     let jobs = store.list_queue_jobs_filtered(status, limit)?;
+    let counts = store.queue_status_counts()?;
     if jobs.is_empty() {
         write_stdout_line(&format!(
             "No queued jobs recorded in {}.",
             db_path.display()
         ))?;
     } else {
+        if !verbose {
+            write_stdout_line(&queue_table_header())?;
+        }
         for job in &jobs {
             if verbose {
                 write_stdout_line(&format_queue_job(job))?;
@@ -175,19 +181,7 @@ pub fn list(
                 write_stdout_line(&format_queue_job_compact(job))?;
             }
         }
-        let mut counts = std::collections::BTreeMap::new();
-        for job in &jobs {
-            *counts.entry(job.status.clone()).or_insert(0usize) += 1;
-        }
-        write_stdout_line(&format!(
-            "Summary: pending={} running={} failed={} interrupted={} done={} cancelled={}",
-            counts.get("pending").copied().unwrap_or(0),
-            counts.get("running").copied().unwrap_or(0),
-            counts.get("failed").copied().unwrap_or(0),
-            counts.get("interrupted").copied().unwrap_or(0),
-            counts.get("done").copied().unwrap_or(0),
-            counts.get("cancelled").copied().unwrap_or(0),
-        ))?;
+        write_stdout_line(&format_summary(&counts))?;
     }
     Ok(())
 }
@@ -529,12 +523,12 @@ pub fn execute_job(
     }
 
     if !quiet {
-        write_stdout_line(&format!(
-            "[queue #{}] {} — {}",
+        write_stdout_line(&color::dim(&format!(
+            "▶ #{} · {} · {}",
             job.id,
-            job.repo_path,
-            short_command(&args.join(" "))
-        ))?;
+            repo_basename(&job.repo_path),
+            goal_from_args(&args)
+        )))?;
     }
 
     let mut cmd = Command::new(exe);
@@ -621,24 +615,201 @@ pub fn execute_job(
     }
 }
 
+const QUEUE_STATUS_WIDTH: usize = 8;
+const QUEUE_REPO_WIDTH: usize = 12;
+const QUEUE_GOAL_WIDTH: usize = 44;
+
+fn status_color(status: &str) -> fn(&str) -> String {
+    match status {
+        "pending" => color::warn,
+        "running" => color::tool,
+        "interrupted" => color::heading,
+        "failed" => color::err,
+        "done" => color::ok,
+        _ => color::dim,
+    }
+}
+
+fn parse_queue_args(args_json: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(args_json).unwrap_or_else(|_| vec![args_json.to_string()])
+}
+
+fn repo_basename(path: &str) -> String {
+    Path::new(path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| path.to_string())
+}
+
+/// Truncate at a word boundary, appending a single ellipsis when truncated.
+fn truncate_words(text: &str, max_width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_width {
+        return text.to_string();
+    }
+    let limit = max_width.saturating_sub(1);
+    let cut = if chars.get(limit).is_some_and(|c| c.is_whitespace()) {
+        limit
+    } else {
+        let boundary = chars[..limit]
+            .iter()
+            .rposition(|c| c.is_whitespace())
+            .unwrap_or(limit);
+        if boundary == 0 {
+            limit
+        } else {
+            boundary
+        }
+    };
+    let mut out: String = chars[..cut].iter().collect();
+    out = out.trim_end().to_string();
+    out.push('…');
+    out
+}
+
+/// Extract the first free-form goal argument after stripping known flow flags.
+pub fn goal_from_args(args: &[String]) -> String {
+    const NO_VALUE_FLAGS: &[&str] = &[
+        "-y",
+        "--yes",
+        "--complete",
+        "--dry-run",
+        "--resume",
+        "--plan-only",
+    ];
+    const VALUE_FLAGS: &[&str] = &[
+        "-w",
+        "--workflow",
+        "--profile",
+        "--plan-profile",
+        "--step-profile",
+        "--max-steps",
+        "--time-budget",
+        "--token-budget",
+    ];
+    const BUMP_LEVELS: &[&str] = &["auto", "major", "minor", "patch", "skip", "none"];
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if NO_VALUE_FLAGS.contains(&arg) {
+            i += 1;
+            continue;
+        }
+        if VALUE_FLAGS.contains(&arg) {
+            i += 1;
+            if i < args.len() && !args[i].starts_with('-') {
+                i += 1;
+            }
+            continue;
+        }
+        if VALUE_FLAGS
+            .iter()
+            .any(|flag| arg.starts_with(&format!("{flag}=")))
+        {
+            i += 1;
+            continue;
+        }
+        if arg == "--bump" || arg.starts_with("--bump=") {
+            i += 1;
+            if arg == "--bump"
+                && i < args.len()
+                && BUMP_LEVELS.contains(&args[i].to_ascii_lowercase().as_str())
+            {
+                i += 1;
+            }
+            continue;
+        }
+        return arg.to_string();
+    }
+    short_command(&args.join(" "))
+}
+
+fn format_age(job: &QueueJob) -> String {
+    let timestamp = if job.status == "pending" || job.status == "running" {
+        job.created_at.as_str()
+    } else {
+        job.finished_at.as_deref().unwrap_or(&job.created_at)
+    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(timestamp) else {
+        return "-".into();
+    };
+    let secs = Utc::now()
+        .signed_duration_since(parsed.with_timezone(&Utc))
+        .num_seconds()
+        .max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
+}
+
+pub fn queue_table_header() -> String {
+    color::accent(&format!(
+        " {:>2}   {:<10}{:<12}{:<44}{}",
+        "ID", "STATUS", "REPO", "GOAL", "AGE"
+    ))
+}
+
+pub fn format_summary(counts: &[(String, i64)]) -> String {
+    let mut parts = vec!["Summary:".to_string()];
+    for status in [
+        "pending",
+        "running",
+        "failed",
+        "interrupted",
+        "done",
+        "cancelled",
+    ] {
+        let count = counts
+            .iter()
+            .find(|(s, _)| s == status)
+            .map(|(_, n)| *n)
+            .unwrap_or(0);
+        let rendered = count.to_string();
+        let colored = if count > 0 {
+            status_color(status)(&rendered)
+        } else {
+            color::dim(&rendered)
+        };
+        parts.push(format!("{status}={colored}"));
+    }
+    parts.join(" ")
+}
+
 pub fn format_queue_job_compact(job: &QueueJob) -> String {
-    let cmd = serde_json::from_str::<Vec<String>>(&job.args_json)
-        .map(|args| args.join(" "))
-        .unwrap_or_else(|_| job.args_json.clone());
+    let id_text = format!("#{}", job.id);
+    let id_gap = " ".repeat(5usize.saturating_sub(id_text.chars().count()));
+    let padded_status = format!("{:<width$}", job.status, width = QUEUE_STATUS_WIDTH);
+    let colored_status = status_color(&job.status)(&padded_status);
+    let repo = truncate_words(&repo_basename(&job.repo_path), QUEUE_REPO_WIDTH);
+    let goal = truncate_words(
+        &goal_from_args(&parse_queue_args(&job.args_json)),
+        QUEUE_GOAL_WIDTH,
+    );
+    let age = format_age(job);
 
     format!(
-        "#{} [{}] {} — {}",
-        job.id,
-        job.status,
-        job.repo_path,
-        short_command(&cmd)
+        " {}{}{}  {:<repo_w$}{:<goal_w$}{}",
+        color::bold(&id_text),
+        id_gap,
+        colored_status,
+        repo,
+        goal,
+        color::dim(&age),
+        repo_w = QUEUE_REPO_WIDTH,
+        goal_w = QUEUE_GOAL_WIDTH
     )
 }
 
 pub fn format_queue_job(job: &QueueJob) -> String {
-    let cmd = serde_json::from_str::<Vec<String>>(&job.args_json)
-        .map(|args| args.join(" "))
-        .unwrap_or_else(|_| job.args_json.clone());
+    let cmd = parse_queue_args(&job.args_json).join(" ");
 
     let mut parts = vec![format!(
         "#{} [{}] {} — {}",
@@ -984,5 +1155,88 @@ mod tests {
         assert!(line.contains("created=2026-01-01T00:00:00Z"));
         assert!(line.contains("started=2026-01-01T00:00:01Z"));
         assert!(line.contains("finished=2026-01-01T00:00:02Z"));
+    }
+
+    #[test]
+    fn goal_from_args_strips_known_flags_and_falls_back_to_command() {
+        let args: Vec<String> = [
+            "-y",
+            "--complete",
+            "--dry-run",
+            "--resume",
+            "--plan-only",
+            "-w",
+            "default",
+            "--profile",
+            "agy",
+            "--plan-profile",
+            "fast",
+            "--step-profile",
+            "codex",
+            "--max-steps",
+            "3",
+            "--time-budget",
+            "120",
+            "--token-budget",
+            "9000",
+            "--bump",
+            "patch",
+            "ship the feature",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(goal_from_args(&args), "ship the feature");
+
+        let only_flags: Vec<String> = ["--dry-run", "--bump"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(goal_from_args(&only_flags), "--dry-run --bump");
+    }
+
+    #[test]
+    fn truncate_words_breaks_at_word_boundary_with_single_ellipsis() {
+        let long = "ship a very long feature description that exceeds the goal column width";
+        let out = truncate_words(long, 20);
+        assert!(out.ends_with('…'));
+        assert_eq!(out.matches('…').count(), 1);
+        assert!(out.chars().count() <= 20);
+        assert!(long.starts_with(out.trim_end_matches('…')));
+    }
+
+    #[test]
+    fn compact_row_aligns_with_table_header_and_uses_basename() {
+        let now = Utc::now().to_rfc3339();
+        let job = QueueJob {
+            id: 7,
+            repo_path: "/tmp/some/nested/repo-a".into(),
+            args_json: r#"["--dry-run", "--profile", "agy", "ship it"]"#.into(),
+            status: "pending".into(),
+            log_path: None,
+            run_id: None,
+            created_at: now,
+            started_at: None,
+            finished_at: None,
+            last_error: None,
+        };
+        let header = queue_table_header();
+        let row = format_queue_job_compact(&job);
+        assert_eq!(header.find("STATUS"), row.find("pending"));
+        assert_eq!(header.find("REPO"), row.find("repo-a"));
+        assert_eq!(header.find("GOAL"), row.find("ship it"));
+        let age_col = header.find("AGE").unwrap();
+        assert!(row.len() > age_col);
+        assert!(row[age_col..].trim().ends_with('s'));
+        assert!(!row.contains("/tmp/some/nested"));
+    }
+
+    #[test]
+    fn format_summary_uses_global_counts() {
+        let counts = vec![("done".to_string(), 3), ("pending".to_string(), 1)];
+        assert_eq!(
+            format_summary(&counts),
+            "Summary: pending=1 running=0 failed=0 interrupted=0 done=3 cancelled=0"
+        );
     }
 }

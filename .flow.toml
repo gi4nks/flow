@@ -2,6 +2,9 @@ project = "flow"
 workflow = "hybrid"
 profile = "local-fast"
 pinned_skills = []
+# Higher step cap for opencode (~3-5s/turn); core default 25 targets local models.
+# Must stay before any [table] so it belongs to the root ProjectConfig.
+max_turns_per_step = 60
 
 [verify]
 gate = "make check"

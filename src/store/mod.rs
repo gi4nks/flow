@@ -952,6 +952,21 @@ impl RunStore {
         Ok(())
     }
 
+    pub fn queue_status_counts(&self) -> Result<Vec<(String, i64)>, FlowError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT status, COUNT(*) FROM queue GROUP BY status")
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sql)?);
+        }
+        Ok(out)
+    }
+
     pub fn list_queue_jobs_filtered(
         &self,
         status: Option<&str>,
@@ -963,7 +978,7 @@ impl RunStore {
                 "SELECT id, repo_path, args_json, status, log_path, run_id,
                         created_at, started_at, finished_at, last_error
                  FROM queue WHERE (?1 IS NULL OR status = ?1)
-                 ORDER BY id DESC LIMIT ?2",
+                 ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'running' THEN 1 WHEN 'interrupted' THEN 2 WHEN 'failed' THEN 3 WHEN 'done' THEN 4 ELSE 5 END, id DESC LIMIT ?2",
             )
             .map_err(map_sql)?;
         let rows = stmt
