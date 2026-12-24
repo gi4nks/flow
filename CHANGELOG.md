@@ -92,6 +92,13 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.3.3] (2026-12-24)
+
+* 17bc0e5 chore(flow): complete remaining changes
+* 4211d3f feat(flow): T2 — In `tests/queue_cli_test.rs` acquire `SHUTDOWN_TEST_LOCK` in every test calling `run_queue_with_exe_options` or `execute_job` (add it to `execute_job_rejects_stale_snapshot_when_job_was_cancelled`; the two shutdown tests already hold it), and add one deterministic regression test: enqueue `/bin/sh -c "sleep 60"`, call `request_shutdown()` from a signaler thread once the job is running, run `run_queue_with_exe_options` with `job_timeout_secs = 1` and `watch = true`, assert exit within timeout + 1s with status `failed` and `last_error` containing `timed out`, resetting the shutdown flag via a Drop guard; then run the full verification chain including the 5x flake loop, e2e tests, context check, and scope confirmation.
+* 86ba835 feat(flow): T1 — In `src/cli/queue.rs` make three surgical edits: (a) in `wait_for_child` evaluate `started.elapsed() >= limit` (timeout kill + `timed out after Ns`) BEFORE the `if shutdown_requested()` branch, and still enforce the limit during graceful shutdown so Ctrl-C on a healthy job lets it finish naturally while a hung job is killed; (b) replace `tee_result.and(status_result)` with `status_result.and(tee_result)` so the primary job error is never masked by a tee error; (c) remove the superfluous 5ms sleep before spawning the stderr tee thread.
+
+
 ## [1.3.0] (2026-12-24)
 
 * 31ee4c7 chore(flow): complete remaining changes
