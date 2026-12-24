@@ -6,6 +6,9 @@ use flow::cli::queue::QueueLock;
 use flow::store::RunStore;
 use tempfile::TempDir;
 
+/// Serializes tests that touch the process-wide queue shutdown flag.
+static SHUTDOWN_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 struct TestEnv {
     _dir: TempDir,
     state_dir: PathBuf,
@@ -605,4 +608,256 @@ fn queue_run_quiet_suppresses_terminal_output_but_writes_log() {
     let log = fs::read_to_string(job.log_path.unwrap()).unwrap();
     assert!(log.contains("Dry run: 1 unchecked task(s) in PLAN.md"));
     assert!(log.contains("task-quiet"));
+}
+
+#[test]
+fn execute_job_rejects_stale_snapshot_when_job_was_cancelled() {
+    use flow::cli::queue::execute_job;
+
+    let env = TestEnv::new();
+    let id = env.enqueue(&env.repo_a, &["history"]);
+
+    let store = env.open_store();
+    let snapshot = store.get_queue_job(id).unwrap().unwrap();
+    assert_eq!(snapshot.status, "pending");
+
+    assert!(store.cancel_queue_job(id).unwrap());
+
+    let logs_dir = env.state_dir.join("queue-logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let ok = execute_job(
+        &store,
+        &logs_dir,
+        Path::new("/bin/sh"),
+        &snapshot,
+        true,
+        0,
+    )
+    .unwrap();
+    assert!(!ok);
+
+    let job = store.get_queue_job(id).unwrap().unwrap();
+    assert_eq!(job.status, "failed");
+    assert_eq!(
+        job.last_error.as_deref(),
+        Some("job is no longer pending (cancelled?)")
+    );
+}
+
+#[test]
+fn tee_stream_single_writer_interleaving_keeps_intact_ansi_stripped_lines() {
+    use std::io::{self, Read};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use flow::cli::queue::{strip_ansi, tee_stream};
+
+    struct LineChunkReader {
+        data: Vec<u8>,
+        pos: usize,
+        line_len: usize,
+    }
+
+    impl Read for LineChunkReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = &self.data[self.pos..];
+            let n = remaining.len().min(self.line_len).min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    let line_len = "\x1b[1;36mstdout-0000\x1b[0m\n".len();
+    assert_eq!(line_len, "\x1b[1;31mstderr-0000\x1b[0m\n".len());
+
+    let mut stdout_payload = Vec::new();
+    let mut stderr_payload = Vec::new();
+    let mut expected = Vec::new();
+    for i in 0..200 {
+        stdout_payload.extend_from_slice(format!("\x1b[1;36mstdout-{i:04}\x1b[0m\n").as_bytes());
+        stderr_payload.extend_from_slice(format!("\x1b[1;31mstderr-{i:04}\x1b[0m\n").as_bytes());
+        expected.push(format!("stdout-{i:04}"));
+        expected.push(format!("stderr-{i:04}"));
+    }
+
+    let log = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let barrier = Arc::new(Barrier::new(2));
+
+    let stdout_log = log.clone();
+    let stdout_barrier = barrier.clone();
+    let stdout_data = stdout_payload.clone();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut parent = Vec::new();
+        stdout_barrier.wait();
+        tee_stream(
+            LineChunkReader {
+                data: stdout_data,
+                pos: 0,
+                line_len,
+            },
+            &mut parent,
+            &stdout_log,
+        )
+        .unwrap();
+        parent
+    });
+
+    let stderr_log = log.clone();
+    let stderr_data = stderr_payload.clone();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut parent = Vec::new();
+        barrier.wait();
+        tee_stream(
+            LineChunkReader {
+                data: stderr_data,
+                pos: 0,
+                line_len,
+            },
+            &mut parent,
+            &stderr_log,
+        )
+        .unwrap();
+        parent
+    });
+
+    assert_eq!(stdout_thread.join().unwrap(), stdout_payload);
+    assert_eq!(stderr_thread.join().unwrap(), stderr_payload);
+
+    let log_bytes = log.lock().unwrap().clone();
+    assert!(!log_bytes.contains(&0x1b), "ANSI leaked into shared log");
+    let log_text = String::from_utf8(log_bytes).unwrap();
+    let mut lines: Vec<&str> = log_text.lines().collect();
+    lines.sort_unstable();
+    expected.sort();
+    let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
+    assert_eq!(lines, expected_refs);
+    // Independently confirm every recorded line is exactly strip_ansi of a raw line.
+    let mut raw_lines: Vec<Vec<u8>> = stdout_payload
+        .split(|b| *b == b'\n')
+        .chain(stderr_payload.split(|b| *b == b'\n'))
+        .filter(|line| !line.is_empty())
+        .map(strip_ansi)
+        .collect();
+    raw_lines.sort();
+    let observed: Vec<Vec<u8>> = lines.iter().map(|l| l.as_bytes().to_vec()).collect();
+    assert_eq!(observed, raw_lines);
+}
+
+#[cfg(unix)]
+#[test]
+fn job_timeout_kills_sleeping_job_and_marks_it_failed() {
+    use std::time::{Duration, Instant};
+
+    use flow::cli::queue::run_queue_with_exe_options;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let id = env.enqueue(&env.repo_a, &["-c", "sleep 60"]);
+    let store = env.open_store();
+
+    let timeout = Duration::from_secs(1);
+    let started = Instant::now();
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        false,
+        false,
+        true,
+        timeout.as_secs(),
+    )
+    .unwrap();
+    assert!(
+        started.elapsed() < timeout + Duration::from_secs(1),
+        "timed-out job took too long: {:?}",
+        started.elapsed()
+    );
+
+    let job = store.get_queue_job(id).unwrap().unwrap();
+    assert_eq!(job.status, "failed");
+    assert!(
+        job.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"),
+        "unexpected last_error: {:?}",
+        job.last_error
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_shutdown_finishes_inflight_job_and_leaves_next_pending() {
+    use std::time::Duration;
+
+    use flow::cli::queue::{
+        request_shutdown, reset_shutdown_flag, run_queue_with_exe_options, shutdown_requested,
+    };
+
+    struct ShutdownGuard;
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            reset_shutdown_flag();
+        }
+    }
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let _guard = ShutdownGuard;
+    reset_shutdown_flag();
+    assert!(!shutdown_requested());
+
+    let env = TestEnv::new();
+    let marker = env.state_dir.join("inflight-finished");
+    let script = format!("sleep 1; echo done > '{}'", marker.display());
+    let id1 = env.enqueue(&env.repo_a, &["-c", &script]);
+    let id2 = env.enqueue(&env.repo_a, &["-c", "echo should-not-run"]);
+
+    let store = env.open_store();
+    let signaler_store = store.clone();
+    let signaler = std::thread::spawn(move || {
+        // Request shutdown only once the first job is actually in flight.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if signaler_store
+                .get_queue_job(id1)
+                .unwrap()
+                .map(|j| j.status == "running")
+                .unwrap_or(false)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first job never entered running state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        request_shutdown();
+    });
+
+    let watch_store = store.clone();
+    let state_dir = env.state_dir.clone();
+    let watcher = std::thread::spawn(move || {
+        run_queue_with_exe_options(
+            &watch_store,
+            &state_dir,
+            Path::new("/bin/sh"),
+            true,
+            false,
+            true,
+            0,
+        )
+    });
+
+    signaler.join().unwrap();
+    watcher.join().unwrap().unwrap();
+
+    let j1 = store.get_queue_job(id1).unwrap().unwrap();
+    assert_eq!(j1.status, "done");
+    assert_eq!(j1.last_error, None);
+    assert!(marker.exists(), "in-flight job was killed before finishing");
+    assert!(fs::read_to_string(marker).unwrap().contains("done"));
+
+    let j2 = store.get_queue_job(id2).unwrap().unwrap();
+    assert_eq!(j2.status, "pending");
 }
