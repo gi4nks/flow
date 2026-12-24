@@ -307,16 +307,27 @@ fn parse_opencode_json_line(line: &str) -> Option<(Option<String>, Vec<RunEvent>
                 .unwrap_or("tool")
                 .to_string();
             let state = part.and_then(|p| p.get("state"));
-            let hint = state
-                .and_then(|s| s.get("input"))
-                .and_then(|i| {
-                    i.get("filePath")
-                        .or_else(|| i.get("path"))
-                        .or_else(|| i.get("command"))
-                        .or_else(|| i.get("pattern"))
-                        .and_then(|v| v.as_str())
-                })
-                .map(ToString::to_string);
+            let hint = state.and_then(|s| s.get("input")).and_then(|i| {
+                let path = i
+                    .get("filePath")
+                    .or_else(|| i.get("path"))
+                    .and_then(|v| v.as_str());
+                if tool == "read" {
+                    if let Some(path) = path {
+                        let offset = i.get("offset").and_then(json_scalar);
+                        let limit = i.get("limit").and_then(json_scalar);
+                        return Some(match (offset, limit) {
+                            (Some(offset), Some(limit)) => format!("{path}:{offset}:{limit}"),
+                            (Some(offset), None) => format!("{path}:{offset}"),
+                            (None, Some(limit)) => format!("{path}::{limit}"),
+                            (None, None) => path.to_string(),
+                        });
+                    }
+                }
+                path.or_else(|| i.get("command").and_then(|v| v.as_str()))
+                    .or_else(|| i.get("pattern").and_then(|v| v.as_str()))
+                    .map(ToString::to_string)
+            });
             let mut events = vec![RunEvent::ToolStart {
                 tool: tool.clone(),
                 hint,
@@ -347,6 +358,14 @@ fn parse_opencode_json_line(line: &str) -> Option<(Option<String>, Vec<RunEvent>
         }
         _ => Some((None, vec![])),
     }
+}
+
+fn json_scalar(value: &serde_json::Value) -> Option<String> {
+    value
+        .as_str()
+        .map(ToString::to_string)
+        .or_else(|| value.as_u64().map(|n| n.to_string()))
+        .or_else(|| value.as_i64().map(|n| n.to_string()))
 }
 
 #[cfg(test)]
@@ -398,5 +417,74 @@ mod tests {
         assert_eq!(evs, vec![RunEvent::Error("boom".into())]);
 
         assert!(parse_opencode_json_line("plain text line").is_none());
+    }
+
+    fn tool_use_hint(line: &str) -> Option<String> {
+        let (_, evs) = parse_opencode_json_line(line).unwrap();
+        evs.into_iter().find_map(|ev| match ev {
+            RunEvent::ToolStart { hint, .. } => hint,
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn opencode_read_hint_includes_offset_and_limit() {
+        let line = |input: &str| {
+            r#"{"type":"tool_use","part":{"tool":"read","state":{"input":"#.to_string()
+                + input
+                + r#"}}}"#
+        };
+
+        assert_eq!(
+            tool_use_hint(&line(
+                r#"{"filePath":"src/db.rs","offset":100,"limit":200}"#
+            ))
+            .as_deref(),
+            Some("src/db.rs:100:200")
+        );
+        assert_eq!(
+            tool_use_hint(&line(r#"{"path":"src/db.rs","offset":42}"#)).as_deref(),
+            Some("src/db.rs:42")
+        );
+        assert_eq!(
+            tool_use_hint(&line(r#"{"filePath":"src/db.rs","limit":50}"#)).as_deref(),
+            Some("src/db.rs::50")
+        );
+        assert_eq!(
+            tool_use_hint(&line(r#"{"filePath":"src/db.rs"}"#)).as_deref(),
+            Some("src/db.rs")
+        );
+        assert_eq!(
+            tool_use_hint(&line(r#"{"filePath":"src/db.rs","offset":0,"limit":0}"#)).as_deref(),
+            Some("src/db.rs:0:0")
+        );
+    }
+
+    #[test]
+    fn opencode_non_read_hints_ignore_offset_and_limit() {
+        let line = |tool: &str, input: &str| {
+            r#"{"type":"tool_use","part":{"tool":""#.to_string()
+                + tool
+                + r#"","state":{"input":"#
+                + input
+                + r#"}}}"#
+        };
+
+        assert_eq!(
+            tool_use_hint(&line("bash", r#"{"command":"cargo test","offset":1}"#)).as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            tool_use_hint(&line("grep", r#"{"pattern":"TODO","limit":10}"#)).as_deref(),
+            Some("TODO")
+        );
+        assert_eq!(
+            tool_use_hint(&line(
+                "edit",
+                r#"{"filePath":"src/db.rs","offset":10,"limit":20}"#
+            ))
+            .as_deref(),
+            Some("src/db.rs")
+        );
     }
 }
