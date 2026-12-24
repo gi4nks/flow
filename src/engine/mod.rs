@@ -13,10 +13,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::config::{
-    apply_profile_override, apply_workflow_override, effective_max_turns_per_step,
-    load_resolved_config, startup_details, HookConfig, HooksConfig, ProjectConfig,
-};
+use crate::config::{effective_max_turns_per_step, HookConfig, HooksConfig, ProjectConfig};
 use crate::context::packer::{pack_context, PackRequest};
 use crate::context::skills::{select_skills, stage_selected_skills, SkillIndex};
 use crate::engine::plan::{parse_plan, validate_plan, PlanDocument, PlanTask};
@@ -89,6 +86,10 @@ pub struct ContextOptions {
     /// Global config path used by the CLI; needed when reconstructing
     /// `ResolvedConfig` in phases so custom workflows/profiles are preserved.
     pub global_config_path: Option<PathBuf>,
+    /// Pre-resolved startup detail line from the CLI's `ResolvedConfig`, so
+    /// phase headers reflect CLI overrides without replaying them from the
+    /// project config.
+    pub startup_details: Option<String>,
 }
 
 impl Default for ContextOptions {
@@ -113,6 +114,7 @@ impl Default for ContextOptions {
             store: None,
             profile_name: None,
             global_config_path: None,
+            startup_details: None,
         }
     }
 }
@@ -272,17 +274,12 @@ async fn run_plan_phase(
         .as_deref()
         .or(ctx_opts.project_config.profile.as_deref())
         .unwrap_or("default");
-    let mut resolved =
-        load_resolved_config(ctx_opts.global_config_path.as_deref(), &opts.repo_dir)?;
-    apply_workflow_override(&mut resolved, ctx_opts.project_config.workflow.clone())?;
-    apply_profile_override(&mut resolved, ctx_opts.project_config.profile.clone())?;
-    let details = startup_details(&resolved, PhaseKind::Step);
     println!(
         "{}",
         color::banner(&format_startup_header_with_details(
             mode_label,
             &ctx_opts.project_name,
-            Some(&details),
+            ctx_opts.startup_details.as_deref(),
         ))
     );
     if ctx_opts.project_config.git.auto_branch && is_repo {

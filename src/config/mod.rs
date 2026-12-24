@@ -712,9 +712,10 @@ fn format_phase_routing(runner: &str, model: Option<&str>) -> String {
 /// `plan: ...` or their own phase label. With no active workflow (`--profile`
 /// override or profile-only `.flow.toml`) it renders
 /// `profile: <name> · <runner>[ · <model>]`, omitting `<runner> · ` when the
-/// runner equals the profile name.
+/// runner equals the profile name. An implicit workflow materialized by
+/// `--plan-profile` / `--step-profile` counts as an active workflow.
 pub fn startup_details(resolved: &ResolvedConfig, phase: PhaseKind) -> String {
-    if resolved.active_workflow_name.is_none() {
+    if resolved.active_workflow.is_none() {
         let profile = resolved.active_profile_name.as_str();
         let runner = phase_runner_spec(resolved, phase);
         let head = if runner == profile {

@@ -1,5 +1,6 @@
 use std::fs;
 
+use flow::cli::context_options_from;
 use flow::config::{
     apply_phase_profile_overrides, apply_profile_override, apply_workflow_override,
     effective_max_turns_per_step, init_project_config, load_resolved_config,
@@ -7,6 +8,7 @@ use flow::config::{
     timeout_sec_for_phase, upgrade_global_config, ContextConfig, HookMode,
 };
 use flow::runners::PhaseKind;
+use flow::ui::format_startup_header_with_details;
 
 #[test]
 fn hooks_config_defaults_parsing_and_unknown_field_rejection() {
@@ -1156,5 +1158,101 @@ complete = "step-p"
     assert_eq!(
         startup_details(&resolved, PhaseKind::Step),
         "profile: other-p · native:other-prov · other-only-model"
+    );
+}
+
+#[test]
+fn plan_header_startup_details_follow_cli_routing_over_project_profile() {
+    let dir = tempdir().expect("tempdir");
+    let global_path = dir.path().join("config.toml");
+    fs::write(
+        &global_path,
+        r#"
+[profiles.local-fast]
+runner = "pi-dev"
+
+[profiles.opencode]
+runner = "opencode"
+model = "opencode/hy4-flash-free"
+
+[workflows.opencode]
+plan = "opencode"
+step = "opencode"
+triage = "opencode"
+handoff = "opencode"
+complete = "opencode"
+"#,
+    )
+    .expect("write global");
+    fs::write(
+        dir.path().join(".flow.toml"),
+        "project = \"sunflower\"\nprofile = \"local-fast\"\n",
+    )
+    .expect("write project");
+
+    // CLI --workflow opencode in main.rs override order: the carried startup
+    // details must reflect the real opencode routing, not project.profile.
+    let mut resolved = load_resolved_config(Some(&global_path), dir.path()).expect("load");
+    apply_workflow_override(&mut resolved, Some("opencode".into())).expect("--workflow");
+    apply_profile_override(&mut resolved, None).expect("--profile");
+    apply_phase_profile_overrides(&mut resolved, None, None).expect("phase profiles");
+    let opts = context_options_from(&resolved);
+    let header = format_startup_header_with_details(
+        "opencode",
+        &opts.project_name,
+        opts.startup_details.as_deref(),
+    );
+    assert_eq!(header.lines().count(), 2, "{header}");
+    assert!(header.contains("opencode"), "{header}");
+    assert!(header.contains("opencode/hy4-flash-free"), "{header}");
+    assert!(!header.contains("pi-dev"), "{header}");
+    assert!(!header.contains("profile:"), "{header}");
+    assert_eq!(
+        opts.startup_details.as_deref(),
+        Some("step: opencode · opencode/hy4-flash-free | plan: same")
+    );
+    // `flow analyze` renders the PLAN-phase detail line.
+    assert_eq!(
+        startup_details(&resolved, PhaseKind::Plan),
+        "plan: opencode · opencode/hy4-flash-free"
+    );
+
+    // CLI --profile local-fast keeps the profile-only detail line.
+    let mut resolved = load_resolved_config(Some(&global_path), dir.path()).expect("reload");
+    apply_workflow_override(&mut resolved, None).expect("--workflow");
+    apply_profile_override(&mut resolved, Some("local-fast".into())).expect("--profile");
+    apply_phase_profile_overrides(&mut resolved, None, None).expect("phase profiles");
+    let opts = context_options_from(&resolved);
+    assert_eq!(
+        opts.startup_details.as_deref(),
+        Some("profile: local-fast · pi-dev")
+    );
+
+    // Implicit workflow from --plan-profile / --step-profile must be reflected
+    // in both the carried detail line and the `flow analyze` PLAN line.
+    let mut resolved = load_resolved_config(Some(&global_path), dir.path()).expect("reload");
+    apply_workflow_override(&mut resolved, None).expect("--workflow");
+    apply_profile_override(&mut resolved, None).expect("--profile");
+    apply_phase_profile_overrides(&mut resolved, Some("opencode".into()), None)
+        .expect("--plan-profile");
+    let opts = context_options_from(&resolved);
+    assert_eq!(
+        opts.startup_details.as_deref(),
+        Some("step: pi-dev | plan: opencode · opencode/hy4-flash-free")
+    );
+    assert_eq!(
+        startup_details(&resolved, PhaseKind::Plan),
+        "plan: opencode · opencode/hy4-flash-free"
+    );
+
+    let mut resolved = load_resolved_config(Some(&global_path), dir.path()).expect("reload");
+    apply_workflow_override(&mut resolved, None).expect("--workflow");
+    apply_profile_override(&mut resolved, None).expect("--profile");
+    apply_phase_profile_overrides(&mut resolved, None, Some("opencode".into()))
+        .expect("--step-profile");
+    let opts = context_options_from(&resolved);
+    assert_eq!(
+        opts.startup_details.as_deref(),
+        Some("step: opencode · opencode/hy4-flash-free | plan: pi-dev")
     );
 }
