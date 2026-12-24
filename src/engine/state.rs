@@ -54,6 +54,9 @@ pub struct RunControlState {
 const TOOL_LOOP_WINDOW: usize = 24;
 /// Consecutive identical single-tool calls (without edits) that trip the breaker.
 const SINGLE_TOOL_LOOP_REPEATS: usize = 4;
+/// Consecutive identical `read` calls (without edits) that trip the breaker.
+/// Reads of large files are legitimately paginated, so they get more headroom.
+const READ_TOOL_LOOP_REPEATS: usize = 6;
 /// Consecutive identical multi-tool cycles (period 2..=6, without edits) that trip the breaker.
 const CYCLE_TOOL_LOOP_REPEATS: usize = 3;
 /// Maximum cycle length checked by the tool-loop breaker.
@@ -138,19 +141,29 @@ impl RunControlState {
     }
 
     /// Detects repetitive non-edit tool-call loops at the tail of `recent_non_edit_tools`:
-    /// - Period 1: the exact same `(tool, hint)` repeated `SINGLE_TOOL_LOOP_REPEATS` times.
+    /// - Period 1: the exact same `(tool, hint)` repeated `READ_TOOL_LOOP_REPEATS` times for
+    ///   `read` and `SINGLE_TOOL_LOOP_REPEATS` times for other non-edit tools.
     /// - Period 2..=6: the exact same sequence repeated `CYCLE_TOOL_LOOP_REPEATS` times.
     pub fn detect_tool_loop(&self) -> Option<String> {
         let n = self.recent_non_edit_tools.len();
-        if n >= SINGLE_TOOL_LOOP_REPEATS {
+        let repeats = if self
+            .recent_non_edit_tools
+            .last()
+            .is_some_and(|(tool, _)| tool == "read")
+        {
+            READ_TOOL_LOOP_REPEATS
+        } else {
+            SINGLE_TOOL_LOOP_REPEATS
+        };
+        if n >= repeats {
             let last = &self.recent_non_edit_tools[n - 1];
-            if self.recent_non_edit_tools[n - SINGLE_TOOL_LOOP_REPEATS..n]
+            if self.recent_non_edit_tools[n - repeats..n]
                 .iter()
                 .all(|item| item == last)
             {
                 return Some(format!(
                     "tool-call loop detected: '{}' repeated {}x without edits",
-                    last.0, SINGLE_TOOL_LOOP_REPEATS
+                    last.0, repeats
                 ));
             }
         }
@@ -430,17 +443,17 @@ mod tests {
 
     #[test]
     fn detects_repeated_single_tool_and_multi_tool_cycles_and_resets_on_edit() {
-        // Period-1 loop: 3 identical reads are allowed; 4th trips breaker.
+        // Period-1 loop: 3 identical grep calls are allowed; 4th trips breaker.
         let mut s = RunControlState::default();
         for _ in 0..3 {
-            s.on_tool_start("read", Some("src/engine/mod.rs"));
+            s.on_tool_start("grep", Some("pattern"));
             assert!(s.detect_tool_loop().is_none());
         }
-        s.on_tool_start("read", Some("src/engine/mod.rs"));
+        s.on_tool_start("grep", Some("pattern"));
         assert!(s
             .detect_tool_loop()
             .as_deref()
-            .is_some_and(|m| m.contains("read")));
+            .is_some_and(|m| m.contains("grep")));
 
         // An edit resets the window cleanly.
         s.on_tool_start("edit", Some("src/engine/mod.rs"));
@@ -472,6 +485,36 @@ mod tests {
             .check_abort(2)
             .as_deref()
             .is_some_and(|m| m.contains("live turn cap exceeded")));
+    }
+
+    #[test]
+    fn read_loop_breaker_allows_paginated_reads() {
+        let mut s = RunControlState::default();
+        for _ in 0..4 {
+            s.on_tool_start("read", Some("src/db.rs"));
+            assert!(s.detect_tool_loop().is_none());
+        }
+        for _ in 0..2 {
+            s.on_tool_start("read", Some("src/db.rs"));
+        }
+        assert!(s
+            .detect_tool_loop()
+            .as_deref()
+            .is_some_and(|m| m.contains("read") && m.contains("6x")));
+    }
+
+    #[test]
+    fn non_read_single_tool_loop_still_trips_at_four() {
+        let mut s = RunControlState::default();
+        for _ in 0..3 {
+            s.on_tool_start("grep", Some("pattern"));
+            assert!(s.detect_tool_loop().is_none());
+        }
+        s.on_tool_start("grep", Some("pattern"));
+        assert!(s
+            .detect_tool_loop()
+            .as_deref()
+            .is_some_and(|m| m.contains("grep") && m.contains("4x")));
     }
 
     #[test]
