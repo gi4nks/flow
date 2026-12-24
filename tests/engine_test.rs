@@ -1186,7 +1186,10 @@ impl PhaseRunner for MaxTurnsStepRunner {
                     .await;
                 Ok(PhaseResult {
                     exit_code: 0,
-                    output_text: format!("native runner exceeded max_tool_turns ({})", self.max_turns),
+                    output_text: format!(
+                        "native runner exceeded max_tool_turns ({})",
+                        self.max_turns
+                    ),
                 })
             } else {
                 let content = fs::read_to_string(req.repo_dir.join("PLAN.md"))?;
@@ -1251,9 +1254,7 @@ async fn max_turns_reached_with_failing_verify_fails_closed_with_tail() {
     let verify_cmd = "echo MAX_TURNS_VERIFY_TAIL_MARKER >&2; exit 1";
     fs::write(
         dir.path().join("PLAN.md"),
-        format!(
-            "# Plan\n\n- [ ] **T1**: Implement feature | Verify: `{verify_cmd}`\n"
-        ),
+        format!("# Plan\n\n- [ ] **T1**: Implement feature | Verify: `{verify_cmd}`\n"),
     )
     .expect("write PLAN.md");
 
