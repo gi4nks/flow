@@ -92,6 +92,15 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.3.4] (2026-12-24)
+
+* 4fcf4c0 chore(flow): complete remaining changes
+* 4f551de feat(flow): T1 — In `src/config/mod.rs`, add a small `insert_root_comments` helper that inserts a comment block immediately before the first line starting with `[` (with a blank line separating root keys from tables), use it in `init_project_config` so `# max_turns_per_step = 25` and `# plan_gate_mode = "warn"` precede every `[table]` while clearly marking the `# error_profile = "auto"` note as belonging to `[verify]`, and remove the misleading project-level guardrail keys from `setup_global_config` so the generated global config stays valid and unambiguous.
+* 76e8425 chore(flow): complete remaining changes
+* ab5fccf feat(flow): T2 — Color-coded column table for `flow queue`, global status counts, active-first ordering, compact goal/age cells, and configurable per-project max_turns_per_step = 60
+* 5cdfda8 feat(flow): T1 — In `src/store/mod.rs`, add `queue_status_counts(&self) -> Result<Vec<(String, i64)>, FlowError>` running `SELECT status, COUNT(*) FROM queue GROUP BY status`, and change `list_queue_jobs_filtered` ordering to `ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'running' THEN 1 WHEN 'interrupted' THEN 2 WHEN 'failed' THEN 3 WHEN 'done' THEN 4 ELSE 5 END, id DESC`. In `tests/store_test.rs`, add assertions for global status counts (including zero rows / multiple statuses) and active-first ordering with `id DESC` within the same status, while keeping the existing same-status ordering test green.
+
+
 ## [1.3.3] (2026-12-24)
 
 * 17bc0e5 chore(flow): complete remaining changes
