@@ -621,6 +621,7 @@ fn queue_run_quiet_suppresses_terminal_output_but_writes_log() {
 fn execute_job_rejects_stale_snapshot_when_job_was_cancelled() {
     use flow::cli::queue::execute_job;
 
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
     let env = TestEnv::new();
     let id = env.enqueue(&env.repo_a, &["history"]);
 
@@ -859,4 +860,82 @@ fn watch_shutdown_finishes_inflight_job_and_leaves_next_pending() {
 
     let j2 = store.get_queue_job(id2).unwrap().unwrap();
     assert_eq!(j2.status, "pending");
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_shutdown_still_enforces_job_timeout_on_hung_job() {
+    use std::time::{Duration, Instant};
+
+    use flow::cli::queue::{
+        request_shutdown, reset_shutdown_flag, run_queue_with_exe_options, shutdown_requested,
+    };
+
+    struct ShutdownGuard;
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            reset_shutdown_flag();
+        }
+    }
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let _guard = ShutdownGuard;
+    reset_shutdown_flag();
+    assert!(!shutdown_requested());
+
+    let env = TestEnv::new();
+    let id = env.enqueue(&env.repo_a, &["-c", "sleep 60"]);
+
+    let store = env.open_store();
+    let signaler_store = store.clone();
+    let signaler = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if signaler_store
+                .get_queue_job(id)
+                .unwrap()
+                .map(|j| j.status == "running")
+                .unwrap_or(false)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "hung job never entered running state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        request_shutdown();
+    });
+
+    let timeout = Duration::from_secs(1);
+    let started = Instant::now();
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        true,
+        false,
+        true,
+        timeout.as_secs(),
+    )
+    .unwrap();
+    signaler.join().unwrap();
+
+    assert!(
+        started.elapsed() < timeout + Duration::from_secs(1),
+        "hung job took too long under shutdown + timeout: {:?}",
+        started.elapsed()
+    );
+
+    let job = store.get_queue_job(id).unwrap().unwrap();
+    assert_eq!(job.status, "failed");
+    assert!(
+        job.last_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"),
+        "unexpected last_error: {:?}",
+        job.last_error
+    );
 }
