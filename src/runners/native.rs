@@ -11,7 +11,9 @@ use crate::context::packer::chars_to_tokens;
 use crate::error::FlowError;
 use crate::runners::tools::{execute_tool_with_pre_exec, tool_definitions_json};
 use crate::runners::usage::{OpenAiUsageAdapter, UsageAdapter};
-use crate::runners::{BoxFuture, PhaseRequest, PhaseResult, PhaseRunner, RunEvent, ToolAccess};
+use crate::runners::{
+    BoxFuture, PhaseKind, PhaseRequest, PhaseResult, PhaseRunner, RunEvent, ToolAccess,
+};
 
 /// Default tool-turn cap applied when no explicit cap is configured.
 pub const DEFAULT_MAX_TOOL_TURNS: usize = 25;
@@ -1505,6 +1507,18 @@ impl PhaseRunner for NativeOpenAiRunner {
                         "content": content
                     }));
                 }
+            }
+
+            // `T2`: when the tool-turn cap is exhausted during a STEP, report
+            // it as a structured outcome (with a `MaxTurnsReached` event) so
+            // the engine can still run the task's Verify: command. All other
+            // phases keep the fail-closed error behavior.
+            if req.phase == PhaseKind::Step {
+                let _ = events.send(RunEvent::MaxTurnsReached { max_turns }).await;
+                return Ok(PhaseResult {
+                    exit_code: 0,
+                    output_text: format!("native runner exceeded max_tool_turns ({max_turns})"),
+                });
             }
 
             Err(FlowError::Runner(format!(
