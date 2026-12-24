@@ -271,16 +271,6 @@ pub fn run_queue_with_options(
     watch: bool,
     stop_on_fail: bool,
     quiet: bool,
-) -> Result<(), FlowError> {
-    run_queue_with_options_ext(global_path, cwd, watch, stop_on_fail, quiet, 0)
-}
-
-pub fn run_queue_with_options_ext(
-    global_path: Option<&Path>,
-    cwd: &Path,
-    watch: bool,
-    stop_on_fail: bool,
-    quiet: bool,
     job_timeout_secs: u64,
 ) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
@@ -295,7 +285,7 @@ pub fn run_queue_with_options_ext(
     let store = RunStore::open(&db_path)?;
     let exe = std::env::current_exe()
         .map_err(|e| FlowError::Runner(format!("failed to resolve current executable: {e}")))?;
-    run_queue_with_exe_options_ext(
+    run_queue_with_exe_options(
         &store,
         &state_dir,
         &exe,
@@ -307,17 +297,6 @@ pub fn run_queue_with_options_ext(
 }
 
 pub fn run_queue_with_exe_options(
-    store: &RunStore,
-    state_dir: &Path,
-    exe: &Path,
-    watch: bool,
-    stop_on_fail: bool,
-    quiet: bool,
-) -> Result<(), FlowError> {
-    run_queue_with_exe_options_ext(store, state_dir, exe, watch, stop_on_fail, quiet, 0)
-}
-
-pub fn run_queue_with_exe_options_ext(
     store: &RunStore,
     state_dir: &Path,
     exe: &Path,
@@ -786,8 +765,16 @@ mod tests {
         )
         .unwrap();
 
-        run_queue_with_exe_options(&store, dir.path(), Path::new("/bin/sh"), false, true, false)
-            .unwrap();
+        run_queue_with_exe_options(
+            &store,
+            dir.path(),
+            Path::new("/bin/sh"),
+            false,
+            true,
+            false,
+            0,
+        )
+        .unwrap();
 
         let stale_job = store.get_queue_job(stale).unwrap().unwrap();
         assert_eq!(stale_job.status, "interrupted");
@@ -921,8 +908,16 @@ mod tests {
 
         let (dir, store) = open_test_store();
         let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
-        run_queue_with_exe_options(&store, dir.path(), Path::new("/bin/sh"), false, false, true)
-            .unwrap();
+        run_queue_with_exe_options(
+            &store,
+            dir.path(),
+            Path::new("/bin/sh"),
+            false,
+            false,
+            true,
+            0,
+        )
+        .unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
         assert_eq!(job.status, "done");
         assert_eq!(fs::read_to_string(job.log_path.unwrap()).unwrap(), raw_log);
@@ -936,6 +931,7 @@ mod tests {
             false,
             false,
             false,
+            0,
         )
         .unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
