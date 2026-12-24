@@ -92,6 +92,14 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.3.6] (2026-12-24)
+
+* 3e1ce5b chore(flow): complete remaining changes
+* 2e65e67 feat(flow): T2 — In `src/config/mod.rs`, replace `startup_details` with a phase-scoped detail-line composer using `profile_for_phase`, `phase_runner_spec`, `provider_for_phase`, and `resolved.active_workflow_name` (never inspect another phase's provider; omit ` · <model>` only when no model can be determined): workflow active + `PhaseKind::Step` -> `step: <step_runner>[ · <step_model>]` plus ` | plan: same` when PLAN resolves to the same runner and model, else ` | plan: <plan_runner>[ · <plan_model>]` (no `workflow=` or `profile=`); `active_workflow_name.is_none()` (`--profile` override or profile-only `.flow.toml`) -> `profile: <active_profile_name> · <runner>[ · <model>]`, omitting `<runner> · ` when runner equals profile name (e.g. `profile: opencode · opencode/hy4-flash-free`); `PhaseKind::Plan` -> `plan: <plan_runner>[ · <plan_model>]` (or the profile-only shape). Update tests in `tests/config_test.rs` (and `tests/router_test.rs` if needed) to assert exact strings for `local-native` (step + `plan: same`), `hybrid` (plan divergence), `opencode` profile-only and `--profile` override, and `flow analyze` PLAN-phase rendering
+* 5c837e6 feat(flow): T1 — In `src/ui/mod.rs`, change `format_startup_header_with_details(mode, project, details)` to emit TWO lines: line 1 remains exactly `⚡ flow v{version} · {mode} · {project}` (identical to `flow queue`), line 2 is `  {color::dim(details)}` when `details` is `Some(non-empty)` (no second line for `None` or empty), and no details text on line 1; keep `format_startup_header` delegating with `None`. Update the unit tests to assert exact two-line output with/without details and `NO_COLOR`/`CLICOLOR_FORCE` dim behavior
+* 5b95762 fix(engine): carry global config path into phase-resolved config (custom workflows in PLAN phase)
+
+
 ## [1.3.5] (2026-12-24)
 
 * ed8133c chore(flow): complete remaining changes
