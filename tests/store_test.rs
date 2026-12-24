@@ -452,7 +452,9 @@ fn store_queue_helpers_remove_filtered_and_repo_exclusion() {
     assert_eq!(all[2].id, id1);
 
     // Limit caps rows.
-    let capped = store.list_queue_jobs_filtered(None, 2).expect("list capped");
+    let capped = store
+        .list_queue_jobs_filtered(None, 2)
+        .expect("list capped");
     assert_eq!(capped.len(), 2);
     assert_eq!(capped[0].id, id3);
     assert_eq!(capped[1].id, id2);
@@ -496,7 +498,9 @@ fn store_queue_helpers_remove_filtered_and_repo_exclusion() {
     assert!(store.get_queue_job(id3).expect("get id3").is_none());
 
     // Remaining job is untouched.
-    let remaining = store.list_queue_jobs_filtered(None, 10).expect("list remaining");
+    let remaining = store
+        .list_queue_jobs_filtered(None, 10)
+        .expect("list remaining");
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, id2);
 }

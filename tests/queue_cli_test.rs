@@ -345,7 +345,10 @@ fn queue_remove_deletes_row_and_log_and_honors_force_and_keep_log() {
     );
     assert!(rm2.status.success());
     assert!(store.get_queue_job(id2).unwrap().is_none());
-    assert!(Path::new(&log2).exists(), "--keep-log should preserve the log");
+    assert!(
+        Path::new(&log2).exists(),
+        "--keep-log should preserve the log"
+    );
 
     // Running jobs are refused without --force, removed with it.
     let id3 = env.enqueue(&env.repo_a, &["history"]);
@@ -393,9 +396,7 @@ fn queue_list_supports_status_limit_and_quiet_run() {
     assert!(out.contains(&format!("#{id1} [done]")));
     assert!(out.contains(&format!("#{id2} [done]")));
     assert!(out.contains(&format!("#{id3} [done]")));
-    assert!(out.contains(
-        "Summary: pending=0 running=0 failed=0 interrupted=0 done=3 cancelled=0"
-    ));
+    assert!(out.contains("Summary: pending=0 running=0 failed=0 interrupted=0 done=3 cancelled=0"));
 
     // --limit caps rows (newest first).
     let limited = env.flow(&env.repo_a, &["queue", "--limit", "2"]);
@@ -425,8 +426,14 @@ fn queue_list_supports_status_limit_and_quiet_run() {
         String::from_utf8_lossy(&quiet.stderr)
     );
     let qout = String::from_utf8_lossy(&quiet.stdout);
-    assert!(!qout.contains("flow v"), "banner leaked with --quiet: {qout:?}");
-    assert!(!qout.contains("[queue #"), "job lines leaked with --quiet: {qout:?}");
+    assert!(
+        !qout.contains("flow v"),
+        "banner leaked with --quiet: {qout:?}"
+    );
+    assert!(
+        !qout.contains("[queue #"),
+        "job lines leaked with --quiet: {qout:?}"
+    );
 
     let store = env.open_store();
     assert_eq!(store.get_queue_job(id5).unwrap().unwrap().status, "done");
@@ -625,15 +632,7 @@ fn execute_job_rejects_stale_snapshot_when_job_was_cancelled() {
 
     let logs_dir = env.state_dir.join("queue-logs");
     fs::create_dir_all(&logs_dir).unwrap();
-    let ok = execute_job(
-        &store,
-        &logs_dir,
-        Path::new("/bin/sh"),
-        &snapshot,
-        true,
-        0,
-    )
-    .unwrap();
+    let ok = execute_job(&store, &logs_dir, Path::new("/bin/sh"), &snapshot, true, 0).unwrap();
     assert!(!ok);
 
     let job = store.get_queue_job(id).unwrap().unwrap();
