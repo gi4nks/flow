@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -149,13 +150,23 @@ pub fn run_queue(
     watch: bool,
     stop_on_fail: bool,
 ) -> Result<(), FlowError> {
+    run_queue_with_options(global_path, cwd, watch, stop_on_fail, false)
+}
+
+pub fn run_queue_with_options(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let state_dir = state_dir_for_db(&db_path);
     let store = RunStore::open(&db_path)?;
     let exe = std::env::current_exe()
         .map_err(|e| FlowError::Runner(format!("failed to resolve current executable: {e}")))?;
-    run_queue_with_exe(&store, &state_dir, &exe, watch, stop_on_fail)
+    run_queue_with_exe_options(&store, &state_dir, &exe, watch, stop_on_fail, quiet)
 }
 
 pub fn run_queue_with_exe(
@@ -165,9 +176,20 @@ pub fn run_queue_with_exe(
     watch: bool,
     stop_on_fail: bool,
 ) -> Result<(), FlowError> {
+    run_queue_with_exe_options(store, state_dir, exe, watch, stop_on_fail, false)
+}
+
+pub fn run_queue_with_exe_options(
+    store: &RunStore,
+    state_dir: &Path,
+    exe: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+) -> Result<(), FlowError> {
     let _lock = QueueLock::try_acquire(&state_dir.join("queue.lock"))?;
     let recovered = store.mark_running_queue_interrupted()?;
-    if recovered > 0 {
+    if recovered > 0 && !quiet {
         let _ = write_stdout_line(&format!(
             "Recovered {recovered} stale running queue job(s) as interrupted."
         ));
@@ -187,7 +209,7 @@ pub fn run_queue_with_exe(
             break;
         };
 
-        let ok = execute_job(store, &logs_dir, exe, &job)?;
+        let ok = execute_job(store, &logs_dir, exe, &job, quiet)?;
         if !ok && stop_on_fail {
             failed_repos.insert(job.repo_path);
         }
@@ -210,47 +232,200 @@ fn next_eligible_pending_job(
         .find(|j| j.status == "pending" && !failed_repos.contains(&j.repo_path)))
 }
 
+/// Remove ANSI CSI/OSC/escape sequences while passing all other bytes (including
+/// split UTF-8 sequences) through unchanged.
+pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] != 0x1b {
+            out.push(input[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if i >= input.len() {
+            break;
+        }
+        match input[i] {
+            b'[' => {
+                i += 1;
+                while i < input.len() {
+                    let b = input[i];
+                    i += 1;
+                    if (0x40..=0x7e).contains(&b) {
+                        break;
+                    }
+                }
+            }
+            b']' | b'P' | b'^' | b'_' | b'X' => {
+                i += 1;
+                while i < input.len() {
+                    if input[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if input[i] == 0x1b && i + 1 < input.len() && input[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            _ => {
+                while i < input.len() && (0x20..=0x2f).contains(&input[i]) {
+                    i += 1;
+                }
+                if i < input.len() {
+                    i += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Read chunks from `reader` immediately flushing raw bytes to `parent` and
+/// ANSI-stripped bytes to `log`.
+pub fn tee_stream<R: Read, P: Write, L: Write>(
+    mut reader: R,
+    parent: &mut P,
+    log: &mut L,
+) -> Result<(), FlowError> {
+    let mut buf = [0u8; 8192];
+    let mut parent_broken = false;
+    loop {
+        let n = reader.read(&mut buf).map_err(FlowError::Io)?;
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n];
+        if !parent_broken {
+            match parent.write_all(chunk).and_then(|()| parent.flush()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::BrokenPipe => parent_broken = true,
+                Err(e) => return Err(FlowError::Io(e)),
+            }
+        }
+        log.write_all(&strip_ansi(chunk)).map_err(FlowError::Io)?;
+        log.flush().map_err(FlowError::Io)?;
+    }
+    Ok(())
+}
+
+fn short_command(cmd: &str) -> String {
+    if cmd.chars().count() > 80 {
+        format!("{}...", cmd.chars().take(77).collect::<String>())
+    } else {
+        cmd.to_string()
+    }
+}
+
 fn execute_job(
     store: &RunStore,
     logs_dir: &Path,
     exe: &Path,
     job: &QueueJob,
+    quiet: bool,
 ) -> Result<bool, FlowError> {
     let args: Vec<String> = match serde_json::from_str(&job.args_json) {
         Ok(a) => a,
         Err(e) => {
-            store.finish_queue_job(job.id, "failed", Some(&format!("invalid args_json: {e}")))?;
+            let err = format!("invalid args_json: {e}");
+            store.finish_queue_job(job.id, "failed", Some(&err))?;
+            if !quiet {
+                write_stdout_line(&format!("[queue #{}] failed: {err}", job.id))?;
+            }
             return Ok(false);
         }
     };
 
     let log_path = logs_dir.join(format!("{}.log", job.id));
     let log_file = File::create(&log_path)?;
-    let stderr_file = log_file.try_clone()?;
 
     store.mark_queue_job_running(job.id, &log_path.display().to_string())?;
 
-    let status = Command::new(exe)
-        .args(&args)
-        .current_dir(&job.repo_path)
-        .env(FLOW_QUEUE_JOB_ID_ENV, job.id.to_string())
-        .stdout(Stdio::from(log_file))
-        .stderr(Stdio::from(stderr_file))
-        .status();
+    if !quiet {
+        write_stdout_line(&format!(
+            "[queue #{}] {} — {}",
+            job.id,
+            job.repo_path,
+            short_command(&args.join(" "))
+        ))?;
+    }
 
-    match status {
-        Ok(s) if s.success() => {
+    let mut cmd = Command::new(exe);
+    cmd.args(&args)
+        .current_dir(&job.repo_path)
+        .env(FLOW_QUEUE_JOB_ID_ENV, job.id.to_string());
+
+    if !quiet && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+        cmd.env("CLICOLOR_FORCE", "1");
+    }
+
+    let result: Result<(), String> = if quiet {
+        let stderr_file = log_file.try_clone()?;
+        match cmd
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(stderr_file))
+            .status()
+        {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("exit status: {s}")),
+            Err(e) => Err(format!("spawn error: {e}")),
+        }
+    } else {
+        match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            Ok(mut child) => {
+                let child_stdout = child.stdout.take().expect("piped stdout");
+                let child_stderr = child.stderr.take().expect("piped stderr");
+                let mut stdout_log = log_file.try_clone()?;
+                let mut stderr_log = log_file.try_clone()?;
+
+                let stdout_thread = std::thread::spawn(move || {
+                    tee_stream(child_stdout, &mut io::stdout(), &mut stdout_log)
+                });
+                let stderr_thread = std::thread::spawn(move || {
+                    tee_stream(child_stderr, &mut io::stderr(), &mut stderr_log)
+                });
+
+                let status = child.wait();
+                let tee_result: Result<(), String> = (|| {
+                    let stdout_res = stdout_thread
+                        .join()
+                        .map_err(|_| "stdout tee thread panicked".to_string())?;
+                    stdout_res.map_err(|e| format!("stdout tee error: {e}"))?;
+                    let stderr_res = stderr_thread
+                        .join()
+                        .map_err(|_| "stderr tee thread panicked".to_string())?;
+                    stderr_res.map_err(|e| format!("stderr tee error: {e}"))?;
+                    Ok(())
+                })();
+                let status_result = match status {
+                    Ok(s) if s.success() => Ok(()),
+                    Ok(s) => Err(format!("exit status: {s}")),
+                    Err(e) => Err(format!("spawn error: {e}")),
+                };
+                tee_result.and(status_result)
+            }
+            Err(e) => Err(format!("spawn error: {e}")),
+        }
+    };
+
+    match result {
+        Ok(()) => {
             store.finish_queue_job(job.id, "done", None)?;
+            if !quiet {
+                write_stdout_line(&format!("[queue #{}] done", job.id))?;
+            }
             Ok(true)
         }
-        Ok(s) => {
-            let err = format!("exit status: {s}");
+        Err(err) => {
             store.finish_queue_job(job.id, "failed", Some(&err))?;
-            Ok(false)
-        }
-        Err(e) => {
-            let err = format!("spawn error: {e}");
-            store.finish_queue_job(job.id, "failed", Some(&err))?;
+            if !quiet {
+                let summary = err.strip_prefix("exit status: ").unwrap_or(&err);
+                write_stdout_line(&format!("[queue #{}] failed: {summary}", job.id))?;
+            }
             Ok(false)
         }
     }
@@ -260,15 +435,13 @@ pub fn format_queue_job(job: &QueueJob) -> String {
     let cmd = serde_json::from_str::<Vec<String>>(&job.args_json)
         .map(|args| args.join(" "))
         .unwrap_or_else(|_| job.args_json.clone());
-    let short_cmd = if cmd.chars().count() > 80 {
-        format!("{}...", cmd.chars().take(77).collect::<String>())
-    } else {
-        cmd
-    };
 
     let mut parts = vec![format!(
         "#{} [{}] {} — {}",
-        job.id, job.status, job.repo_path, short_cmd
+        job.id,
+        job.status,
+        job.repo_path,
+        short_command(&cmd)
     )];
     if let Some(run_id) = &job.run_id {
         parts.push(format!("run={run_id}"));
@@ -411,6 +584,70 @@ mod tests {
         let log3 = fs::read_to_string(job3.log_path.unwrap()).unwrap();
         assert!(log3.contains(&format!("ok-b {j3}")));
         assert!(log3.contains(&fs::canonicalize(&repo_b).unwrap().display().to_string()));
+    }
+
+    #[test]
+    fn strip_ansi_removes_csi_osc_and_escapes_and_preserves_split_utf8() {
+        let input = b"\x1b[1;32mhello\x1b[0m \x1b]0;title\x07\x1b(Bcaf\xc3\xa9 \xe2\x9c\x93\n";
+        assert_eq!(strip_ansi(input), b"hello caf\xc3\xa9 \xe2\x9c\x93\n");
+
+        let utf8 = "café ✓".as_bytes();
+        for split in 0..=utf8.len() {
+            let mut combined = strip_ansi(&utf8[..split]);
+            combined.extend_from_slice(&strip_ansi(&utf8[split..]));
+            assert_eq!(combined, utf8);
+        }
+    }
+
+    #[test]
+    fn tee_stream_mirrors_raw_parent_bytes_and_writes_stripped_log_for_stdout_and_stderr() {
+        let stdout_payload = b"\x1b[1;36mstdout\x1b[0m caf\xc3\xa9\n";
+        let stderr_payload = b"\x1b[1;31mstderr\x1b[0m \x1b]0;title\x07oops\n";
+
+        let mut parent_out = Vec::new();
+        let mut log_out = Vec::new();
+        tee_stream(&stdout_payload[..], &mut parent_out, &mut log_out).unwrap();
+        assert_eq!(parent_out, stdout_payload);
+        assert_eq!(log_out, b"stdout caf\xc3\xa9\n");
+
+        let mut parent_err = Vec::new();
+        let mut log_err = Vec::new();
+        tee_stream(&stderr_payload[..], &mut parent_err, &mut log_err).unwrap();
+        assert_eq!(parent_err, stderr_payload);
+        assert_eq!(log_err, b"stderr oops\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_job_strips_ansi_from_tee_log_and_keeps_quiet_file_only_logging() {
+        let script = "printf '\\033[1;32mout\\033[0m\\n'; printf '\\033[1;31merr\\033[0m\\n' >&2";
+        let raw_log = "\x1b[1;32mout\x1b[0m\n\x1b[1;31merr\x1b[0m\n";
+
+        let (dir, store) = open_test_store();
+        let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+        run_queue_with_exe_options(&store, dir.path(), Path::new("/bin/sh"), false, false, true)
+            .unwrap();
+        let job = store.get_queue_job(id).unwrap().unwrap();
+        assert_eq!(job.status, "done");
+        assert_eq!(fs::read_to_string(job.log_path.unwrap()).unwrap(), raw_log);
+
+        let (dir, store) = open_test_store();
+        let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+        run_queue_with_exe_options(
+            &store,
+            dir.path(),
+            Path::new("/bin/sh"),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        let job = store.get_queue_job(id).unwrap().unwrap();
+        assert_eq!(job.status, "done");
+        assert_eq!(
+            fs::read_to_string(job.log_path.unwrap()).unwrap(),
+            "out\nerr\n"
+        );
     }
 
     #[test]
