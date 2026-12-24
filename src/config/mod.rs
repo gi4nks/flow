@@ -693,6 +693,22 @@ pub fn max_prompt_tokens_for_phase(resolved: &ResolvedConfig, phase: PhaseKind) 
         .unwrap_or(28_000)
 }
 
+/// Insert `comment_block` immediately before the first `[table]` header in
+/// `serialized`, with a blank line separating root keys from the tables.
+/// `toml::to_string_pretty` emits root keys first and tables afterwards, so
+/// appending root-key comments at the end binds them to the last table.
+fn insert_root_comments(serialized: &str, comment_block: &str) -> String {
+    let mut offset = 0;
+    for line in serialized.lines() {
+        if line.starts_with('[') {
+            let (root, tables) = serialized.split_at(offset);
+            return format!("{root}\n{comment_block}\n\n{tables}");
+        }
+        offset += line.len() + 1;
+    }
+    format!("{serialized}\n{comment_block}")
+}
+
 pub fn init_project_config(repo_dir: &Path, force: bool) -> Result<PathBuf, FlowError> {
     let path = repo_dir.join(".flow.toml");
     if path.exists() && !force {
@@ -727,13 +743,15 @@ pub fn init_project_config(repo_dir: &Path, force: bool) -> Result<PathBuf, Flow
 
     let serialized = toml::to_string_pretty(&cfg)
         .map_err(|e| FlowError::Config(format!("failed to serialize .flow.toml: {e}")))?;
-    let with_comments = format!(
-        "{serialized}\n# Optional execution & planning guardrails (uncomment to override defaults):\n\
-         # max_turns_per_step = 25          # Per-step turn cap (default: 25) to avoid runaway retry loops\n\
-         # plan_gate_mode = \"warn\"          # Plan Gate mode: \"warn\" (default) or \"block\" on risky combined refactors\n\
-         # [verify]\n\
-         # error_profile = \"auto\"           # Diagnostic extractor: \"auto\" | \"generic\" | \"cargo\" | \"ts\" | \"python\" | \"java\"\n"
+    let guardrail_comments = concat!(
+        "# Optional execution & planning guardrails (uncomment to override defaults):\n",
+        "# max_turns_per_step = 25          # Per-step turn cap (default: 25) to avoid runaway retry loops\n",
+        "# plan_gate_mode = \"warn\"          # Plan Gate mode: \"warn\" (default) or \"block\" on risky combined refactors\n",
+        "#\n",
+        "# For the [verify] section below (uncomment inside [verify], not at root):\n",
+        "# error_profile = \"auto\"           # Diagnostic extractor: \"auto\" | \"generic\" | \"cargo\" | \"ts\" | \"python\" | \"java\"",
     );
+    let with_comments = insert_root_comments(&serialized, guardrail_comments);
     fs::write(&path, with_comments)?;
     Ok(path)
 }
@@ -796,13 +814,7 @@ pub fn setup_global_config(config_path: &Path, force: bool) -> Result<PathBuf, F
          # --- pi-dev CLI ---\n\
          # [profiles.pi-dev]\n\
          # runner = \"pi-dev\"\n\
-         # max_files_per_step = 3\n\
-         #\n\
-         # Optional project-level guardrails (can be set per repo in .flow.toml):\n\
-         # max_turns_per_step = 25          # Default per-step turn cap across runners (native & external)\n\
-         # plan_gate_mode = \"warn\"          # \"warn\" (default) or \"block\" when a task mixes signature change + call-sites + tests\n\
-         # [verify]\n\
-         # error_profile = \"auto\"           # Diagnostic extractor: \"auto\" | \"generic\" | \"cargo\" | \"ts\" | \"python\" | \"java\"\n"
+         # max_files_per_step = 3\n"
     );
     fs::write(config_path, with_comments)?;
     Ok(config_path.to_path_buf())
