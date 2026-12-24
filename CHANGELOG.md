@@ -92,6 +92,14 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.3.7] (2026-12-24)
+
+* d9b809d chore(flow): complete remaining changes
+* 207f08a feat(flow): T3 — Remove the shim and cover regressions (step C): delete the lossy `ResolvedConfig` reconstruction and override replay (and now-unused imports) from `run_plan_phase` so CLI-resolved routing is the single source of truth; add a deterministic regression test in `tests/config_test.rs` that writes a global config with `[workflows.opencode]` (step `opencode` profile with `runner = "opencode"`, `model = "opencode/hy4-flash-free"`), `local-fast` (`runner = "pi-dev"`), and a project `.flow.toml` with `profile = "local-fast"`, applies CLI `--workflow opencode` in `main.rs` order (`apply_workflow_override`, `apply_profile_override`, `apply_phase_profile_overrides`), builds `ContextOptions` with `context_options_from`, and asserts the rendered startup detail line contains `opencode` / `opencode/hy4-flash-free` and does NOT contain `pi-dev` or `profile:`; also cover `--profile local-fast` (`profile: local-fast · pi-dev`) and verify the implicit `--plan-profile`/`--step-profile` detail line and `flow analyze` PLAN-phase detail line.
+* f7d038a feat(flow): T2 — Migrate the PLAN-phase header call-site (step B): in `run_plan_phase` (`src/engine/mod.rs`), pass `ctx_opts.startup_details.as_deref()` to `format_startup_header_with_details` while keeping the base `mode_label` line and dim detail line; retain the existing `load_resolved_config`/`apply_workflow_override`/`apply_profile_override` replay only as the `None` fallback for legacy `ContextOptions::default()` callers.
+* d040348 feat(flow): T1 — Additive routing carry (step A): add `pub startup_details: Option<String>` to `ContextOptions` (`Default`: `None`) in `src/engine/mod.rs` and populate it in `context_options_from` (`src/cli/mod.rs`) via `Some(startup_details(cfg, PhaseKind::Step))`; in `src/config/mod.rs`, make `startup_details` render phase routing whenever `resolved.active_workflow` is materialized (including an implicit workflow created by `--plan-profile`/`--step-profile`), not only when `active_workflow_name.is_some()`, so CLI phase-profile overrides are reflected while `--profile` and `flow analyze` PLAN rendering remain unchanged. Leave `run_plan_phase`'s existing override replay intact as a temporary shim.
+
+
 ## [1.3.6] (2026-12-24)
 
 * 3e1ce5b chore(flow): complete remaining changes
