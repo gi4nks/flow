@@ -86,6 +86,9 @@ pub struct ContextOptions {
     pub store: Option<RunStore>,
     /// Active profile name recorded on per-phase rows.
     pub profile_name: Option<String>,
+    /// Global config path used by the CLI; needed when reconstructing
+    /// `ResolvedConfig` in phases so custom workflows/profiles are preserved.
+    pub global_config_path: Option<PathBuf>,
 }
 
 impl Default for ContextOptions {
@@ -109,6 +112,7 @@ impl Default for ContextOptions {
             db_path: None,
             store: None,
             profile_name: None,
+            global_config_path: None,
         }
     }
 }
@@ -268,7 +272,8 @@ async fn run_plan_phase(
         .as_deref()
         .or(ctx_opts.project_config.profile.as_deref())
         .unwrap_or("default");
-    let mut resolved = load_resolved_config(None, &opts.repo_dir)?;
+    let mut resolved =
+        load_resolved_config(ctx_opts.global_config_path.as_deref(), &opts.repo_dir)?;
     apply_workflow_override(&mut resolved, ctx_opts.project_config.workflow.clone())?;
     apply_profile_override(&mut resolved, ctx_opts.project_config.profile.clone())?;
     let mut details = startup_details(&resolved, PhaseKind::Step);

@@ -177,6 +177,7 @@ pub fn context_options_from(cfg: &ResolvedConfig) -> ContextOptions {
         db_path: None,
         store: None,
         profile_name: None,
+        global_config_path: crate::config::default_global_config_path(),
     }
 }
 
@@ -209,4 +210,40 @@ pub async fn run_readonly_prompt(
         .await?;
     let _ = render_handle.await;
     Ok(result.output_text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{apply_workflow_override, default_global_config_path, load_resolved_config};
+    use tempfile::TempDir;
+
+    #[test]
+    fn context_options_carry_global_config_path() {
+        let dir = TempDir::new().unwrap();
+        let global_path = default_global_config_path();
+        let resolved = load_resolved_config(global_path.as_deref(), dir.path()).unwrap();
+        let ctx_opts = context_options_from(&resolved);
+        assert_eq!(ctx_opts.global_config_path, global_path);
+        let reconstructed =
+            load_resolved_config(ctx_opts.global_config_path.as_deref(), dir.path()).unwrap();
+        assert!(reconstructed.global.workflows.contains_key("local"));
+    }
+
+    #[test]
+    fn custom_workflow_requires_non_none_global_config_path() {
+        let dir = TempDir::new().unwrap();
+        let custom_cfg = dir.path().join("custom-config.toml");
+        std::fs::write(
+            &custom_cfg,
+            "[workflows.custom-step]\nplan = \"local-fast\"\nstep = \"local-fast\"\ntriage = \"local-fast\"\nhandoff = \"local-fast\"\ncomplete = \"local-fast\"\n",
+        )
+        .unwrap();
+        let mut with_path = load_resolved_config(Some(&custom_cfg), dir.path()).unwrap();
+        apply_workflow_override(&mut with_path, Some("custom-step".into())).unwrap();
+        assert_eq!(with_path.active_workflow_name.as_deref(), Some("custom-step"));
+
+        let mut with_default = load_resolved_config(None, dir.path()).unwrap();
+        assert!(apply_workflow_override(&mut with_default, Some("custom-step".into())).is_err());
+    }
 }
