@@ -84,6 +84,14 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.3.0] (2026-12-24)
+
+* 31ee4c7 chore(flow): complete remaining changes
+* ebb6110 feat(flow): T3 — Add `Commands::Enqueue` (accepting raw trailing args via `--` without duplicating flow flags) and `Commands::Queue` (`run`, `cancel`, default list) to `src/main.rs` with parser unit tests, and add isolated CLI integration tests in `tests/queue_cli_test.rs` covering FIFO ordering, `--` arg pass-through, `cancel`, stale `running` recovery, `flock` contention, and per-repo `--stop-on-fail`
+* bce16c6 feat(flow): T2 — Implement `src/cli/queue.rs` with exclusive Unix kernel `flock` guard on `<state_dir>/queue.lock` (using `libc::flock`, adding `libc = "0.2"` to `Cargo.toml` if needed), `enqueue` (validating repo path and storing raw `args_json`), `list` (displaying id, status, repo, command summary, `log_path`, `run_id`, timestamps), `cancel <id>`, and `run [--watch] [--stop-on-fail]` (reconciling stale `running` rows to `interrupted`, executing pending jobs strictly FIFO via `std::process::current_exe()` with `current_dir(&job.repo_path)`, redirecting stdout+stderr to `<state_dir>/queue-logs/<id>.log`, setting `FLOW_QUEUE_JOB_ID`, recording exit status/error, and scoping `--stop-on-fail` per `repo_path`); register `pub mod queue;` and link `run_id` via `FLOW_QUEUE_JOB_ID` in `src/cli/mod.rs`
+* ae6ba7b feat(flow): T1 — Add the `queue` table (`id`, `repo_path`, `args_json`, `status` in `pending|running|done|failed|interrupted|cancelled`, `log_path`, `run_id`, `created_at`, `started_at`, `finished_at`, `last_error`) and idempotent migration (`SCHEMA_VERSION` 2 -> 3) in `src/store/schema.sql`, implement `QueueJob` and FIFO CRUD/state helpers (`enqueue_job`, `list_queue_jobs`, `get_queue_job`, `cancel_queue_job`, `next_pending_job`, `mark_queue_job_running`, `finish_queue_job`, `mark_running_queue_interrupted`, `link_queue_job_run`) in `src/store/mod.rs`, and add unit tests for FIFO ordering, cancellation, run linking, and stale `running` recovery in `tests/store_test.rs` (updating any existing `SCHEMA_VERSION` assertion if present)
+
+
 ## [1.2.2] (2026-12-23)
 
 * 3a8aa12 ci(release): support manual SemVer bump via workflow_dispatch
