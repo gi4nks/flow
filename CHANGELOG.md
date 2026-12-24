@@ -92,6 +92,14 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.3.5] (2026-12-24)
+
+* ed8133c chore(flow): complete remaining changes
+* be28263 feat(flow): T3 — Wire the details into `src/engine/mod.rs` at the existing startup header (STEP phase details via `startup_details`, plus compact `plan=<plan_profile>` hint when `profile_for_phase(Plan)` differs from `profile_for_phase(Step)`, reconstructing the `ResolvedConfig` from `load_resolved_config` and honoring `ctx_opts.project_config.workflow`/`profile` overrides) and into `src/cli/analyze.rs` (PLAN phase details), leaving `src/cli/queue.rs` untouched; then run the targeted checks and confirm the touched-file list with git
+* d54bec8 feat(flow): T2 — In `src/config/mod.rs`, add `startup_details(resolved: &ResolvedConfig, phase: PhaseKind) -> String` returning `workflow=<active_workflow_name or "profile"> profile=<phase profile name> runner=<phase_runner_spec> model=<model>` where `<model>` comes from `provider_for_phase(...).model` for `native:<name>` runners or profile `model` / `runner@model` inline suffix for external CLI runners (omit `model=` only when undeterminable; never leak another phase's provider); add focused exact-string/isolation tests in `tests/config_test.rs` and/or `tests/router_test.rs` covering `local-native`, `opencode`, `hybrid` plan vs step isolation, and `--profile` override
+* c6cbcce feat(flow): T1 — In `src/ui/mod.rs`, add `format_startup_header_with_details(mode: &str, project: &str, details: Option<&str>) -> String` appending ` · {color::dim(details)}` after `⚡ flow v{version} · {mode} · {project}` when `details` is `Some`, and make `format_startup_header` delegate with `None`; add focused unit tests in `src/ui/mod.rs` asserting the exact rendered string with/without details and dim behavior with `NO_COLOR`/`CLICOLOR_FORCE`
+
+
 ## [1.3.4] (2026-12-24)
 
 * 4fcf4c0 chore(flow): complete remaining changes
