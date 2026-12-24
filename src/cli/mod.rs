@@ -12,7 +12,7 @@ use std::path::Path;
 
 use crate::config::{
     effective_max_turns_per_step, expand_tilde, max_prompt_tokens_for_phase, provider_for_phase,
-    ResolvedConfig, DEFAULT_MAX_FILES_PER_STEP,
+    startup_details, ResolvedConfig, DEFAULT_MAX_FILES_PER_STEP,
 };
 use crate::context::budget::ContextBudget;
 use crate::context::skills::default_skills_root;
@@ -178,6 +178,7 @@ pub fn context_options_from(cfg: &ResolvedConfig) -> ContextOptions {
         store: None,
         profile_name: None,
         global_config_path: crate::config::default_global_config_path(),
+        startup_details: Some(startup_details(cfg, PhaseKind::Step)),
     }
 }
 

@@ -89,6 +89,10 @@ pub struct ContextOptions {
     /// Global config path used by the CLI; needed when reconstructing
     /// `ResolvedConfig` in phases so custom workflows/profiles are preserved.
     pub global_config_path: Option<PathBuf>,
+    /// Pre-resolved startup detail line from the CLI's `ResolvedConfig`, so
+    /// phase headers reflect CLI overrides without replaying them from the
+    /// project config.
+    pub startup_details: Option<String>,
 }
 
 impl Default for ContextOptions {
@@ -113,6 +117,7 @@ impl Default for ContextOptions {
             store: None,
             profile_name: None,
             global_config_path: None,
+            startup_details: None,
         }
     }
 }
