@@ -379,9 +379,9 @@ fn store_queue_fifo_cancel_link_and_interrupted_recovery() {
     assert!(job2.finished_at.is_some());
 
     // Mark job 1 running, link a run, then verify stale running recovery.
-    store
+    assert!(store
         .mark_queue_job_running(id1, "/tmp/queue-logs/1.log")
-        .expect("mark running");
+        .expect("mark running"));
     assert!(!store.cancel_queue_job(id1).expect("cannot cancel running"));
     let run = store
         .create_run("a", "/repo/a", Some("first"), "plan", "running")
@@ -408,9 +408,9 @@ fn store_queue_fifo_cancel_link_and_interrupted_recovery() {
     assert!(job1_after.finished_at.is_some());
 
     // Finish job 3 with error.
-    store
+    assert!(store
         .mark_queue_job_running(id3, "/tmp/queue-logs/3.log")
-        .expect("run id3");
+        .expect("run id3"));
     store
         .finish_queue_job(id3, "failed", Some("exit code 1"))
         .expect("finish id3");

@@ -436,7 +436,7 @@ pub fn execute_job(
     let log_path = logs_dir.join(format!("{}.log", job.id));
     let log_file = File::create(&log_path)?;
 
-    if !store.try_mark_queue_job_running(job.id, &log_path.display().to_string())? {
+    if !store.mark_queue_job_running(job.id, &log_path.display().to_string())? {
         let err = "job is no longer pending (cancelled?)";
         store.finish_queue_job(job.id, "failed", Some(err))?;
         if !quiet {
@@ -655,7 +655,7 @@ mod tests {
         fs::create_dir_all(&repo_b).unwrap();
 
         let stale = enqueue_in_store(&store, &repo_a, &["-c".into(), "exit 0".into()]).unwrap();
-        assert!(store.try_mark_queue_job_running(stale, "old.log").unwrap());
+        assert!(store.mark_queue_job_running(stale, "old.log").unwrap());
 
         // Job 1 (repo A): fails
         let j1 = enqueue_in_store(

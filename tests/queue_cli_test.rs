@@ -191,9 +191,9 @@ fn queue_run_recovers_stale_running_jobs_to_interrupted() {
     let fresh_id = env.enqueue(&env.repo_a, &["history"]);
 
     let store = env.open_store();
-    store
+    assert!(store
         .mark_queue_job_running(stale_id, "/tmp/stale.log")
-        .unwrap();
+        .unwrap());
 
     let run_out = env.flow(&env.repo_a, &["queue", "run"]);
     assert!(

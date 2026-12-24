@@ -900,7 +900,7 @@ impl RunStore {
         }
     }
 
-    pub fn try_mark_queue_job_running(&self, id: i64, log_path: &str) -> Result<bool, FlowError> {
+    pub fn mark_queue_job_running(&self, id: i64, log_path: &str) -> Result<bool, FlowError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
         let changed = conn
@@ -911,11 +911,6 @@ impl RunStore {
             )
             .map_err(map_sql)?;
         Ok(changed > 0)
-    }
-
-    pub fn mark_queue_job_running(&self, id: i64, log_path: &str) -> Result<(), FlowError> {
-        self.try_mark_queue_job_running(id, log_path)?;
-        Ok(())
     }
 
     pub fn finish_queue_job(
@@ -1107,7 +1102,7 @@ mod tests {
     use super::RunStore;
 
     #[test]
-    fn try_mark_queue_job_running_only_claims_pending() {
+    fn mark_queue_job_running_only_claims_pending() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = RunStore::open(&dir.path().join("runs.db")).expect("open");
 
@@ -1118,14 +1113,14 @@ mod tests {
         assert!(store.cancel_queue_job(cancelled_id).expect("cancel"));
 
         assert!(!store
-            .try_mark_queue_job_running(cancelled_id, "/tmp/cancelled.log")
-            .expect("try cancelled"));
+            .mark_queue_job_running(cancelled_id, "/tmp/cancelled.log")
+            .expect("mark cancelled"));
         assert!(store
-            .try_mark_queue_job_running(pending_id, "/tmp/pending.log")
-            .expect("try pending"));
+            .mark_queue_job_running(pending_id, "/tmp/pending.log")
+            .expect("mark pending"));
         assert!(!store
-            .try_mark_queue_job_running(pending_id, "/tmp/again.log")
-            .expect("try already running"));
+            .mark_queue_job_running(pending_id, "/tmp/again.log")
+            .expect("mark already running"));
 
         let job = store
             .get_queue_job(pending_id)
