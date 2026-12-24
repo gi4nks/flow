@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{expand_tilde, load_resolved_config};
 use crate::error::FlowError;
@@ -281,7 +281,7 @@ pub fn run_queue_with_options_ext(
     watch: bool,
     stop_on_fail: bool,
     quiet: bool,
-    _job_timeout_secs: u64,
+    job_timeout_secs: u64,
 ) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
     if !quiet {
@@ -302,7 +302,7 @@ pub fn run_queue_with_options_ext(
         watch,
         stop_on_fail,
         quiet,
-        _job_timeout_secs,
+        job_timeout_secs,
     )
 }
 
@@ -324,7 +324,7 @@ pub fn run_queue_with_exe_options_ext(
     watch: bool,
     stop_on_fail: bool,
     quiet: bool,
-    _job_timeout_secs: u64,
+    job_timeout_secs: u64,
 ) -> Result<(), FlowError> {
     let _lock = QueueLock::try_acquire(&state_dir.join("queue.lock"))?;
     let recovered = store.mark_running_queue_interrupted()?;
@@ -358,7 +358,7 @@ pub fn run_queue_with_exe_options_ext(
             break;
         };
 
-        let ok = execute_job(store, &logs_dir, exe, &job, quiet)?;
+        let ok = execute_job(store, &logs_dir, exe, &job, quiet, job_timeout_secs)?;
         if !ok && stop_on_fail {
             failed_repos.insert(job.repo_path);
         }
@@ -470,9 +470,26 @@ fn short_command(cmd: &str) -> String {
     }
 }
 
+/// Kill the timed-out child's whole process group, falling back to the child itself.
+#[cfg(unix)]
+fn kill_timed_out_child(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_timed_out_child(child: &mut Child) {
+    let _ = child.kill();
+}
+
 /// Poll a spawned child every 100ms. On shutdown, let the child finish naturally
 /// rather than killing it, so its output is flushed and the job result is recorded.
-fn wait_for_child(child: &mut Child) -> Result<(), String> {
+/// When `job_timeout_secs` is non-zero, kill its process group on expiry.
+fn wait_for_child(child: &mut Child, job_timeout_secs: u64) -> Result<(), String> {
+    let started = Instant::now();
+    let limit = (job_timeout_secs > 0).then(|| Duration::from_secs(job_timeout_secs));
     loop {
         if let Some(status) = child.try_wait().map_err(|e| format!("wait error: {e}"))? {
             return if status.success() {
@@ -488,6 +505,13 @@ fn wait_for_child(child: &mut Child) -> Result<(), String> {
                 Err(e) => Err(format!("wait error: {e}")),
             };
         }
+        if let Some(limit) = limit {
+            if started.elapsed() >= limit {
+                kill_timed_out_child(child);
+                let _ = child.wait();
+                return Err(format!("timed out after {job_timeout_secs}s"));
+            }
+        }
         std::thread::sleep(POLL_STEP);
     }
 }
@@ -498,6 +522,7 @@ pub fn execute_job(
     exe: &Path,
     job: &QueueJob,
     quiet: bool,
+    job_timeout_secs: u64,
 ) -> Result<bool, FlowError> {
     let args: Vec<String> = match serde_json::from_str(&job.args_json) {
         Ok(a) => a,
@@ -537,6 +562,19 @@ pub fn execute_job(
         .current_dir(&job.repo_path)
         .env(FLOW_QUEUE_JOB_ID_ENV, job.id.to_string());
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
     if !quiet && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
         cmd.env("CLICOLOR_FORCE", "1");
     }
@@ -546,7 +584,7 @@ pub fn execute_job(
         cmd.stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(log_file));
         match cmd.spawn() {
-            Ok(mut child) => wait_for_child(&mut child),
+            Ok(mut child) => wait_for_child(&mut child, job_timeout_secs),
             Err(e) => Err(format!("spawn error: {e}")),
         }
     } else {
@@ -567,7 +605,7 @@ pub fn execute_job(
                     tee_stream(child_stderr, &mut io::stderr(), &stderr_log)
                 });
 
-                let status_result = wait_for_child(&mut child);
+                let status_result = wait_for_child(&mut child, job_timeout_secs);
                 let tee_result: Result<(), String> = (|| {
                     let stdout_res = stdout_thread
                         .join()
@@ -906,6 +944,24 @@ mod tests {
             fs::read_to_string(job.log_path.unwrap()).unwrap(),
             "out\nerr\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_job_enforces_timeout_in_quiet_and_non_quiet_modes() {
+        for quiet in [true, false] {
+            let (dir, store) = open_test_store();
+            let logs_dir = dir.path().join("queue-logs");
+            fs::create_dir_all(&logs_dir).unwrap();
+            let id =
+                enqueue_in_store(&store, dir.path(), &["-c".into(), "sleep 30".into()]).unwrap();
+            let job = store.get_queue_job(id).unwrap().unwrap();
+            let ok = execute_job(&store, &logs_dir, Path::new("/bin/sh"), &job, quiet, 1).unwrap();
+            assert!(!ok);
+            let job = store.get_queue_job(id).unwrap().unwrap();
+            assert_eq!(job.status, "failed");
+            assert_eq!(job.last_error.as_deref(), Some("timed out after 1s"));
+        }
     }
 
     #[test]

@@ -245,6 +245,191 @@ fn queue_run_respects_flock_contention() {
 }
 
 #[test]
+fn enqueue_writes_banner_to_stderr_and_stdout_is_numeric_id() {
+    let env = TestEnv::new();
+
+    let out = env.flow(&env.repo_a, &["enqueue", "--", "history"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    // stdout must stay machine-readable: only the numeric job id.
+    assert!(
+        stdout.trim().parse::<i64>().is_ok(),
+        "stdout is not a bare job id: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("flow v"),
+        "banner leaked into stdout: {stdout:?}"
+    );
+    // The startup banner belongs on stderr for enqueue.
+    assert!(
+        stderr.contains("flow v") && stderr.contains("queue"),
+        "banner missing from stderr: {stderr:?}"
+    );
+}
+
+#[test]
+fn queue_list_cancel_and_remove_write_banner_to_stdout() {
+    let env = TestEnv::new();
+    let id = env.enqueue(&env.repo_a, &["history"]);
+
+    let list = env.flow(&env.repo_a, &["queue"]);
+    assert!(list.status.success());
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_out.contains("flow v") && list_out.contains("queue"),
+        "banner missing from list stdout: {list_out:?}"
+    );
+
+    let cancel = env.flow(&env.repo_a, &["queue", "cancel", &id.to_string()]);
+    assert!(cancel.status.success());
+    let cancel_out = String::from_utf8_lossy(&cancel.stdout);
+    assert!(
+        cancel_out.contains("flow v"),
+        "banner missing from cancel stdout: {cancel_out:?}"
+    );
+
+    let id2 = env.enqueue(&env.repo_a, &["history"]);
+    let remove = env.flow(&env.repo_a, &["queue", "remove", &id2.to_string()]);
+    assert!(remove.status.success());
+    let remove_out = String::from_utf8_lossy(&remove.stdout);
+    assert!(
+        remove_out.contains("flow v"),
+        "banner missing from remove stdout: {remove_out:?}"
+    );
+}
+
+#[test]
+fn queue_remove_deletes_row_and_log_and_honors_force_and_keep_log() {
+    let env = TestEnv::new();
+    let store = env.open_store();
+
+    // Done job with a log file: plain remove deletes the row and the log.
+    let id1 = env.enqueue(&env.repo_a, &["history"]);
+    let run1 = env.flow(&env.repo_a, &["queue", "run"]);
+    assert!(run1.status.success());
+    let log1 = store
+        .get_queue_job(id1)
+        .unwrap()
+        .unwrap()
+        .log_path
+        .expect("log path");
+    assert!(Path::new(&log1).exists(), "log file was not created");
+
+    let rm1 = env.flow(&env.repo_a, &["queue", "remove", &id1.to_string()]);
+    assert!(
+        rm1.status.success(),
+        "remove failed: {}",
+        String::from_utf8_lossy(&rm1.stderr)
+    );
+    assert!(store.get_queue_job(id1).unwrap().is_none());
+    assert!(!Path::new(&log1).exists(), "log file was not deleted");
+
+    // --keep-log keeps the log file but still removes the row.
+    let id2 = env.enqueue(&env.repo_a, &["history"]);
+    let run2 = env.flow(&env.repo_a, &["queue", "run"]);
+    assert!(run2.status.success());
+    let log2 = store
+        .get_queue_job(id2)
+        .unwrap()
+        .unwrap()
+        .log_path
+        .expect("log path");
+    let rm2 = env.flow(
+        &env.repo_a,
+        &["queue", "remove", &id2.to_string(), "--keep-log"],
+    );
+    assert!(rm2.status.success());
+    assert!(store.get_queue_job(id2).unwrap().is_none());
+    assert!(Path::new(&log2).exists(), "--keep-log should preserve the log");
+
+    // Running jobs are refused without --force, removed with it.
+    let id3 = env.enqueue(&env.repo_a, &["history"]);
+    store
+        .mark_queue_job_running(id3, "/tmp/flow-test-running.log")
+        .unwrap();
+    let rm3 = env.flow(&env.repo_a, &["queue", "remove", &id3.to_string()]);
+    assert!(!rm3.status.success());
+    assert!(
+        String::from_utf8_lossy(&rm3.stderr).contains("--force"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&rm3.stderr)
+    );
+    let rm3f = env.flow(
+        &env.repo_a,
+        &["queue", "remove", &id3.to_string(), "--force"],
+    );
+    assert!(rm3f.status.success());
+    assert!(store.get_queue_job(id3).unwrap().is_none());
+
+    // Unknown ids fail.
+    let missing = env.flow(&env.repo_a, &["queue", "remove", "99999"]);
+    assert!(!missing.status.success());
+}
+
+#[test]
+fn queue_list_supports_status_limit_and_quiet_run() {
+    let env = TestEnv::new();
+    let id1 = env.enqueue(&env.repo_a, &["history"]);
+    let id2 = env.enqueue(&env.repo_b, &["history"]);
+    let id3 = env.enqueue(&env.repo_b, &["history"]);
+
+    // Nothing is done yet: --status done matches no jobs.
+    let done = env.flow(&env.repo_a, &["queue", "--status", "done"]);
+    assert!(done.status.success());
+    assert!(String::from_utf8_lossy(&done.stdout).contains("No queued jobs"));
+
+    let run = env.flow(&env.repo_a, &["queue", "run"]);
+    assert!(run.status.success());
+
+    // --status done lists all three completed jobs plus the summary line.
+    let done = env.flow(&env.repo_a, &["queue", "--status", "done"]);
+    assert!(done.status.success());
+    let out = String::from_utf8_lossy(&done.stdout);
+    assert!(out.contains(&format!("#{id1} [done]")));
+    assert!(out.contains(&format!("#{id2} [done]")));
+    assert!(out.contains(&format!("#{id3} [done]")));
+    assert!(out.contains(
+        "Summary: pending=0 running=0 failed=0 interrupted=0 done=3 cancelled=0"
+    ));
+
+    // --limit caps rows (newest first).
+    let limited = env.flow(&env.repo_a, &["queue", "--limit", "2"]);
+    assert!(limited.status.success());
+    let out = String::from_utf8_lossy(&limited.stdout);
+    assert!(out.contains(&format!("#{id3} [done]")));
+    assert!(out.contains(&format!("#{id2} [done]")));
+    assert!(!out.contains(&format!("#{id1} [done]")));
+    assert!(out.contains("done=2"));
+
+    // Cancelled jobs are visible via --status cancelled only.
+    let id4 = env.enqueue(&env.repo_a, &["history"]);
+    let cancel = env.flow(&env.repo_a, &["queue", "cancel", &id4.to_string()]);
+    assert!(cancel.status.success());
+    let cancelled = env.flow(&env.repo_a, &["queue", "--status", "cancelled"]);
+    assert!(cancelled.status.success());
+    let out = String::from_utf8_lossy(&cancelled.stdout);
+    assert!(out.contains(&format!("#{id4} [cancelled]")));
+    assert!(!out.contains(&format!("#{id1} [done]")));
+
+    // --quiet suppresses the banner and per-job lines while still executing.
+    let id5 = env.enqueue(&env.repo_a, &["history"]);
+    let quiet = env.flow(&env.repo_a, &["queue", "run", "--quiet"]);
+    assert!(
+        quiet.status.success(),
+        "quiet run failed: {}",
+        String::from_utf8_lossy(&quiet.stderr)
+    );
+    let qout = String::from_utf8_lossy(&quiet.stdout);
+    assert!(!qout.contains("flow v"), "banner leaked with --quiet: {qout:?}");
+    assert!(!qout.contains("[queue #"), "job lines leaked with --quiet: {qout:?}");
+
+    let store = env.open_store();
+    assert_eq!(store.get_queue_job(id5).unwrap().unwrap().status, "done");
+}
+
+#[test]
 fn queue_run_stop_on_fail_is_scoped_per_repo() {
     let env = TestEnv::new();
 
