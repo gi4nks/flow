@@ -83,3 +83,4 @@ CREATE TABLE IF NOT EXISTS queue (
 );
 
 CREATE INDEX IF NOT EXISTS idx_queue_status_id ON queue(status, id);
+CREATE INDEX IF NOT EXISTS idx_queue_status_repo_id ON queue(status, repo_path, id);

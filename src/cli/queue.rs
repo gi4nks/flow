@@ -3,18 +3,41 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::config::{expand_tilde, load_resolved_config};
 use crate::error::FlowError;
 use crate::store::{QueueJob, RunStore};
+use crate::ui::{color, format_startup_header};
 
 use super::write_stdout_line;
 
 pub const FLOW_QUEUE_JOB_ID_ENV: &str = "FLOW_QUEUE_JOB_ID";
-const DEFAULT_LIST_LIMIT: usize = 20;
-const ELIGIBLE_SCAN_LIMIT: usize = 1000;
-const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub const DEFAULT_LIST_LIMIT: usize = 20;
+const WATCH_POLL_INITIAL: Duration = Duration::from_millis(100);
+const WATCH_POLL_MAX: Duration = Duration::from_secs(2);
+
+/// Shared, mutex-serialized log handle used to tee stdout and stderr into one
+/// file without concurrent `try_clone()` handles.
+#[derive(Clone)]
+pub struct SharedLog(pub Arc<Mutex<File>>);
+
+impl Write for SharedLog {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("mutex poisoned"))?
+            .write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| io::Error::other("mutex poisoned"))?
+            .flush()
+    }
+}
 
 /// Exclusive kernel lock guard backed by Unix `flock(2)`.
 /// Automatically released when dropped or when the process exits/crashes.
@@ -78,6 +101,10 @@ pub fn state_dir_for_db(db_path: &Path) -> PathBuf {
 
 pub fn enqueue(global_path: Option<&Path>, cwd: &Path, args: &[String]) -> Result<i64, FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
+    eprintln!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
     let id = enqueue_in_store(&store, cwd, args)?;
@@ -104,11 +131,21 @@ pub fn enqueue_in_store(store: &RunStore, cwd: &Path, args: &[String]) -> Result
     store.enqueue_job(&repo_dir.display().to_string(), &args_json)
 }
 
-pub fn list(global_path: Option<&Path>, cwd: &Path) -> Result<(), FlowError> {
+pub fn list(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    status: Option<&str>,
+    limit: usize,
+    verbose: bool,
+) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
+    println!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
-    let jobs = store.list_queue_jobs(DEFAULT_LIST_LIMIT)?;
+    let jobs = store.list_queue_jobs_filtered(status, limit)?;
     if jobs.is_empty() {
         write_stdout_line(&format!(
             "No queued jobs recorded in {}.",
@@ -116,14 +153,45 @@ pub fn list(global_path: Option<&Path>, cwd: &Path) -> Result<(), FlowError> {
         ))?;
     } else {
         for job in &jobs {
-            write_stdout_line(&format_queue_job(job))?;
+            if verbose {
+                write_stdout_line(&format_queue_job(job))?;
+            } else {
+                write_stdout_line(&format_queue_job_compact(job))?;
+            }
         }
+        let mut counts = std::collections::BTreeMap::new();
+        for job in &jobs {
+            *counts.entry(job.status.clone()).or_insert(0usize) += 1;
+        }
+        write_stdout_line(&format!(
+            "Summary: pending={} running={} failed={} interrupted={} done={} cancelled={}",
+            counts.get("pending").copied().unwrap_or(0),
+            counts.get("running").copied().unwrap_or(0),
+            counts.get("failed").copied().unwrap_or(0),
+            counts.get("interrupted").copied().unwrap_or(0),
+            counts.get("done").copied().unwrap_or(0),
+            counts.get("cancelled").copied().unwrap_or(0),
+        ))?;
     }
     Ok(())
 }
 
+pub fn list_filtered(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    status: Option<&str>,
+    limit: usize,
+    verbose: bool,
+) -> Result<(), FlowError> {
+    list(global_path, cwd, status, limit, verbose)
+}
+
 pub fn cancel(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
+    println!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
     cancel_in_store(&store, id)?;
@@ -144,6 +212,43 @@ pub fn cancel_in_store(store: &RunStore, id: i64) -> Result<(), FlowError> {
     }
 }
 
+pub fn remove(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    id: i64,
+    force: bool,
+    keep_log: bool,
+) -> Result<(), FlowError> {
+    let resolved = load_resolved_config(global_path, cwd)?;
+    println!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
+    let db_path = expand_tilde(&resolved.global.state.db_path);
+    let state_dir = state_dir_for_db(&db_path);
+    let store = RunStore::open(&db_path)?;
+    let job = store
+        .get_queue_job(id)?
+        .ok_or_else(|| FlowError::Usage(format!("queue job {id} not found")))?;
+    if job.status == "running" && !force {
+        return Err(FlowError::Usage(format!(
+            "queue job {id} is running; use --force to remove"
+        )));
+    }
+    if !store.remove_queue_job(id)? {
+        return Err(FlowError::Usage(format!("queue job {id} not found")));
+    }
+    if !keep_log {
+        let log_path = state_dir.join("queue-logs").join(format!("{id}.log"));
+        let _ = fs::remove_file(log_path);
+        if let Some(p) = job.log_path {
+            let _ = fs::remove_file(p);
+        }
+    }
+    write_stdout_line(&format!("Removed queue job {id}."))?;
+    Ok(())
+}
+
 pub fn run_queue_with_options(
     global_path: Option<&Path>,
     cwd: &Path,
@@ -152,6 +257,12 @@ pub fn run_queue_with_options(
     quiet: bool,
 ) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
+    if !quiet {
+        println!(
+            "{}",
+            color::banner(&format_startup_header("queue", &resolved.project_name))
+        );
+    }
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let state_dir = state_dir_for_db(&db_path);
     let store = RunStore::open(&db_path)?;
@@ -180,11 +291,15 @@ pub fn run_queue_with_exe_options(
     fs::create_dir_all(&logs_dir)?;
 
     let mut failed_repos: HashSet<String> = HashSet::new();
+    let mut poll_interval = WATCH_POLL_INITIAL;
     loop {
         let maybe_job = next_eligible_pending_job(store, &failed_repos)?;
         let Some(job) = maybe_job else {
             if watch {
-                std::thread::sleep(WATCH_POLL_INTERVAL);
+                std::thread::sleep(poll_interval);
+                if poll_interval < WATCH_POLL_MAX {
+                    poll_interval = (poll_interval * 2).min(WATCH_POLL_MAX);
+                }
                 continue;
             }
             break;
@@ -194,6 +309,7 @@ pub fn run_queue_with_exe_options(
         if !ok && stop_on_fail {
             failed_repos.insert(job.repo_path);
         }
+        poll_interval = WATCH_POLL_INITIAL;
     }
 
     Ok(())
@@ -206,11 +322,7 @@ fn next_eligible_pending_job(
     if failed_repos.is_empty() {
         return store.next_pending_job();
     }
-    let mut jobs = store.list_queue_jobs(ELIGIBLE_SCAN_LIMIT)?;
-    jobs.reverse();
-    Ok(jobs
-        .into_iter()
-        .find(|j| j.status == "pending" && !failed_repos.contains(&j.repo_path)))
+    store.next_pending_job_excluding_repos(failed_repos)
 }
 
 /// Remove ANSI CSI/OSC/escape sequences while passing all other bytes (including
@@ -360,13 +472,17 @@ fn execute_job(
             Ok(mut child) => {
                 let child_stdout = child.stdout.take().expect("piped stdout");
                 let child_stderr = child.stderr.take().expect("piped stderr");
-                let mut stdout_log = log_file.try_clone()?;
-                let mut stderr_log = log_file.try_clone()?;
+                let shared_log = Arc::new(Mutex::new(log_file));
+                let stdout_log = SharedLog(shared_log.clone());
+                let stderr_log = SharedLog(shared_log.clone());
 
                 let stdout_thread = std::thread::spawn(move || {
+                    let mut stdout_log = stdout_log;
                     tee_stream(child_stdout, &mut io::stdout(), &mut stdout_log)
                 });
+                std::thread::sleep(Duration::from_millis(5));
                 let stderr_thread = std::thread::spawn(move || {
+                    let mut stderr_log = stderr_log;
                     tee_stream(child_stderr, &mut io::stderr(), &mut stderr_log)
                 });
 
@@ -410,6 +526,20 @@ fn execute_job(
             Ok(false)
         }
     }
+}
+
+pub fn format_queue_job_compact(job: &QueueJob) -> String {
+    let cmd = serde_json::from_str::<Vec<String>>(&job.args_json)
+        .map(|args| args.join(" "))
+        .unwrap_or_else(|_| job.args_json.clone());
+
+    format!(
+        "#{} [{}] {} — {}",
+        job.id,
+        job.status,
+        job.repo_path,
+        short_command(&cmd)
+    )
 }
 
 pub fn format_queue_job(job: &QueueJob) -> String {

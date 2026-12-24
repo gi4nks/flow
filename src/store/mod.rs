@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::error::FlowError;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunRecord {
@@ -185,6 +185,15 @@ impl RunStore {
                 )
                 .map_err(|e| {
                     FlowError::Config(format!("failed to create idx_phases_run_id: {e}"))
+                })?;
+            }
+            if current_version < 4 {
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_queue_status_repo_id ON queue(status, repo_path, id)",
+                    [],
+                )
+                .map_err(|e| {
+                    FlowError::Config(format!("failed to create idx_queue_status_repo_id: {e}"))
                 })?;
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -940,6 +949,77 @@ impl RunStore {
         )
         .map_err(map_sql)?;
         Ok(())
+    }
+
+    pub fn list_queue_jobs_filtered(
+        &self,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<QueueJob>, FlowError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, repo_path, args_json, status, log_path, run_id,
+                        created_at, started_at, finished_at, last_error
+                 FROM queue WHERE (?1 IS NULL OR status = ?1)
+                 ORDER BY id DESC LIMIT ?2",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map(params![status, limit as i64], row_to_queue_job)
+            .map_err(map_sql)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_sql)?);
+        }
+        Ok(out)
+    }
+
+    pub fn next_pending_job_excluding_repos<S, I>(
+        &self,
+        failed_repos: I,
+    ) -> Result<Option<QueueJob>, FlowError>
+    where
+        S: AsRef<str>,
+        I: IntoIterator<Item = S>,
+    {
+        let failed: Vec<String> = failed_repos
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .collect();
+        if failed.is_empty() {
+            return self.next_pending_job();
+        }
+        let conn = self.lock_conn()?;
+        let placeholders = (0..failed.len()).map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT id, repo_path, args_json, status, log_path, run_id,
+                    created_at, started_at, finished_at, last_error
+             FROM queue WHERE status = 'pending' AND repo_path NOT IN ({})
+             ORDER BY id ASC LIMIT 1",
+            placeholders
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(failed.iter().cloned()))
+            .map_err(map_sql)?;
+        if let Some(row) = rows.next().map_err(map_sql)? {
+            Ok(Some(row_to_queue_job(row).map_err(map_sql)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn remove_queue_job(&self, id: i64) -> Result<bool, FlowError> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute("DELETE FROM queue WHERE id = ?1", params![id])
+            .map_err(map_sql)?;
+        Ok(changed > 0)
+    }
+
+    pub fn delete_queue_job(&self, id: i64) -> Result<bool, FlowError> {
+        self.remove_queue_job(id)
     }
 }
 
