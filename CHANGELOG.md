@@ -92,6 +92,15 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.3.8] (2026-12-24)
+
+* c013c35 chore(flow): complete remaining changes
+* d9766a4 feat(flow): T2 — Remove the dead `global_config_path: Option<PathBuf>` field and its `Default` initializer from `ContextOptions` in `src/engine/mod.rs`, its assignment in `context_options_from` in `src/cli/mod.rs`, and the `context_options_carry_global_config_path` test that only asserts on that field; keep `custom_workflow_requires_non_none_global_config_path` and remove any imports left unused.
+* 0853adc feat(flow): T1 — Make color handling and queue unit tests TTY-safe: in `src/ui/color.rs` `use_color`, treat explicit `CLICOLOR_FORCE=0` or `FORCE_COLOR=0` as a hard disable before falling back to `std::io::stdout().is_terminal()` (preserving `NO_COLOR` precedence and `=1` force-enable), add a `FORCE_COLOR=0` disable test; in `src/cli/queue.rs`, strip ANSI with `strip_ansi` in `compact_row_aligns_with_table_header_and_uses_basename` before comparing header/column offsets and in `format_summary_uses_global_counts` before asserting the exact summary string.
+* 6da895a feat(flow): T2 — In `src/engine/state.rs`, add `READ_TOOL_LOOP_REPEATS = 6` and use it for the period-1 check when `tool == "read"` (keeping `SINGLE_TOOL_LOOP_REPEATS = 4` for other non-edit tools and cycle detection unchanged); update the existing period-1 assertion in `detects_repeated_single_tool_and_multi_tool_cycles_and_resets_on_edit` and add unit tests asserting 4 identical `("read", "src/db.rs")` calls do NOT trip the breaker, 6 DO, and 4 identical `("grep", "pattern")` still DO.
+* 8d165fa feat(flow): T1 — In `src/runners/cli.rs`, extend `parse_opencode_json_line`'s `tool_use` hint construction so a `read` hint built from `filePath`/`path` appends `offset` and/or `limit` from `state.input` as `filePath:offset:limit`, `filePath:offset`, or `filePath::limit`, leaving hints unchanged when neither field is present and leaving `command`/`pattern` hints unchanged; add unit tests for all offset/limit hint shapes and for no-offset behavior.
+
+
 ## [1.3.7] (2026-12-24)
 
 * d9b809d chore(flow): complete remaining changes
