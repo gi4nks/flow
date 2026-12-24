@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use crate::config::{apply_profile_override, load_resolved_config, timeout_sec_for_phase};
+use crate::config::{
+    apply_profile_override, load_resolved_config, startup_details, timeout_sec_for_phase,
+};
 use crate::engine::router::PhaseRouter;
 use crate::error::FlowError;
 use crate::prompts::load_prompt;
 use crate::runners::PhaseKind;
-use crate::ui::{color, format_duration, format_phase_banner, format_startup_header};
+use crate::ui::{color, format_duration, format_phase_banner, format_startup_header_with_details};
 
 use super::run_readonly_prompt;
 
@@ -25,9 +27,10 @@ pub async fn run(
     let started = std::time::Instant::now();
     println!(
         "{}",
-        color::banner(&format_startup_header(
+        color::banner(&format_startup_header_with_details(
             &resolved.active_profile_name,
-            &resolved.project_name
+            &resolved.project_name,
+            Some(&startup_details(&resolved, PhaseKind::Plan))
         ))
     );
     println!(
