@@ -292,6 +292,15 @@ pub fn spawn_console_renderer(mut rx: mpsc::Receiver<RunEvent>) -> JoinHandle<()
                         println!("{line}");
                     }
                 }
+                RunEvent::MaxTurnsReached { max_turns } => {
+                    end_thinking(&mut in_thinking, &mut think_count);
+                    println!(
+                        "{}",
+                        color::dim(&format!(
+                            "[runner reached max turns ({max_turns}); verify may still run]"
+                        ))
+                    );
+                }
                 RunEvent::Usage {
                     prompt_tokens,
                     cached_tokens,

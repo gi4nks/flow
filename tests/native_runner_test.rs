@@ -8,7 +8,7 @@ use flow::config::ProviderConfig;
 use flow::error::FlowError;
 use flow::runners::native::NativeOpenAiRunner;
 use flow::runners::tools::{execute_tool, safe_resolve_path};
-use flow::runners::{PhaseKind, PhaseRequest, PhaseRunner, ToolAccess};
+use flow::runners::{PhaseKind, PhaseRequest, PhaseRunner, RunEvent, ToolAccess};
 use serde_json::{json, Value};
 use tempfile::tempdir;
 use tokio::net::TcpListener;
@@ -102,7 +102,13 @@ async fn chat_completions(
                         "function": { "name": "list_files", "arguments": "{\"path\":\".\"}" }
                     }]
                 }
-            }]
+            }],
+            "usage": {
+                "prompt_tokens": 11,
+                "completion_tokens": 7,
+                "total_tokens": 18,
+                "prompt_tokens_details": { "cached_tokens": 3 }
+            }
         })),
         MockMode::BoundedToolLoop => {
             if t < state.loop_total {
@@ -221,7 +227,7 @@ async fn native_runner_direct_response_and_tool_loop_and_max_turns() {
     let mut runner3 = NativeOpenAiRunner::new("native:mock", cfg3);
     runner3.max_tool_turns = 2;
     let (tx3, _rx3) = mpsc::channel(16);
-    let err3 = runner3
+    let res3 = runner3
         .run(
             PhaseRequest {
                 phase: PhaseKind::Step,
@@ -239,8 +245,11 @@ async fn native_runner_direct_response_and_tool_loop_and_max_turns() {
             tx3,
         )
         .await
-        .expect_err("should hit max_tool_turns");
-    assert!(matches!(err3, FlowError::Runner(m) if m.contains("max_tool_turns")));
+        .expect("STEP turn-cap exhaustion now returns Ok with a structured outcome");
+    assert_eq!(
+        res3.output_text,
+        "native runner exceeded max_tool_turns (2)"
+    );
 }
 
 #[tokio::test]
@@ -304,7 +313,7 @@ async fn bounded_cap_via_with_max_turns_stops_infinite_loop() {
     // Low cap (< 25) applied through the additive builder API.
     let runner = NativeOpenAiRunner::new("native:mock", cfg).with_max_turns(Some(2));
     let (tx, _rx) = mpsc::channel(16);
-    let err = runner
+    let res = runner
         .run(
             PhaseRequest {
                 phase: PhaseKind::Step,
@@ -322,8 +331,100 @@ async fn bounded_cap_via_with_max_turns_stops_infinite_loop() {
             tx,
         )
         .await
-        .expect_err("cap of 2 must stop the infinite tool loop");
-    assert!(matches!(err, FlowError::Runner(m) if m.contains("max_tool_turns")));
+        .expect("cap of 2 must stop the infinite tool loop with a structured outcome");
+    assert_eq!(res.output_text, "native runner exceeded max_tool_turns (2)");
+}
+
+#[tokio::test]
+async fn step_max_turns_emits_max_turns_reached_and_keeps_usage_events() {
+    let dir = tempdir().expect("tempdir");
+    let (url, _body) = spawn_mock_openai(MockMode::InfiniteLoop).await;
+    let mut cfg = ProviderConfig::default_local();
+    cfg.base_url = url;
+    let runner = NativeOpenAiRunner::new("native:mock", cfg).with_max_turns(Some(2));
+    let (tx, rx) = mpsc::channel(64);
+    let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let collector = events.clone();
+    let collector_task = tokio::spawn(async move {
+        let mut rx = rx;
+        while let Some(ev) = rx.recv().await {
+            collector.lock().await.push(ev);
+        }
+    });
+    let res = runner
+        .run(
+            PhaseRequest {
+                phase: PhaseKind::Step,
+                prompt: "loop".into(),
+                repo_dir: dir.path().to_path_buf(),
+                skills_dir: None,
+                disable_default_skills: false,
+                disable_extensions: false,
+                disable_mcp: false,
+                tool_access: ToolAccess::Full,
+                thinking: None,
+                timeout_sec: 5,
+                max_turns: None,
+            },
+            tx,
+        )
+        .await
+        .expect("STEP must return a structured outcome instead of an error");
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(res.output_text, "native runner exceeded max_tool_turns (2)");
+
+    // The runner's event sender is dropped when `run` returns, so the
+    // collector drains the channel and exits; join it (bounded) first.
+    tokio::time::timeout(std::time::Duration::from_secs(5), collector_task)
+        .await
+        .expect("event collector should finish after run returns")
+        .expect("collector task should not panic");
+    let collected = events.lock().await.clone();
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, RunEvent::MaxTurnsReached { max_turns: 2 })),
+        "MaxTurnsReached event must be emitted, got: {collected:?}"
+    );
+    assert!(
+        collected
+            .iter()
+            .any(|e| matches!(e, RunEvent::Usage { .. })),
+        "usage events must not be lost when the cap is hit, got: {collected:?}"
+    );
+}
+
+#[tokio::test]
+async fn plan_phase_still_errors_on_max_turns_exhaustion() {
+    let dir = tempdir().expect("tempdir");
+    let (url, _body) = spawn_mock_openai(MockMode::InfiniteLoop).await;
+    let mut cfg = ProviderConfig::default_local();
+    cfg.base_url = url;
+    let runner = NativeOpenAiRunner::new("native:mock", cfg).with_max_turns(Some(2));
+    let (tx, _rx) = mpsc::channel(16);
+    let err = runner
+        .run(
+            PhaseRequest {
+                phase: PhaseKind::Plan,
+                prompt: "plan".into(),
+                repo_dir: dir.path().to_path_buf(),
+                skills_dir: None,
+                disable_default_skills: false,
+                disable_extensions: false,
+                disable_mcp: false,
+                tool_access: ToolAccess::Full,
+                thinking: None,
+                timeout_sec: 5,
+                max_turns: None,
+            },
+            tx,
+        )
+        .await
+        .expect_err("PLAN phase must keep fail-closed error behavior");
+    assert!(
+        matches!(err, FlowError::Runner(ref m) if m.contains("max_tool_turns (2)")),
+        "PLAN error must report the cap, got: {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -336,7 +437,7 @@ async fn request_max_turns_overrides_runner_default() {
     cfg1.base_url = url1;
     let runner1 = NativeOpenAiRunner::new("native:mock", cfg1).with_max_turns(Some(30));
     let (tx1, _rx1) = mpsc::channel(16);
-    let err1 = runner1
+    let res1 = runner1
         .run(
             PhaseRequest {
                 phase: PhaseKind::Step,
@@ -354,10 +455,10 @@ async fn request_max_turns_overrides_runner_default() {
             tx1,
         )
         .await
-        .expect_err("per-request cap of 2 must stop the infinite tool loop");
-    assert!(
-        matches!(&err1, FlowError::Runner(m) if m.contains("max_tool_turns (2)")),
-        "error must report the per-request cap, got: {err1:?}"
+        .expect("per-request cap of 2 must stop the infinite tool loop with a structured outcome");
+    assert_eq!(
+        res1.output_text, "native runner exceeded max_tool_turns (2)",
+        "outcome must report the per-request cap"
     );
 
     // 2. max_turns: None falls back to the runner's max_tool_turns: a run
@@ -368,7 +469,7 @@ async fn request_max_turns_overrides_runner_default() {
     let mut runner2 = NativeOpenAiRunner::new("native:mock", cfg2);
     runner2.max_tool_turns = 2;
     let (tx2, _rx2) = mpsc::channel(16);
-    let err2 = runner2
+    let res2 = runner2
         .run(
             PhaseRequest {
                 phase: PhaseKind::Step,
@@ -386,10 +487,10 @@ async fn request_max_turns_overrides_runner_default() {
             tx2,
         )
         .await
-        .expect_err("max_turns None must fall back to max_tool_turns");
-    assert!(
-        matches!(&err2, FlowError::Runner(m) if m.contains("max_tool_turns (2)")),
-        "fallback error must report max_tool_turns, got: {err2:?}"
+        .expect("max_turns None must fall back to max_tool_turns with a structured outcome");
+    assert_eq!(
+        res2.output_text, "native runner exceeded max_tool_turns (2)",
+        "fallback outcome must report max_tool_turns"
     );
     // The runner cap was actually used: exactly 2 mock turns were served.
     assert_eq!(state2.turn.load(Ordering::SeqCst), 2);

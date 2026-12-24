@@ -100,6 +100,10 @@ pub enum RunEvent {
         completion_tokens: u64,
         reasoning_tokens: u64,
     },
+    /// Emitted when a runner's tool-turn loop exhausts its max-turns cap.
+    MaxTurnsReached {
+        max_turns: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -33,6 +33,10 @@ pub struct RunControlState {
     /// Non-empty when an engine-level guardrail (turn cap or tool-loop breaker)
     /// aborted the runner early.
     pub abort_reason: Option<String>,
+    /// True when a runner reported `RunEvent::MaxTurnsReached` for this run.
+    pub max_turns_reached: bool,
+    /// The max-turns cap reported by the runner when `max_turns_reached` is true.
+    pub max_turns_limit: Option<usize>,
     /// Bash command hint seen at ToolStart, not yet confirmed by ToolEnd.
     pending_bash_cmd: Option<String>,
     /// Set at TurnStart; consumed by the first Thinking/TextDelta/ToolStart.
@@ -96,6 +100,10 @@ impl RunControlState {
                         }
                     }
                 }
+            }
+            RunEvent::MaxTurnsReached { max_turns } => {
+                self.max_turns_reached = true;
+                self.max_turns_limit = Some(*max_turns);
             }
             RunEvent::Thinking => self.record_ttft(),
             RunEvent::TextDelta(_) => self.record_ttft(),
@@ -464,5 +472,21 @@ mod tests {
             .check_abort(2)
             .as_deref()
             .is_some_and(|m| m.contains("live turn cap exceeded")));
+    }
+
+    #[test]
+    fn tracks_max_turns_reached_event() {
+        let mut s = RunControlState::default();
+        assert!(!s.max_turns_reached);
+        assert_eq!(s.max_turns_limit, None);
+
+        s.on_event(&RunEvent::MaxTurnsReached { max_turns: 12 });
+        assert!(s.max_turns_reached);
+        assert_eq!(s.max_turns_limit, Some(12));
+
+        // Other counters are untouched by the event.
+        assert_eq!(s.turns, 0);
+        assert_eq!(s.tool_calls, 0);
+        assert_eq!(s.prompt_tokens, 0);
     }
 }

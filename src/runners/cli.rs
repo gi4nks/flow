@@ -39,7 +39,12 @@ impl GenericCliAdapter {
         Self {
             label: "opencode".to_string(),
             binary: PathBuf::from("opencode"),
-            args_template: vec!["run".to_string(), "{prompt}".to_string()],
+            args_template: vec![
+                "run".to_string(),
+                "--format".to_string(),
+                "json".to_string(),
+                "{prompt}".to_string(),
+            ],
             model: None,
             allow_skip_permissions: false,
         }
@@ -164,12 +169,30 @@ impl GenericCliAdapter {
         let mut saw_usage = false;
         let mut lines = BufReader::new(stdout).lines();
 
+        let is_opencode = self.label == "opencode";
         let read_loop = async {
             let usage_adapter = GenericCliUsageAdapter;
             while let Some(line) = lines.next_line().await? {
                 if let Some(usage) = usage_adapter.parse_usage_line(&line) {
                     saw_usage = true;
                     let _ = events.send(usage).await;
+                    if is_opencode {
+                        continue;
+                    }
+                }
+                if is_opencode {
+                    if let Some((text, oc_events)) = parse_opencode_json_line(&line) {
+                        for ev in oc_events {
+                            let _ = events.send(ev).await;
+                        }
+                        if let Some(t) = text {
+                            if !output_text.is_empty() {
+                                output_text.push('\n');
+                            }
+                            output_text.push_str(&t);
+                        }
+                        continue;
+                    }
                 }
                 if !output_text.is_empty() {
                     output_text.push('\n');
@@ -246,5 +269,134 @@ impl PhaseRunner for GenericCliAdapter {
             };
             self.run_with_timeout(req, events, timeout).await
         })
+    }
+}
+
+/// Parses a single NDJSON line emitted by `opencode run --format json`.
+/// Returns `Some((optional_text, events))` when the line is a recognized OpenCode
+/// JSON event, or `None` for non-JSON lines so callers can pass them through.
+fn parse_opencode_json_line(line: &str) -> Option<(Option<String>, Vec<RunEvent>)> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let ev_type = val.get("type")?.as_str()?;
+    let part = val.get("part");
+    match ev_type {
+        "step_start" => Some((None, vec![RunEvent::TurnStart])),
+        "text" => {
+            let text = part
+                .and_then(|p| p.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .to_string();
+            if text.is_empty() {
+                Some((None, vec![]))
+            } else {
+                Some((
+                    Some(text.clone()),
+                    vec![RunEvent::TextDelta(format!("{text}\n"))],
+                ))
+            }
+        }
+        "tool_use" => {
+            let tool = part
+                .and_then(|p| p.get("tool"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("tool")
+                .to_string();
+            let state = part.and_then(|p| p.get("state"));
+            let hint = state
+                .and_then(|s| s.get("input"))
+                .and_then(|i| {
+                    i.get("filePath")
+                        .or_else(|| i.get("path"))
+                        .or_else(|| i.get("command"))
+                        .or_else(|| i.get("pattern"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(ToString::to_string);
+            let mut events = vec![RunEvent::ToolStart {
+                tool: tool.clone(),
+                hint,
+            }];
+            if let Some(status) = state.and_then(|s| s.get("status")).and_then(|s| s.as_str()) {
+                if status == "completed" || status == "error" {
+                    events.push(RunEvent::ToolEnd {
+                        tool,
+                        is_error: status == "error",
+                    });
+                }
+            }
+            Some((None, events))
+        }
+        "error" => {
+            let msg = val
+                .get("error")
+                .and_then(|e| {
+                    e.get("data")
+                        .and_then(|d| d.get("message"))
+                        .or_else(|| e.get("message"))
+                        .and_then(|m| m.as_str())
+                        .or_else(|| e.as_str())
+                })
+                .unwrap_or(trimmed)
+                .to_string();
+            Some((None, vec![RunEvent::Error(msg)]))
+        }
+        _ => Some((None, vec![])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode_adapter_uses_json_format() {
+        let adapter = GenericCliAdapter::opencode();
+        assert_eq!(
+            adapter.args_template,
+            vec!["run", "--format", "json", "{prompt}"]
+        );
+    }
+
+    #[test]
+    fn parses_opencode_step_start_text_tool_use_and_error() {
+        let (t, evs) = parse_opencode_json_line(r#"{"type":"step_start","part":{}}"#).unwrap();
+        assert!(t.is_none());
+        assert_eq!(evs, vec![RunEvent::TurnStart]);
+
+        let (t, evs) =
+            parse_opencode_json_line(r#"{"type":"text","part":{"type":"text","text":"OK"}}"#)
+                .unwrap();
+        assert_eq!(t.as_deref(), Some("OK"));
+        assert_eq!(evs, vec![RunEvent::TextDelta("OK\n".into())]);
+
+        let (t, evs) = parse_opencode_json_line(
+            r#"{"type":"tool_use","part":{"tool":"read","state":{"status":"completed","input":{"filePath":"src/main.rs"}}}}"#,
+        )
+        .unwrap();
+        assert!(t.is_none());
+        assert_eq!(
+            evs,
+            vec![
+                RunEvent::ToolStart {
+                    tool: "read".into(),
+                    hint: Some("src/main.rs".into()),
+                },
+                RunEvent::ToolEnd {
+                    tool: "read".into(),
+                    is_error: false,
+                },
+            ]
+        );
+
+        let (_, evs) =
+            parse_opencode_json_line(r#"{"type":"error","error":{"message":"boom"}}"#).unwrap();
+        assert_eq!(evs, vec![RunEvent::Error("boom".into())]);
+
+        assert!(parse_opencode_json_line("plain text line").is_none());
     }
 }

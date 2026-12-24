@@ -1120,3 +1120,198 @@ async fn guardrail_abort_skips_auto_verify_and_stalls_after_retries() {
         "task must not be ticked done after guardrail abort, got:\n{plan}"
     );
 }
+
+/// Simulates the native runner hitting max_tool_turns during STEP: it emits
+/// `RunEvent::MaxTurnsReached` and returns `Ok(PhaseResult)` without ticking
+/// PLAN.md, exactly as the native runner does for STEP phases.
+#[derive(Clone)]
+struct MaxTurnsStepRunner {
+    /// Optional artifact written on the first STEP so a Verify command can pass.
+    artifact: Option<&'static str>,
+    max_turns: usize,
+    step_count: Arc<Mutex<usize>>,
+}
+
+impl MaxTurnsStepRunner {
+    fn new(artifact: Option<&'static str>, max_turns: usize) -> Self {
+        Self {
+            artifact,
+            max_turns,
+            step_count: Arc::new(Mutex::new(0)),
+        }
+    }
+}
+
+impl PhaseRunner for MaxTurnsStepRunner {
+    fn name(&self) -> &str {
+        "max-turns-mock"
+    }
+
+    fn run<'a>(
+        &'a self,
+        req: PhaseRequest,
+        events: mpsc::Sender<RunEvent>,
+    ) -> BoxFuture<'a, Result<PhaseResult, FlowError>> {
+        Box::pin(async move {
+            if req.phase != PhaseKind::Step {
+                return Ok(PhaseResult {
+                    exit_code: 0,
+                    output_text: "ok".into(),
+                });
+            }
+            let step = {
+                let mut count = self.step_count.lock().expect("lock");
+                *count += 1;
+                *count
+            };
+            if step == 1 {
+                if let Some(artifact) = self.artifact {
+                    fs::write(req.repo_dir.join(artifact), "ok\n")?;
+                }
+                for _ in 0..self.max_turns {
+                    let _ = events.send(RunEvent::TurnStart).await;
+                }
+                let _ = events
+                    .send(RunEvent::Usage {
+                        prompt_tokens: 10,
+                        cached_tokens: 0,
+                        completion_tokens: 2,
+                        reasoning_tokens: 0,
+                    })
+                    .await;
+                let _ = events
+                    .send(RunEvent::MaxTurnsReached {
+                        max_turns: self.max_turns,
+                    })
+                    .await;
+                Ok(PhaseResult {
+                    exit_code: 0,
+                    output_text: format!(
+                        "native runner exceeded max_tool_turns ({})",
+                        self.max_turns
+                    ),
+                })
+            } else {
+                let content = fs::read_to_string(req.repo_dir.join("PLAN.md"))?;
+                fs::write(
+                    req.repo_dir.join("PLAN.md"),
+                    content.replacen("- [ ] ", "- [x] ", 1),
+                )?;
+                Ok(PhaseResult {
+                    exit_code: 0,
+                    output_text: "ok".into(),
+                })
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn max_turns_reached_with_passing_verify_ticks_task_and_continues() {
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("PLAN.md"),
+        concat!(
+            "# Plan\n\n",
+            "- [ ] **T1**: Create done.txt | Files: `done.txt` | Verify: `test -f done.txt`\n",
+            "- [ ] **T2**: Create second.txt | Files: `second.txt`\n",
+        ),
+    )
+    .expect("write PLAN.md");
+
+    let runner = Arc::new(MaxTurnsStepRunner::new(Some("done.txt"), 3));
+    let mut opts = usage_runner_opts(dir.path());
+    opts.max_steps = 2;
+    let router = flow::engine::router_from_single(Arc::clone(&runner) as Arc<dyn PhaseRunner>);
+    let outcome = flow::engine::run_workflow_with_router(
+        opts,
+        flow::engine::ContextOptions::default(),
+        &router,
+    )
+    .await
+    .expect("passing Verify should salvage a max_tool_turns STEP");
+    assert_eq!(
+        outcome,
+        WorkflowOutcome::Completed {
+            steps_run: 2,
+            remaining: 0
+        }
+    );
+    assert_eq!(*runner.step_count.lock().expect("lock"), 2);
+    let plan = fs::read_to_string(dir.path().join("PLAN.md")).expect("read PLAN.md");
+    assert!(plan.contains("- [x] **T1**"), "T1 must be ticked: {plan}");
+    assert!(plan.contains("- [x] **T2**"), "T2 must be ticked: {plan}");
+    let progress = fs::read_to_string(dir.path().join("PROGRESS.md")).expect("read PROGRESS.md");
+    assert!(
+        progress.contains("test -f done.txt"),
+        "PROGRESS.md should record the verified command: {progress}"
+    );
+}
+
+#[tokio::test]
+async fn max_turns_reached_with_failing_verify_fails_closed_with_tail() {
+    let dir = tempdir().expect("tempdir");
+    let verify_cmd = "echo MAX_TURNS_VERIFY_TAIL_MARKER >&2; exit 1";
+    fs::write(
+        dir.path().join("PLAN.md"),
+        format!("# Plan\n\n- [ ] **T1**: Implement feature | Verify: `{verify_cmd}`\n"),
+    )
+    .expect("write PLAN.md");
+
+    let runner = Arc::new(MaxTurnsStepRunner::new(None, 3));
+    let mut opts = usage_runner_opts(dir.path());
+    opts.max_steps = 1;
+    let router = flow::engine::router_from_single(runner);
+    let err = flow::engine::run_workflow_with_router(
+        opts,
+        flow::engine::ContextOptions::default(),
+        &router,
+    )
+    .await
+    .expect_err("failing Verify must surface the original max_tool_turns error");
+    match err {
+        FlowError::Runner(msg) => {
+            assert!(msg.contains("max_tool_turns (3)"), "got: {msg}");
+            assert!(msg.contains("MAX_TURNS_VERIFY_TAIL_MARKER"), "got: {msg}");
+        }
+        other => panic!("expected FlowError::Runner, got: {other:?}"),
+    }
+    let plan = fs::read_to_string(dir.path().join("PLAN.md")).expect("read PLAN.md");
+    assert!(
+        plan.contains("- [ ] **T1**"),
+        "task must remain unticked after failed Verify: {plan}"
+    );
+}
+
+#[tokio::test]
+async fn max_turns_reached_without_verify_fails_closed() {
+    let dir = tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("PLAN.md"),
+        "# Plan\n\n- [ ] **T1**: Implement feature without verify\n",
+    )
+    .expect("write PLAN.md");
+
+    let runner = Arc::new(MaxTurnsStepRunner::new(None, 3));
+    let mut opts = usage_runner_opts(dir.path());
+    opts.max_steps = 1;
+    let router = flow::engine::router_from_single(runner);
+    let err = flow::engine::run_workflow_with_router(
+        opts,
+        flow::engine::ContextOptions::default(),
+        &router,
+    )
+    .await
+    .expect_err("missing Verify must surface the original max_tool_turns error");
+    match err {
+        FlowError::Runner(msg) => {
+            assert!(msg.contains("max_tool_turns (3)"), "got: {msg}");
+        }
+        other => panic!("expected FlowError::Runner, got: {other:?}"),
+    }
+    let plan = fs::read_to_string(dir.path().join("PLAN.md")).expect("read PLAN.md");
+    assert!(
+        plan.contains("- [ ] **T1**"),
+        "task must remain unticked without Verify: {plan}"
+    );
+}
