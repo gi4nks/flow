@@ -677,52 +677,79 @@ pub fn provider_for_phase(resolved: &ResolvedConfig, phase: PhaseKind) -> Option
         .and_then(|name| resolved.global.providers.get(name))
 }
 
-/// Configured name of the profile driving `phase` under the active workflow,
-/// or `active_profile_name` when no workflow is active.
-fn phase_profile_name(resolved: &ResolvedConfig, phase: PhaseKind) -> &str {
-    if let Some(wf) = &resolved.active_workflow {
-        match phase {
-            PhaseKind::Plan => &wf.plan,
-            PhaseKind::Step => &wf.step,
-            PhaseKind::Triage => &wf.triage,
-            PhaseKind::Handoff => &wf.handoff,
-            PhaseKind::Complete => &wf.complete,
-        }
-    } else {
-        &resolved.active_profile_name
+/// Model serving `phase`, derived only from the phase's own runner, provider
+/// and profile so a provider configured for another phase can never leak in.
+fn phase_model(resolved: &ResolvedConfig, phase: PhaseKind) -> Option<&str> {
+    let runner = phase_runner_spec(resolved, phase);
+    if runner.starts_with("native:") {
+        return provider_for_phase(resolved, phase)
+            .map(|p| p.model.trim())
+            .filter(|m| !m.is_empty());
+    }
+    let inline = match runner.split_once('@') {
+        Some((_, m)) if !m.trim().is_empty() => Some(m.trim()),
+        _ => None,
+    };
+    inline.or_else(|| {
+        profile_for_phase(resolved, phase)
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+    })
+}
+
+fn format_phase_routing(runner: &str, model: Option<&str>) -> String {
+    match model {
+        Some(model) => format!("{runner} · {model}"),
+        None => runner.to_string(),
     }
 }
 
-/// Compact startup header suffix describing the effective routing and model of
-/// `phase`. Uses only the phase's own runner, profile and provider so a provider
-/// configured for another phase can never leak into the rendered string.
+/// Compact phase-scoped startup header detail line. Under an active workflow
+/// (and called for `PhaseKind::Step`) it renders `step: <runner>[ · <model>]`
+/// plus ` | plan: same` or ` | plan: <runner>[ · <model>]`; other phases render
+/// `plan: ...` or their own phase label. With no active workflow (`--profile`
+/// override or profile-only `.flow.toml`) it renders
+/// `profile: <name> · <runner>[ · <model>]`, omitting `<runner> · ` when the
+/// runner equals the profile name.
 pub fn startup_details(resolved: &ResolvedConfig, phase: PhaseKind) -> String {
-    let workflow = resolved
-        .active_workflow_name
-        .as_deref()
-        .unwrap_or("profile");
-    let profile = phase_profile_name(resolved, phase);
-    let runner = phase_runner_spec(resolved, phase);
-    let model = if runner.starts_with("native:") {
-        provider_for_phase(resolved, phase).map(|p| p.model.as_str())
-    } else {
-        let inline = match runner.split_once('@') {
-            Some((_, m)) if !m.trim().is_empty() => Some(m.trim()),
-            _ => None,
+    if resolved.active_workflow_name.is_none() {
+        let profile = resolved.active_profile_name.as_str();
+        let runner = phase_runner_spec(resolved, phase);
+        let head = if runner == profile {
+            format!("profile: {profile}")
+        } else {
+            format!("profile: {profile} · {runner}")
         };
-        inline.or_else(|| {
-            profile_for_phase(resolved, phase)
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|m| !m.is_empty())
-        })
+        return match phase_model(resolved, phase) {
+            Some(model) => format!("{head} · {model}"),
+            None => head,
+        };
+    }
+
+    let runner = phase_runner_spec(resolved, phase);
+    let model = phase_model(resolved, phase);
+    let label = match phase {
+        PhaseKind::Plan => "plan",
+        PhaseKind::Step => "step",
+        PhaseKind::Triage => "triage",
+        PhaseKind::Handoff => "handoff",
+        PhaseKind::Complete => "complete",
     };
-    match model {
-        Some(model) => {
-            format!("workflow={workflow} profile={profile} runner={runner} model={model}")
-        }
-        None => format!("workflow={workflow} profile={profile} runner={runner}"),
+    let own = format!("{label}: {}", format_phase_routing(runner, model));
+    if phase != PhaseKind::Step {
+        return own;
+    }
+    let plan_runner = phase_runner_spec(resolved, PhaseKind::Plan);
+    let plan_model = phase_model(resolved, PhaseKind::Plan);
+    if plan_runner == runner && plan_model == model {
+        format!("{own} | plan: same")
+    } else {
+        format!(
+            "{own} | plan: {}",
+            format_phase_routing(plan_runner, plan_model)
+        )
     }
 }
 

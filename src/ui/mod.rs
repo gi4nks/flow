@@ -77,8 +77,8 @@ pub fn format_startup_header_with_details(
         "⚡ flow v{} · {mode} · {project}",
         env!("CARGO_PKG_VERSION")
     );
-    match details {
-        Some(details) => format!("{header} · {}", color::dim(details)),
+    match details.filter(|d| !d.is_empty()) {
+        Some(details) => format!("{header}\n  {}", color::dim(details)),
         None => header,
     }
 }
@@ -137,11 +137,15 @@ mod tests {
             format_startup_header_with_details("step", "demo", None),
             base
         );
+        assert_eq!(
+            format_startup_header_with_details("step", "demo", Some("")),
+            base
+        );
 
         let details = "workflow=hybrid profile=local-fast";
         assert_eq!(
             format_startup_header_with_details("step", "demo", Some(details)),
-            format!("{base} · {}", color::dim(details))
+            format!("{base}\n  {}", color::dim(details))
         );
     }
 
@@ -155,10 +159,10 @@ mod tests {
             let base = format!("⚡ flow v{} · step · demo", env!("CARGO_PKG_VERSION"));
             let rendered = format_startup_header_with_details("step", "demo", Some(details));
             if std::env::var_os("NO_COLOR").is_some() {
-                assert_eq!(rendered, format!("{base} · {details}"));
+                assert_eq!(rendered, format!("{base}\n  {details}"));
                 assert_eq!(color::dim(details), details);
             } else {
-                assert_eq!(rendered, format!("{base} · \x1b[2m{details}\x1b[0m"));
+                assert_eq!(rendered, format!("{base}\n  \x1b[2m{details}\x1b[0m"));
                 assert_eq!(color::dim(details), format!("\x1b[2m{details}\x1b[0m"));
             }
             return;
