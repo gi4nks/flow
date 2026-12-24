@@ -465,7 +465,8 @@ fn kill_timed_out_child(child: &mut Child) {
 
 /// Poll a spawned child every 100ms. On shutdown, let the child finish naturally
 /// rather than killing it, so its output is flushed and the job result is recorded.
-/// When `job_timeout_secs` is non-zero, kill its process group on expiry.
+/// When `job_timeout_secs` is non-zero, kill its process group on expiry, even
+/// during graceful shutdown, so a hung job cannot bypass the timeout.
 fn wait_for_child(child: &mut Child, job_timeout_secs: u64) -> Result<(), String> {
     let started = Instant::now();
     let limit = (job_timeout_secs > 0).then(|| Duration::from_secs(job_timeout_secs));
@@ -477,19 +478,19 @@ fn wait_for_child(child: &mut Child, job_timeout_secs: u64) -> Result<(), String
                 Err(format!("exit status: {status}"))
             };
         }
-        if shutdown_requested() {
-            return match child.wait() {
-                Ok(status) if status.success() => Ok(()),
-                Ok(status) => Err(format!("exit status: {status}")),
-                Err(e) => Err(format!("wait error: {e}")),
-            };
-        }
         if let Some(limit) = limit {
             if started.elapsed() >= limit {
                 kill_timed_out_child(child);
                 let _ = child.wait();
                 return Err(format!("timed out after {job_timeout_secs}s"));
             }
+        }
+        if shutdown_requested() && limit.is_none() {
+            return match child.wait() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("exit status: {status}")),
+                Err(e) => Err(format!("wait error: {e}")),
+            };
         }
         std::thread::sleep(POLL_STEP);
     }
@@ -579,7 +580,6 @@ pub fn execute_job(
                 let stdout_thread = std::thread::spawn(move || {
                     tee_stream(child_stdout, &mut io::stdout(), &stdout_log)
                 });
-                std::thread::sleep(Duration::from_millis(5));
                 let stderr_thread = std::thread::spawn(move || {
                     tee_stream(child_stderr, &mut io::stderr(), &stderr_log)
                 });
@@ -596,7 +596,7 @@ pub fn execute_job(
                     stderr_res.map_err(|e| format!("stderr tee error: {e}"))?;
                     Ok(())
                 })();
-                tee_result.and(status_result)
+                status_result.and(tee_result)
             }
             Err(e) => Err(format!("spawn error: {e}")),
         }
@@ -936,10 +936,10 @@ mod tests {
         .unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
         assert_eq!(job.status, "done");
-        assert_eq!(
-            fs::read_to_string(job.log_path.unwrap()).unwrap(),
-            "out\nerr\n"
-        );
+        let log_text = fs::read_to_string(job.log_path.unwrap()).unwrap();
+        let mut lines: Vec<&str> = log_text.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(lines, vec!["err", "out"]);
     }
 
     #[cfg(unix)]
