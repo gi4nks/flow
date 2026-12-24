@@ -379,11 +379,11 @@ pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
 }
 
 /// Read chunks from `reader` immediately flushing raw bytes to `parent` and
-/// ANSI-stripped bytes to `log`.
-pub fn tee_stream<R: Read, P: Write, L: Write>(
+/// ANSI-stripped bytes to the mutex-serialized `log`.
+pub fn tee_stream_shared<R: Read, P: Write, L: Write>(
     mut reader: R,
     parent: &mut P,
-    log: &mut L,
+    log: &Arc<Mutex<L>>,
 ) -> Result<(), FlowError> {
     let mut buf = [0u8; 8192];
     let mut parent_broken = false;
@@ -400,10 +400,22 @@ pub fn tee_stream<R: Read, P: Write, L: Write>(
                 Err(e) => return Err(FlowError::Io(e)),
             }
         }
+        let mut log = log
+            .lock()
+            .map_err(|_| FlowError::Io(io::Error::other("mutex poisoned")))?;
         log.write_all(&strip_ansi(chunk)).map_err(FlowError::Io)?;
         log.flush().map_err(FlowError::Io)?;
     }
     Ok(())
+}
+
+/// Temporary shim delegating to [`tee_stream_shared`].
+pub fn tee_stream<R: Read, P: Write, L: Write>(
+    reader: R,
+    parent: &mut P,
+    log: &mut L,
+) -> Result<(), FlowError> {
+    tee_stream_shared(reader, parent, &Arc::new(Mutex::new(log)))
 }
 
 fn short_command(cmd: &str) -> String {
@@ -734,6 +746,76 @@ mod tests {
         tee_stream(&stderr_payload[..], &mut parent_err, &mut log_err).unwrap();
         assert_eq!(parent_err, stderr_payload);
         assert_eq!(log_err, b"stderr oops\n");
+    }
+
+    /// Yields at most `chunk_size` bytes per read so each write to the shared log
+    /// covers one complete line when `chunk_size` matches the line length.
+    struct LineChunkReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl Read for LineChunkReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = &self.data[self.pos..];
+            let n = remaining.len().min(self.chunk_size).min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn tee_stream_shared_serializes_concurrent_stdout_and_stderr_log_writes() {
+        let line_len = "\x1b[1;36mstdout-line-0000\x1b[0m\n".len();
+        assert_eq!(line_len, "\x1b[1;31mstderr-line-0000\x1b[0m\n".len());
+
+        let mut stdout_payload = Vec::new();
+        let mut stderr_payload = Vec::new();
+        let mut expected_lines = Vec::new();
+        for i in 0..200 {
+            stdout_payload
+                .extend_from_slice(format!("\x1b[1;36mstdout-line-{i:04}\x1b[0m\n").as_bytes());
+            stderr_payload
+                .extend_from_slice(format!("\x1b[1;31mstderr-line-{i:04}\x1b[0m\n").as_bytes());
+            expected_lines.push(format!("stdout-line-{i:04}"));
+            expected_lines.push(format!("stderr-line-{i:04}"));
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stdout_log = log.clone();
+        let stderr_log = log.clone();
+        let stdout_reader = LineChunkReader {
+            data: stdout_payload.clone(),
+            pos: 0,
+            chunk_size: line_len,
+        };
+        let stderr_reader = LineChunkReader {
+            data: stderr_payload.clone(),
+            pos: 0,
+            chunk_size: line_len,
+        };
+
+        let stdout_thread = std::thread::spawn(move || {
+            let mut parent = Vec::new();
+            tee_stream_shared(stdout_reader, &mut parent, &stdout_log).unwrap();
+            parent
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut parent = Vec::new();
+            tee_stream_shared(stderr_reader, &mut parent, &stderr_log).unwrap();
+            parent
+        });
+
+        assert_eq!(stdout_thread.join().unwrap(), stdout_payload);
+        assert_eq!(stderr_thread.join().unwrap(), stderr_payload);
+
+        let log_text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let mut lines: Vec<&str> = log_text.lines().collect();
+        lines.sort_unstable();
+        expected_lines.sort();
+        assert_eq!(lines, expected_lines);
     }
 
     #[cfg(unix)]
