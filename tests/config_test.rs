@@ -909,3 +909,87 @@ cache_prompt = true
         Some(&serde_json::Value::Bool(true))
     );
 }
+
+#[test]
+fn init_project_config_guardrails_parse_at_root_before_any_table() {
+    let dir = tempdir().expect("tempdir");
+    let path = init_project_config(dir.path(), false).expect("init");
+    let raw = fs::read_to_string(&path).expect("read .flow.toml");
+
+    let first_table = raw
+        .lines()
+        .position(|line| line.starts_with('['))
+        .expect("generated config must have a table header");
+    let (root, _) = raw.split_at(
+        raw.lines()
+            .take(first_table)
+            .map(|line| line.len() + 1)
+            .sum::<usize>(),
+    );
+    assert!(
+        root.contains("# max_turns_per_step = 25"),
+        "root guardrail comment must precede every [table]:\n{raw}"
+    );
+    assert!(
+        root.contains("# plan_gate_mode = \"warn\""),
+        "root guardrail comment must precede every [table]:\n{raw}"
+    );
+    assert!(
+        root.contains("[verify]") && root.contains("uncomment inside [verify], not at root"),
+        "the [verify] note must be marked as belonging to [verify]:\n{raw}"
+    );
+
+    // Simulate a user uncommenting the two emitted root keys with custom values.
+    let rewritten = raw
+        .lines()
+        .map(|line| {
+            if line.starts_with("# max_turns_per_step =") {
+                "max_turns_per_step = 60".to_string()
+            } else if line.starts_with("# plan_gate_mode =") {
+                "plan_gate_mode = \"block\"".to_string()
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rewritten.contains("[context.rules]"),
+        "generated config must keep its [context.rules] table:\n{rewritten}"
+    );
+    let rewritten = rewritten.replacen(
+        "[context.rules]",
+        "[context.rules]\n\"src/**\" = \"Keep code minimal.\"",
+        1,
+    );
+    fs::write(&path, rewritten).expect("write uncommented config");
+
+    let global_path = dir.path().join("config.toml");
+    fs::write(&global_path, "").expect("write empty global");
+    let resolved = load_resolved_config(Some(&global_path), dir.path()).expect("load");
+    assert_eq!(resolved.project.max_turns_per_step, Some(60));
+    assert_eq!(resolved.project.plan_gate_mode, Some("block".into()));
+    assert_eq!(
+        resolved
+            .project
+            .context
+            .rules
+            .get("src/**")
+            .map(String::as_str),
+        Some("Keep code minimal.")
+    );
+}
+
+#[test]
+fn setup_global_config_has_no_misleading_project_level_guardrails() {
+    let dir = tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("flow").join("config.toml");
+    setup_global_config(&cfg_path, false).expect("setup");
+    let raw = fs::read_to_string(&cfg_path).expect("read config");
+
+    assert!(
+        !raw.contains("max_turns_per_step") && !raw.contains("plan_gate_mode"),
+        "global config must not carry project-level root guardrails:\n{raw}"
+    );
+    load_resolved_config(Some(&cfg_path), dir.path()).expect("should parse");
+}
