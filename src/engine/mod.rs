@@ -807,6 +807,15 @@ async fn run_loop_and_handoff(
                     retry_state = None;
                     verify_passed_cmd = Some(verify_cmd.to_string());
                     last_verify_outcome = Some(format!("passed: `{verify_cmd}`"));
+                    if stats.max_turns_reached {
+                        println!(
+                            "{}",
+                            color::ok(&format!(
+                                "✓ Step {i} hit max_tool_turns ({}), but Verify passed; completing task.",
+                                stats.max_turns_limit.unwrap_or(max_turns)
+                            ))
+                        );
+                    }
                     if let Ok((new_raw, new_doc)) =
                         plan_io::tick_task_in_doc(plan_path, &cached_plan.0, next)
                     {
@@ -847,6 +856,26 @@ async fn run_loop_and_handoff(
                         String::new()
                     };
                     last_verify_outcome = Some(format!("failed: `{verify_cmd}`"));
+                    if stats.max_turns_reached {
+                        let limit = stats.max_turns_limit.unwrap_or(max_turns);
+                        add_timings(&mut loop_timings, &step_timings);
+                        finish_phase_row(
+                            ctx_opts,
+                            step_phase_id,
+                            &stats,
+                            &step_timings,
+                            "failed",
+                            1,
+                        );
+                        let detail = if compact_diag.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n{compact_diag}")
+                        };
+                        return Err(FlowError::Runner(format!(
+                            "native runner exceeded max_tool_turns ({limit}); Verify `{verify_cmd}` failed{detail}"
+                        )));
+                    }
                     if !compact_diag.is_empty() {
                         eprintln!(
                             "{}",
@@ -884,6 +913,15 @@ async fn run_loop_and_handoff(
                         );
                     }
                 }
+            } else if stats.max_turns_reached {
+                // No Verify: command to salvage the step; fail closed with the
+                // original max_tool_turns error after recording the failed phase.
+                let limit = stats.max_turns_limit.unwrap_or(max_turns);
+                add_timings(&mut loop_timings, &step_timings);
+                finish_phase_row(ctx_opts, step_phase_id, &stats, &step_timings, "failed", 1);
+                return Err(FlowError::Runner(format!(
+                    "native runner exceeded max_tool_turns ({limit})"
+                )));
             }
         }
         if exceeded_turn_cap && stats.abort_reason.is_none() {
