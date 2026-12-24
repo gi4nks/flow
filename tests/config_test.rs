@@ -3,8 +3,8 @@ use std::fs;
 use flow::config::{
     apply_phase_profile_overrides, apply_profile_override, apply_workflow_override,
     effective_max_turns_per_step, init_project_config, load_resolved_config,
-    max_prompt_tokens_for_phase, provider_for_phase, setup_global_config, timeout_sec_for_phase,
-    upgrade_global_config, ContextConfig, HookMode,
+    max_prompt_tokens_for_phase, provider_for_phase, setup_global_config, startup_details,
+    timeout_sec_for_phase, upgrade_global_config, ContextConfig, HookMode,
 };
 use flow::runners::PhaseKind;
 
@@ -992,4 +992,125 @@ fn setup_global_config_has_no_misleading_project_level_guardrails() {
         "global config must not carry project-level root guardrails:\n{raw}"
     );
     load_resolved_config(Some(&cfg_path), dir.path()).expect("should parse");
+}
+
+#[test]
+fn startup_details_renders_local_native_and_opencode_models() {
+    let dir = tempdir().expect("tempdir");
+    let global_path = dir.path().join("config.toml");
+    fs::write(
+        &global_path,
+        r#"
+[providers.local]
+model = "local-model"
+
+[profiles.local-fast]
+runner = "native:local"
+
+[profiles.oc-inline]
+runner = "opencode@ollama/qwen3:32b"
+model = "unused-profile-model"
+
+[profiles.oc-profile]
+runner = "opencode"
+model = "qwen3:32b"
+
+[profiles.oc-nomodel]
+runner = "opencode"
+
+[profiles.broken-native]
+runner = "native:ghost"
+model = "ignored-profile-model"
+"#,
+    )
+    .expect("write global");
+    fs::write(dir.path().join(".flow.toml"), "profile = \"local-fast\"\n").expect("write project");
+
+    let mut resolved = load_resolved_config(Some(&global_path), dir.path()).expect("load");
+    assert_eq!(
+        startup_details(&resolved, PhaseKind::Step),
+        "workflow=profile profile=local-fast runner=native:local model=local-model"
+    );
+
+    apply_profile_override(&mut resolved, Some("oc-inline".into())).expect("inline override");
+    assert_eq!(
+        startup_details(&resolved, PhaseKind::Step),
+        "workflow=profile profile=oc-inline runner=opencode@ollama/qwen3:32b model=ollama/qwen3:32b"
+    );
+
+    apply_profile_override(&mut resolved, Some("oc-profile".into())).expect("profile override");
+    assert_eq!(
+        startup_details(&resolved, PhaseKind::Step),
+        "workflow=profile profile=oc-profile runner=opencode model=qwen3:32b"
+    );
+
+    apply_profile_override(&mut resolved, Some("oc-nomodel".into())).expect("nomodel override");
+    assert_eq!(
+        startup_details(&resolved, PhaseKind::Step),
+        "workflow=profile profile=oc-nomodel runner=opencode"
+    );
+
+    // A native runner with an unknown provider must not fall back to profile.model.
+    apply_profile_override(&mut resolved, Some("broken-native".into())).expect("native override");
+    assert_eq!(
+        startup_details(&resolved, PhaseKind::Step),
+        "workflow=profile profile=broken-native runner=native:ghost"
+    );
+}
+
+#[test]
+fn startup_details_isolates_hybrid_phase_providers_and_honors_profile_override() {
+    let dir = tempdir().expect("tempdir");
+    let global_path = dir.path().join("config.toml");
+    fs::write(
+        &global_path,
+        r#"
+[providers.plan-prov]
+model = "plan-only-model"
+
+[providers.step-prov]
+model = "step-only-model"
+
+[providers.other-prov]
+model = "other-only-model"
+
+[profiles.plan-p]
+runner = "native:plan-prov"
+
+[profiles.step-p]
+runner = "native:step-prov"
+
+[profiles.other-p]
+runner = "native:other-prov"
+
+[workflows.hybrid]
+plan = "plan-p"
+step = "step-p"
+triage = "step-p"
+handoff = "step-p"
+complete = "step-p"
+"#,
+    )
+    .expect("write global");
+    fs::write(dir.path().join(".flow.toml"), "workflow = \"hybrid\"\n").expect("write project");
+
+    let mut resolved = load_resolved_config(Some(&global_path), dir.path()).expect("load");
+    let plan = startup_details(&resolved, PhaseKind::Plan);
+    let step = startup_details(&resolved, PhaseKind::Step);
+    assert_eq!(
+        plan,
+        "workflow=hybrid profile=plan-p runner=native:plan-prov model=plan-only-model"
+    );
+    assert_eq!(
+        step,
+        "workflow=hybrid profile=step-p runner=native:step-prov model=step-only-model"
+    );
+    assert!(!plan.contains("step-only-model") && !plan.contains("other-only-model"));
+    assert!(!step.contains("plan-only-model") && !step.contains("other-only-model"));
+
+    apply_profile_override(&mut resolved, Some("other-p".into())).expect("--profile override");
+    assert_eq!(
+        startup_details(&resolved, PhaseKind::Step),
+        "workflow=profile profile=other-p runner=native:other-prov model=other-only-model"
+    );
 }

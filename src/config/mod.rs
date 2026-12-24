@@ -677,6 +677,55 @@ pub fn provider_for_phase(resolved: &ResolvedConfig, phase: PhaseKind) -> Option
         .and_then(|name| resolved.global.providers.get(name))
 }
 
+/// Configured name of the profile driving `phase` under the active workflow,
+/// or `active_profile_name` when no workflow is active.
+fn phase_profile_name(resolved: &ResolvedConfig, phase: PhaseKind) -> &str {
+    if let Some(wf) = &resolved.active_workflow {
+        match phase {
+            PhaseKind::Plan => &wf.plan,
+            PhaseKind::Step => &wf.step,
+            PhaseKind::Triage => &wf.triage,
+            PhaseKind::Handoff => &wf.handoff,
+            PhaseKind::Complete => &wf.complete,
+        }
+    } else {
+        &resolved.active_profile_name
+    }
+}
+
+/// Compact startup header suffix describing the effective routing and model of
+/// `phase`. Uses only the phase's own runner, profile and provider so a provider
+/// configured for another phase can never leak into the rendered string.
+pub fn startup_details(resolved: &ResolvedConfig, phase: PhaseKind) -> String {
+    let workflow = resolved
+        .active_workflow_name
+        .as_deref()
+        .unwrap_or("profile");
+    let profile = phase_profile_name(resolved, phase);
+    let runner = phase_runner_spec(resolved, phase);
+    let model = if runner.starts_with("native:") {
+        provider_for_phase(resolved, phase).map(|p| p.model.as_str())
+    } else {
+        let inline = match runner.split_once('@') {
+            Some((_, m)) if !m.trim().is_empty() => Some(m.trim()),
+            _ => None,
+        };
+        inline.or_else(|| {
+            profile_for_phase(resolved, phase)
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+        })
+    };
+    match model {
+        Some(model) => {
+            format!("workflow={workflow} profile={profile} runner={runner} model={model}")
+        }
+        None => format!("workflow={workflow} profile={profile} runner={runner}"),
+    }
+}
+
 /// Timeout in seconds of the provider serving the given phase
 /// (0 means "no timeout").
 pub fn timeout_sec_for_phase(resolved: &ResolvedConfig, phase: PhaseKind) -> u64 {

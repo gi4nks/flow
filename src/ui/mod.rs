@@ -68,11 +68,23 @@ pub fn format_usage_line(prompt: u64, cached: u64, completion: u64, reasoning: u
     )
 }
 
-pub fn format_startup_header(mode: &str, project: &str) -> String {
-    format!(
+pub fn format_startup_header_with_details(
+    mode: &str,
+    project: &str,
+    details: Option<&str>,
+) -> String {
+    let header = format!(
         "⚡ flow v{} · {mode} · {project}",
         env!("CARGO_PKG_VERSION")
-    )
+    );
+    match details {
+        Some(details) => format!("{header} · {}", color::dim(details)),
+        None => header,
+    }
+}
+
+pub fn format_startup_header(mode: &str, project: &str) -> String {
+    format_startup_header_with_details(mode, project, None)
 }
 
 pub fn format_phase_banner(title: &str, detail: Option<&str>) -> String {
@@ -88,6 +100,7 @@ pub fn format_subphase_banner(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn formats_durations_and_turn_banners() {
@@ -114,5 +127,64 @@ mod tests {
             "  ↳ in 23.5k (cache 512) · out 1.2k (think 857)"
         );
         assert_eq!(format_usage_line(900, 0, 40, 0), "  ↳ in 900 · out 40");
+    }
+
+    #[test]
+    fn formats_startup_header_with_and_without_details() {
+        let base = format!("⚡ flow v{} · step · demo", env!("CARGO_PKG_VERSION"));
+        assert_eq!(format_startup_header("step", "demo"), base);
+        assert_eq!(
+            format_startup_header_with_details("step", "demo", None),
+            base
+        );
+
+        let details = "workflow=hybrid profile=local-fast";
+        assert_eq!(
+            format_startup_header_with_details("step", "demo", Some(details)),
+            format!("{base} · {}", color::dim(details))
+        );
+    }
+
+    #[test]
+    fn startup_header_details_dim_respects_color_env() {
+        const CHILD_FLAG: &str = "FLOW_HEADER_DIM_TEST_CHILD";
+        const TEST_NAME: &str = "ui::tests::startup_header_details_dim_respects_color_env";
+        let details = "workflow=hybrid";
+
+        if std::env::var_os(CHILD_FLAG).is_some() {
+            let base = format!("⚡ flow v{} · step · demo", env!("CARGO_PKG_VERSION"));
+            let rendered = format_startup_header_with_details("step", "demo", Some(details));
+            if std::env::var_os("NO_COLOR").is_some() {
+                assert_eq!(rendered, format!("{base} · {details}"));
+                assert_eq!(color::dim(details), details);
+            } else {
+                assert_eq!(rendered, format!("{base} · \x1b[2m{details}\x1b[0m"));
+                assert_eq!(color::dim(details), format!("\x1b[2m{details}\x1b[0m"));
+            }
+            return;
+        }
+
+        let exe = std::env::current_exe().expect("test binary path");
+        for (no_color, clicolor_force) in [(true, false), (false, true), (true, true)] {
+            let mut cmd = Command::new(&exe);
+            cmd.arg("--exact")
+                .arg(TEST_NAME)
+                .env(CHILD_FLAG, "1")
+                .env_remove("NO_COLOR")
+                .env_remove("CLICOLOR_FORCE")
+                .env_remove("FORCE_COLOR");
+            if no_color {
+                cmd.env("NO_COLOR", "1");
+            }
+            if clicolor_force {
+                cmd.env("CLICOLOR_FORCE", "1");
+            }
+            let output = cmd.output().expect("spawn test child");
+            assert!(
+                output.status.success(),
+                "child failed (NO_COLOR={no_color}, CLICOLOR_FORCE={clicolor_force}): {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::config::{effective_max_turns_per_step, HookConfig, HooksConfig, ProjectConfig};
+use crate::config::{
+    apply_profile_override, apply_workflow_override, effective_max_turns_per_step,
+    load_resolved_config, startup_details, HookConfig, HooksConfig, ProjectConfig,
+};
 use crate::context::packer::{pack_context, PackRequest};
 use crate::context::skills::{select_skills, stage_selected_skills, SkillIndex};
 use crate::engine::plan::{parse_plan, validate_plan, PlanDocument, PlanTask};
@@ -32,7 +35,8 @@ use crate::runners::{PhaseKind, PhaseRequest, PhaseRunner, RunEvent, ToolAccess}
 use crate::store::{format_phase_timings, PhaseTimings, RunStore};
 use crate::ui::console::{bash_matches_verify, format_task_line, spawn_console_renderer};
 use crate::ui::{
-    color, format_duration, format_phase_banner, format_subphase_banner, now_timestamp,
+    color, format_duration, format_phase_banner, format_startup_header_with_details,
+    format_subphase_banner, now_timestamp,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,11 +268,29 @@ async fn run_plan_phase(
         .as_deref()
         .or(ctx_opts.project_config.profile.as_deref())
         .unwrap_or("default");
+    let mut resolved = load_resolved_config(None, &opts.repo_dir)?;
+    apply_workflow_override(&mut resolved, ctx_opts.project_config.workflow.clone())?;
+    apply_profile_override(&mut resolved, ctx_opts.project_config.profile.clone())?;
+    let mut details = startup_details(&resolved, PhaseKind::Step);
+    let plan_profile = resolved
+        .active_workflow
+        .as_ref()
+        .map(|wf| wf.plan.as_str())
+        .unwrap_or(resolved.active_profile_name.as_str());
+    let step_profile = resolved
+        .active_workflow
+        .as_ref()
+        .map(|wf| wf.step.as_str())
+        .unwrap_or(resolved.active_profile_name.as_str());
+    if plan_profile != step_profile {
+        details.push_str(&format!(" · plan={plan_profile}"));
+    }
     println!(
         "{}",
-        color::banner(&crate::ui::format_startup_header(
+        color::banner(&format_startup_header_with_details(
             mode_label,
-            &ctx_opts.project_name
+            &ctx_opts.project_name,
+            Some(&details),
         ))
     );
     if ctx_opts.project_config.git.auto_branch && is_repo {
