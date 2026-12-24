@@ -6,8 +6,15 @@ fn env_enabled(key: &str) -> bool {
         .is_some()
 }
 
+fn env_disabled(key: &str) -> bool {
+    std::env::var_os(key).is_some_and(|v| v == "0")
+}
+
 fn use_color() -> bool {
     if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    if env_disabled("CLICOLOR_FORCE") || env_disabled("FORCE_COLOR") {
         return false;
     }
     env_enabled("CLICOLOR_FORCE") || env_enabled("FORCE_COLOR") || std::io::stdout().is_terminal()
@@ -145,6 +152,16 @@ mod tests {
     fn clicolor_force_zero_disables_color() {
         let env = EnvGuard::new();
         env.set("CLICOLOR_FORCE", "0");
+
+        assert!(!use_color());
+        assert_eq!(wrap("1;32", "ok"), "ok");
+        assert_eq!(ok("done"), "done");
+    }
+
+    #[test]
+    fn force_color_zero_disables_color() {
+        let env = EnvGuard::new();
+        env.set("FORCE_COLOR", "0");
 
         assert!(!use_color());
         assert_eq!(wrap("1;32", "ok"), "ok");

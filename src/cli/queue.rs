@@ -1220,8 +1220,8 @@ mod tests {
             finished_at: None,
             last_error: None,
         };
-        let header = queue_table_header();
-        let row = format_queue_job_compact(&job);
+        let header = String::from_utf8(strip_ansi(queue_table_header().as_bytes())).unwrap();
+        let row = String::from_utf8(strip_ansi(format_queue_job_compact(&job).as_bytes())).unwrap();
         assert_eq!(header.find("STATUS"), row.find("pending"));
         assert_eq!(header.find("REPO"), row.find("repo-a"));
         assert_eq!(header.find("GOAL"), row.find("ship it"));
@@ -1234,8 +1234,9 @@ mod tests {
     #[test]
     fn format_summary_uses_global_counts() {
         let counts = vec![("done".to_string(), 3), ("pending".to_string(), 1)];
+        let summary = format_summary(&counts);
         assert_eq!(
-            format_summary(&counts),
+            String::from_utf8(strip_ansi(summary.as_bytes())).unwrap(),
             "Summary: pending=1 running=0 failed=0 interrupted=0 done=3 cancelled=0"
         );
     }
