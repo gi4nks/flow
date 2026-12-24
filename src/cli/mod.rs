@@ -215,7 +215,9 @@ pub async fn run_readonly_prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{apply_workflow_override, default_global_config_path, load_resolved_config};
+    use crate::config::{
+        apply_workflow_override, default_global_config_path, load_resolved_config,
+    };
     use tempfile::TempDir;
 
     #[test]
@@ -241,7 +243,10 @@ mod tests {
         .unwrap();
         let mut with_path = load_resolved_config(Some(&custom_cfg), dir.path()).unwrap();
         apply_workflow_override(&mut with_path, Some("custom-step".into())).unwrap();
-        assert_eq!(with_path.active_workflow_name.as_deref(), Some("custom-step"));
+        assert_eq!(
+            with_path.active_workflow_name.as_deref(),
+            Some("custom-step")
+        );
 
         let mut with_default = load_resolved_config(None, dir.path()).unwrap();
         assert!(apply_workflow_override(&mut with_default, Some("custom-step".into())).is_err());
