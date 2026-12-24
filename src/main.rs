@@ -210,6 +210,9 @@ pub enum QueueAction {
         /// Stop running further jobs for a repo after it fails
         #[arg(long = "stop-on-fail")]
         stop_on_fail: bool,
+        /// Write output only to the job log file (no terminal mirroring)
+        #[arg(long)]
+        quiet: bool,
     },
     /// Cancel a pending queued job by ID
     Cancel {
@@ -278,7 +281,14 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             Some(QueueAction::Run {
                 watch,
                 stop_on_fail,
-            }) => cli::queue::run_queue(global_path.as_deref(), &cwd, watch, stop_on_fail),
+                quiet,
+            }) => cli::queue::run_queue_with_options(
+                global_path.as_deref(),
+                &cwd,
+                watch,
+                stop_on_fail,
+                quiet,
+            ),
             Some(QueueAction::Cancel { id }) => {
                 cli::queue::cancel(global_path.as_deref(), &cwd, id)
             }
@@ -494,14 +504,34 @@ mod tests {
             })
         ));
 
-        let q_run =
-            Cli::try_parse_from(["flow", "queue", "run", "--watch", "--stop-on-fail"]).unwrap();
+        let q_run = Cli::try_parse_from([
+            "flow",
+            "queue",
+            "run",
+            "--watch",
+            "--stop-on-fail",
+            "--quiet",
+        ])
+        .unwrap();
         assert!(matches!(
             q_run.command,
             Some(Commands::Queue {
                 action: Some(QueueAction::Run {
                     watch: true,
-                    stop_on_fail: true
+                    stop_on_fail: true,
+                    quiet: true
+                })
+            })
+        ));
+
+        let q_run_default = Cli::try_parse_from(["flow", "queue", "run"]).unwrap();
+        assert!(matches!(
+            q_run_default.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Run {
+                    watch: false,
+                    stop_on_fail: false,
+                    quiet: false
                 })
             })
         ));
