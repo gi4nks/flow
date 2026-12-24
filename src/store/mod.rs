@@ -900,15 +900,21 @@ impl RunStore {
         }
     }
 
-    pub fn mark_queue_job_running(&self, id: i64, log_path: &str) -> Result<(), FlowError> {
+    pub fn try_mark_queue_job_running(&self, id: i64, log_path: &str) -> Result<bool, FlowError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE queue SET status = 'running', log_path = ?1, started_at = ?2
-             WHERE id = ?3 AND status = 'pending'",
-            params![log_path, now, id],
-        )
-        .map_err(map_sql)?;
+        let changed = conn
+            .execute(
+                "UPDATE queue SET status = 'running', log_path = ?1, started_at = ?2
+                 WHERE id = ?3 AND status = 'pending'",
+                params![log_path, now, id],
+            )
+            .map_err(map_sql)?;
+        Ok(changed > 0)
+    }
+
+    pub fn mark_queue_job_running(&self, id: i64, log_path: &str) -> Result<(), FlowError> {
+        self.try_mark_queue_job_running(id, log_path)?;
         Ok(())
     }
 
@@ -1094,4 +1100,39 @@ fn append_usage_and_timings(
 
 fn map_sql(e: rusqlite::Error) -> FlowError {
     FlowError::Runner(format!("sqlite error: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RunStore;
+
+    #[test]
+    fn try_mark_queue_job_running_only_claims_pending() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(&dir.path().join("runs.db")).expect("open");
+
+        let pending_id = store.enqueue_job("/repo/a", "[]").expect("enqueue pending");
+        let cancelled_id = store
+            .enqueue_job("/repo/b", "[]")
+            .expect("enqueue cancelled");
+        assert!(store.cancel_queue_job(cancelled_id).expect("cancel"));
+
+        assert!(!store
+            .try_mark_queue_job_running(cancelled_id, "/tmp/cancelled.log")
+            .expect("try cancelled"));
+        assert!(store
+            .try_mark_queue_job_running(pending_id, "/tmp/pending.log")
+            .expect("try pending"));
+        assert!(!store
+            .try_mark_queue_job_running(pending_id, "/tmp/again.log")
+            .expect("try already running"));
+
+        let job = store
+            .get_queue_job(pending_id)
+            .expect("get")
+            .expect("exists");
+        assert_eq!(job.status, "running");
+        assert_eq!(job.log_path.as_deref(), Some("/tmp/pending.log"));
+        assert!(job.started_at.is_some());
+    }
 }
