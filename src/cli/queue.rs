@@ -18,27 +18,6 @@ pub const DEFAULT_LIST_LIMIT: usize = 20;
 const WATCH_POLL_INITIAL: Duration = Duration::from_millis(100);
 const WATCH_POLL_MAX: Duration = Duration::from_secs(2);
 
-/// Shared, mutex-serialized log handle used to tee stdout and stderr into one
-/// file without concurrent `try_clone()` handles.
-#[derive(Clone)]
-pub struct SharedLog(pub Arc<Mutex<File>>);
-
-impl Write for SharedLog {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| io::Error::other("mutex poisoned"))?
-            .write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0
-            .lock()
-            .map_err(|_| io::Error::other("mutex poisoned"))?
-            .flush()
-    }
-}
-
 /// Exclusive kernel lock guard backed by Unix `flock(2)`.
 /// Automatically released when dropped or when the process exits/crashes.
 pub struct QueueLock {
@@ -492,17 +471,15 @@ pub fn execute_job(
                 let child_stdout = child.stdout.take().expect("piped stdout");
                 let child_stderr = child.stderr.take().expect("piped stderr");
                 let shared_log = Arc::new(Mutex::new(log_file));
-                let stdout_log = SharedLog(shared_log.clone());
-                let stderr_log = SharedLog(shared_log.clone());
+                let stdout_log = shared_log.clone();
+                let stderr_log = shared_log.clone();
 
                 let stdout_thread = std::thread::spawn(move || {
-                    let mut stdout_log = stdout_log;
-                    tee_stream(child_stdout, &mut io::stdout(), &mut stdout_log)
+                    tee_stream_shared(child_stdout, &mut io::stdout(), &stdout_log)
                 });
                 std::thread::sleep(Duration::from_millis(5));
                 let stderr_thread = std::thread::spawn(move || {
-                    let mut stderr_log = stderr_log;
-                    tee_stream(child_stderr, &mut io::stderr(), &mut stderr_log)
+                    tee_stream_shared(child_stderr, &mut io::stderr(), &stderr_log)
                 });
 
                 let status = child.wait();
