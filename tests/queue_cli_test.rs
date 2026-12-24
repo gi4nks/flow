@@ -51,12 +51,22 @@ impl TestEnv {
     }
 
     fn flow(&self, cwd: &Path, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_flow"))
-            .current_dir(cwd)
+        self.flow_with_env(cwd, args, &[])
+    }
+
+    fn flow_with_env(&self, cwd: &Path, args: &[&str], extra: &[(&str, &str)]) -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_flow"));
+        cmd.current_dir(cwd)
             .env("FLOW_CONFIG", &self.config_path)
             .env("HOME", &self.home_dir)
             .env("XDG_CONFIG_HOME", self.config_path.parent().unwrap())
-            .args(args)
+            .env_remove("NO_COLOR")
+            .env_remove("CLICOLOR_FORCE")
+            .env_remove("FORCE_COLOR");
+        for (key, value) in extra {
+            cmd.env(key, value);
+        }
+        cmd.args(args)
             .output()
             .expect("failed to execute flow binary")
     }
@@ -266,4 +276,148 @@ fn queue_run_stop_on_fail_is_scoped_per_repo() {
 
     let j_ok = store.get_queue_job(ok_b).unwrap().unwrap();
     assert_eq!(j_ok.status, "done");
+}
+
+#[test]
+fn queue_run_prints_status_lines_and_mirrors_dry_run_stdout() {
+    let env = TestEnv::new();
+    fs::write(env.repo_a.join("PLAN.md"), "- [ ] task-live\n").unwrap();
+
+    let id = env.enqueue(&env.repo_a, &["--dry-run"]);
+    let out = env.flow(&env.repo_a, &["queue", "run"]);
+    assert!(
+        out.status.success(),
+        "queue run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!(
+            "[queue #{id}] {} — --dry-run",
+            fs::canonicalize(&env.repo_a).unwrap().display()
+        )),
+        "unexpected stdout: {stdout}"
+    );
+    assert!(stdout.contains("Dry run: 1 unchecked task(s) in PLAN.md"));
+    assert!(stdout.contains("task-live"));
+    assert!(stdout.contains(&format!("[queue #{id}] done")));
+
+    let job = env.open_store().get_queue_job(id).unwrap().unwrap();
+    assert_eq!(job.status, "done");
+    let log = fs::read_to_string(job.log_path.unwrap()).unwrap();
+    assert!(log.contains("Dry run: 1 unchecked task(s) in PLAN.md"));
+    assert!(log.contains("task-live"));
+    assert!(!log.contains(&format!("[queue #{id}]")));
+}
+
+#[test]
+fn queue_run_clicolor_force_preserves_ansi_in_parent_and_clean_log() {
+    let env = TestEnv::new();
+    fs::write(env.repo_a.join("PLAN.md"), "- [ ] task-color\n").unwrap();
+
+    let stdout_id = env.enqueue(&env.repo_a, &["--dry-run"]);
+    let stderr_id = env.enqueue(&env.repo_a, &["context", "check"]);
+
+    let out = env.flow_with_env(&env.repo_a, &["queue", "run"], &[("CLICOLOR_FORCE", "1")]);
+    assert!(out.status.success());
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stdout.contains("\x1b[1;35mNext:\x1b[0m"),
+        "missing ANSI in parent stdout: {stdout}"
+    );
+    assert!(stdout.contains("task-color"));
+    assert!(
+        stderr.contains("\x1b[33mwarn: "),
+        "missing ANSI in parent stderr: {stderr}"
+    );
+    assert!(stderr.contains("CONTEXT.md"));
+
+    let store = env.open_store();
+    let stdout_log = fs::read_to_string(
+        store
+            .get_queue_job(stdout_id)
+            .unwrap()
+            .unwrap()
+            .log_path
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        stdout_log.contains("Next:   [ ] task-color"),
+        "unexpected stdout log: {stdout_log}"
+    );
+    assert!(!stdout_log.contains('\x1b'));
+
+    let stderr_log = fs::read_to_string(
+        store
+            .get_queue_job(stderr_id)
+            .unwrap()
+            .unwrap()
+            .log_path
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(stderr_log.contains("warn: "));
+    assert!(stderr_log.contains("CONTEXT.md"));
+    assert!(!stderr_log.contains('\x1b'));
+}
+
+#[test]
+fn queue_run_mirrors_stderr_to_parent_and_log() {
+    let env = TestEnv::new();
+    let id = env.enqueue(&env.repo_a, &["context", "check"]);
+
+    let out = env.flow(&env.repo_a, &["queue", "run"]);
+    assert!(
+        out.status.success(),
+        "queue run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("warn: `CONTEXT.md` not found"),
+        "missing stderr mirror: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(&format!("[queue #{id}] done")),
+        "unexpected stdout: {stdout}"
+    );
+
+    let job = env.open_store().get_queue_job(id).unwrap().unwrap();
+    assert_eq!(job.status, "done");
+    let log = fs::read_to_string(job.log_path.unwrap()).unwrap();
+    assert!(log.contains("warn: `CONTEXT.md` not found"));
+}
+
+#[test]
+fn queue_run_quiet_suppresses_terminal_output_but_writes_log() {
+    let env = TestEnv::new();
+    fs::write(env.repo_a.join("PLAN.md"), "- [ ] task-quiet\n").unwrap();
+
+    let id = env.enqueue(&env.repo_a, &["--dry-run"]);
+    let out = env.flow(&env.repo_a, &["queue", "run", "--quiet"]);
+    assert!(
+        out.status.success(),
+        "queue run --quiet failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stdout.contains(&format!("[queue #{id}]")), "{stdout}");
+    assert!(!stdout.contains("Dry run:"), "{stdout}");
+    assert!(!stdout.contains("task-quiet"), "{stdout}");
+    assert!(!stderr.contains("task-quiet"), "{stderr}");
+
+    let job = env.open_store().get_queue_job(id).unwrap().unwrap();
+    assert_eq!(job.status, "done");
+    let log = fs::read_to_string(job.log_path.unwrap()).unwrap();
+    assert!(log.contains("Dry run: 1 unchecked task(s) in PLAN.md"));
+    assert!(log.contains("task-quiet"));
 }

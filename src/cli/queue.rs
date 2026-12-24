@@ -144,15 +144,6 @@ pub fn cancel_in_store(store: &RunStore, id: i64) -> Result<(), FlowError> {
     }
 }
 
-pub fn run_queue(
-    global_path: Option<&Path>,
-    cwd: &Path,
-    watch: bool,
-    stop_on_fail: bool,
-) -> Result<(), FlowError> {
-    run_queue_with_options(global_path, cwd, watch, stop_on_fail, false)
-}
-
 pub fn run_queue_with_options(
     global_path: Option<&Path>,
     cwd: &Path,
@@ -167,16 +158,6 @@ pub fn run_queue_with_options(
     let exe = std::env::current_exe()
         .map_err(|e| FlowError::Runner(format!("failed to resolve current executable: {e}")))?;
     run_queue_with_exe_options(&store, &state_dir, &exe, watch, stop_on_fail, quiet)
-}
-
-pub fn run_queue_with_exe(
-    store: &RunStore,
-    state_dir: &Path,
-    exe: &Path,
-    watch: bool,
-    stop_on_fail: bool,
-) -> Result<(), FlowError> {
-    run_queue_with_exe_options(store, state_dir, exe, watch, stop_on_fail, false)
 }
 
 pub fn run_queue_with_exe_options(
@@ -561,7 +542,8 @@ mod tests {
         )
         .unwrap();
 
-        run_queue_with_exe(&store, dir.path(), Path::new("/bin/sh"), false, true).unwrap();
+        run_queue_with_exe_options(&store, dir.path(), Path::new("/bin/sh"), false, true, false)
+            .unwrap();
 
         let stale_job = store.get_queue_job(stale).unwrap().unwrap();
         assert_eq!(stale_job.status, "interrupted");
