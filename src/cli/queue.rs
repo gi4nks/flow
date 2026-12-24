@@ -2,19 +2,58 @@ use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::config::{expand_tilde, load_resolved_config};
 use crate::error::FlowError;
 use crate::store::{QueueJob, RunStore};
+use crate::ui::{color, format_startup_header};
 
 use super::write_stdout_line;
 
 pub const FLOW_QUEUE_JOB_ID_ENV: &str = "FLOW_QUEUE_JOB_ID";
-const DEFAULT_LIST_LIMIT: usize = 20;
-const ELIGIBLE_SCAN_LIMIT: usize = 1000;
-const WATCH_POLL_INTERVAL: Duration = Duration::from_secs(1);
+pub const DEFAULT_LIST_LIMIT: usize = 20;
+const WATCH_POLL_INITIAL: Duration = Duration::from_millis(100);
+const WATCH_POLL_MAX: Duration = Duration::from_secs(2);
+const POLL_STEP: Duration = Duration::from_millis(100);
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Install a SIGINT handler that requests graceful queue shutdown.
+pub fn install_sigint_handler() {
+    unsafe {
+        libc::signal(libc::SIGINT, sigint_handler as *const () as usize);
+    }
+}
+
+extern "C" fn sigint_handler(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
+}
+
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Relaxed);
+}
+
+pub fn reset_shutdown_flag() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::Relaxed);
+}
+
+/// Sleep up to `duration` in short steps, returning early when shutdown is requested.
+fn sleep_with_shutdown(duration: Duration) {
+    let mut remaining = duration;
+    while !shutdown_requested() && !remaining.is_zero() {
+        let step = remaining.min(POLL_STEP);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+}
 
 /// Exclusive kernel lock guard backed by Unix `flock(2)`.
 /// Automatically released when dropped or when the process exits/crashes.
@@ -78,6 +117,10 @@ pub fn state_dir_for_db(db_path: &Path) -> PathBuf {
 
 pub fn enqueue(global_path: Option<&Path>, cwd: &Path, args: &[String]) -> Result<i64, FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
+    eprintln!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
     let id = enqueue_in_store(&store, cwd, args)?;
@@ -104,11 +147,21 @@ pub fn enqueue_in_store(store: &RunStore, cwd: &Path, args: &[String]) -> Result
     store.enqueue_job(&repo_dir.display().to_string(), &args_json)
 }
 
-pub fn list(global_path: Option<&Path>, cwd: &Path) -> Result<(), FlowError> {
+pub fn list(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    status: Option<&str>,
+    limit: usize,
+    verbose: bool,
+) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
+    println!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
-    let jobs = store.list_queue_jobs(DEFAULT_LIST_LIMIT)?;
+    let jobs = store.list_queue_jobs_filtered(status, limit)?;
     if jobs.is_empty() {
         write_stdout_line(&format!(
             "No queued jobs recorded in {}.",
@@ -116,14 +169,45 @@ pub fn list(global_path: Option<&Path>, cwd: &Path) -> Result<(), FlowError> {
         ))?;
     } else {
         for job in &jobs {
-            write_stdout_line(&format_queue_job(job))?;
+            if verbose {
+                write_stdout_line(&format_queue_job(job))?;
+            } else {
+                write_stdout_line(&format_queue_job_compact(job))?;
+            }
         }
+        let mut counts = std::collections::BTreeMap::new();
+        for job in &jobs {
+            *counts.entry(job.status.clone()).or_insert(0usize) += 1;
+        }
+        write_stdout_line(&format!(
+            "Summary: pending={} running={} failed={} interrupted={} done={} cancelled={}",
+            counts.get("pending").copied().unwrap_or(0),
+            counts.get("running").copied().unwrap_or(0),
+            counts.get("failed").copied().unwrap_or(0),
+            counts.get("interrupted").copied().unwrap_or(0),
+            counts.get("done").copied().unwrap_or(0),
+            counts.get("cancelled").copied().unwrap_or(0),
+        ))?;
     }
     Ok(())
 }
 
+pub fn list_filtered(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    status: Option<&str>,
+    limit: usize,
+    verbose: bool,
+) -> Result<(), FlowError> {
+    list(global_path, cwd, status, limit, verbose)
+}
+
 pub fn cancel(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
+    println!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
     cancel_in_store(&store, id)?;
@@ -144,20 +228,72 @@ pub fn cancel_in_store(store: &RunStore, id: i64) -> Result<(), FlowError> {
     }
 }
 
+pub fn remove(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    id: i64,
+    force: bool,
+    keep_log: bool,
+) -> Result<(), FlowError> {
+    let resolved = load_resolved_config(global_path, cwd)?;
+    println!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
+    let db_path = expand_tilde(&resolved.global.state.db_path);
+    let state_dir = state_dir_for_db(&db_path);
+    let store = RunStore::open(&db_path)?;
+    let job = store
+        .get_queue_job(id)?
+        .ok_or_else(|| FlowError::Usage(format!("queue job {id} not found")))?;
+    if job.status == "running" && !force {
+        return Err(FlowError::Usage(format!(
+            "queue job {id} is running; use --force to remove"
+        )));
+    }
+    if !store.remove_queue_job(id)? {
+        return Err(FlowError::Usage(format!("queue job {id} not found")));
+    }
+    if !keep_log {
+        let log_path = state_dir.join("queue-logs").join(format!("{id}.log"));
+        let _ = fs::remove_file(log_path);
+        if let Some(p) = job.log_path {
+            let _ = fs::remove_file(p);
+        }
+    }
+    write_stdout_line(&format!("Removed queue job {id}."))?;
+    Ok(())
+}
+
 pub fn run_queue_with_options(
     global_path: Option<&Path>,
     cwd: &Path,
     watch: bool,
     stop_on_fail: bool,
     quiet: bool,
+    job_timeout_secs: u64,
 ) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
+    if !quiet {
+        println!(
+            "{}",
+            color::banner(&format_startup_header("queue", &resolved.project_name))
+        );
+    }
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let state_dir = state_dir_for_db(&db_path);
     let store = RunStore::open(&db_path)?;
     let exe = std::env::current_exe()
         .map_err(|e| FlowError::Runner(format!("failed to resolve current executable: {e}")))?;
-    run_queue_with_exe_options(&store, &state_dir, &exe, watch, stop_on_fail, quiet)
+    run_queue_with_exe_options(
+        &store,
+        &state_dir,
+        &exe,
+        watch,
+        stop_on_fail,
+        quiet,
+        job_timeout_secs,
+    )
 }
 
 pub fn run_queue_with_exe_options(
@@ -167,6 +303,7 @@ pub fn run_queue_with_exe_options(
     watch: bool,
     stop_on_fail: bool,
     quiet: bool,
+    job_timeout_secs: u64,
 ) -> Result<(), FlowError> {
     let _lock = QueueLock::try_acquire(&state_dir.join("queue.lock"))?;
     let recovered = store.mark_running_queue_interrupted()?;
@@ -180,20 +317,31 @@ pub fn run_queue_with_exe_options(
     fs::create_dir_all(&logs_dir)?;
 
     let mut failed_repos: HashSet<String> = HashSet::new();
+    let mut poll_interval = WATCH_POLL_INITIAL;
     loop {
+        if shutdown_requested() {
+            break;
+        }
         let maybe_job = next_eligible_pending_job(store, &failed_repos)?;
         let Some(job) = maybe_job else {
             if watch {
-                std::thread::sleep(WATCH_POLL_INTERVAL);
+                sleep_with_shutdown(poll_interval);
+                if shutdown_requested() {
+                    break;
+                }
+                if poll_interval < WATCH_POLL_MAX {
+                    poll_interval = (poll_interval * 2).min(WATCH_POLL_MAX);
+                }
                 continue;
             }
             break;
         };
 
-        let ok = execute_job(store, &logs_dir, exe, &job, quiet)?;
+        let ok = execute_job(store, &logs_dir, exe, &job, quiet, job_timeout_secs)?;
         if !ok && stop_on_fail {
             failed_repos.insert(job.repo_path);
         }
+        poll_interval = WATCH_POLL_INITIAL;
     }
 
     Ok(())
@@ -206,11 +354,7 @@ fn next_eligible_pending_job(
     if failed_repos.is_empty() {
         return store.next_pending_job();
     }
-    let mut jobs = store.list_queue_jobs(ELIGIBLE_SCAN_LIMIT)?;
-    jobs.reverse();
-    Ok(jobs
-        .into_iter()
-        .find(|j| j.status == "pending" && !failed_repos.contains(&j.repo_path)))
+    store.next_pending_job_excluding_repos(failed_repos)
 }
 
 /// Remove ANSI CSI/OSC/escape sequences while passing all other bytes (including
@@ -267,11 +411,11 @@ pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
 }
 
 /// Read chunks from `reader` immediately flushing raw bytes to `parent` and
-/// ANSI-stripped bytes to `log`.
+/// ANSI-stripped bytes to the mutex-serialized `log`.
 pub fn tee_stream<R: Read, P: Write, L: Write>(
     mut reader: R,
     parent: &mut P,
-    log: &mut L,
+    log: &Arc<Mutex<L>>,
 ) -> Result<(), FlowError> {
     let mut buf = [0u8; 8192];
     let mut parent_broken = false;
@@ -288,6 +432,9 @@ pub fn tee_stream<R: Read, P: Write, L: Write>(
                 Err(e) => return Err(FlowError::Io(e)),
             }
         }
+        let mut log = log
+            .lock()
+            .map_err(|_| FlowError::Io(io::Error::other("mutex poisoned")))?;
         log.write_all(&strip_ansi(chunk)).map_err(FlowError::Io)?;
         log.flush().map_err(FlowError::Io)?;
     }
@@ -302,12 +449,59 @@ fn short_command(cmd: &str) -> String {
     }
 }
 
-fn execute_job(
+/// Kill the timed-out child's whole process group, falling back to the child itself.
+#[cfg(unix)]
+fn kill_timed_out_child(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
+        let _ = child.kill();
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_timed_out_child(child: &mut Child) {
+    let _ = child.kill();
+}
+
+/// Poll a spawned child every 100ms. On shutdown, let the child finish naturally
+/// rather than killing it, so its output is flushed and the job result is recorded.
+/// When `job_timeout_secs` is non-zero, kill its process group on expiry.
+fn wait_for_child(child: &mut Child, job_timeout_secs: u64) -> Result<(), String> {
+    let started = Instant::now();
+    let limit = (job_timeout_secs > 0).then(|| Duration::from_secs(job_timeout_secs));
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| format!("wait error: {e}"))? {
+            return if status.success() {
+                Ok(())
+            } else {
+                Err(format!("exit status: {status}"))
+            };
+        }
+        if shutdown_requested() {
+            return match child.wait() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!("exit status: {status}")),
+                Err(e) => Err(format!("wait error: {e}")),
+            };
+        }
+        if let Some(limit) = limit {
+            if started.elapsed() >= limit {
+                kill_timed_out_child(child);
+                let _ = child.wait();
+                return Err(format!("timed out after {job_timeout_secs}s"));
+            }
+        }
+        std::thread::sleep(POLL_STEP);
+    }
+}
+
+pub fn execute_job(
     store: &RunStore,
     logs_dir: &Path,
     exe: &Path,
     job: &QueueJob,
     quiet: bool,
+    job_timeout_secs: u64,
 ) -> Result<bool, FlowError> {
     let args: Vec<String> = match serde_json::from_str(&job.args_json) {
         Ok(a) => a,
@@ -324,7 +518,14 @@ fn execute_job(
     let log_path = logs_dir.join(format!("{}.log", job.id));
     let log_file = File::create(&log_path)?;
 
-    store.mark_queue_job_running(job.id, &log_path.display().to_string())?;
+    if !store.mark_queue_job_running(job.id, &log_path.display().to_string())? {
+        let err = "job is no longer pending (cancelled?)";
+        store.finish_queue_job(job.id, "failed", Some(err))?;
+        if !quiet {
+            write_stdout_line(&format!("[queue #{}] failed: {err}", job.id))?;
+        }
+        return Ok(false);
+    }
 
     if !quiet {
         write_stdout_line(&format!(
@@ -340,37 +541,50 @@ fn execute_job(
         .current_dir(&job.repo_path)
         .env(FLOW_QUEUE_JOB_ID_ENV, job.id.to_string());
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+
     if !quiet && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
         cmd.env("CLICOLOR_FORCE", "1");
     }
 
     let result: Result<(), String> = if quiet {
-        let stderr_file = log_file.try_clone()?;
-        match cmd
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(stderr_file))
-            .status()
-        {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("exit status: {s}")),
+        let stdout_file = log_file.try_clone()?;
+        cmd.stdout(Stdio::from(stdout_file))
+            .stderr(Stdio::from(log_file));
+        match cmd.spawn() {
+            Ok(mut child) => wait_for_child(&mut child, job_timeout_secs),
             Err(e) => Err(format!("spawn error: {e}")),
         }
     } else {
-        match cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        match cmd.spawn() {
             Ok(mut child) => {
                 let child_stdout = child.stdout.take().expect("piped stdout");
                 let child_stderr = child.stderr.take().expect("piped stderr");
-                let mut stdout_log = log_file.try_clone()?;
-                let mut stderr_log = log_file.try_clone()?;
+                let shared_log = Arc::new(Mutex::new(log_file));
+                let stdout_log = shared_log.clone();
+                let stderr_log = shared_log.clone();
 
                 let stdout_thread = std::thread::spawn(move || {
-                    tee_stream(child_stdout, &mut io::stdout(), &mut stdout_log)
+                    tee_stream(child_stdout, &mut io::stdout(), &stdout_log)
                 });
+                std::thread::sleep(Duration::from_millis(5));
                 let stderr_thread = std::thread::spawn(move || {
-                    tee_stream(child_stderr, &mut io::stderr(), &mut stderr_log)
+                    tee_stream(child_stderr, &mut io::stderr(), &stderr_log)
                 });
 
-                let status = child.wait();
+                let status_result = wait_for_child(&mut child, job_timeout_secs);
                 let tee_result: Result<(), String> = (|| {
                     let stdout_res = stdout_thread
                         .join()
@@ -382,11 +596,6 @@ fn execute_job(
                     stderr_res.map_err(|e| format!("stderr tee error: {e}"))?;
                     Ok(())
                 })();
-                let status_result = match status {
-                    Ok(s) if s.success() => Ok(()),
-                    Ok(s) => Err(format!("exit status: {s}")),
-                    Err(e) => Err(format!("spawn error: {e}")),
-                };
                 tee_result.and(status_result)
             }
             Err(e) => Err(format!("spawn error: {e}")),
@@ -410,6 +619,20 @@ fn execute_job(
             Ok(false)
         }
     }
+}
+
+pub fn format_queue_job_compact(job: &QueueJob) -> String {
+    let cmd = serde_json::from_str::<Vec<String>>(&job.args_json)
+        .map(|args| args.join(" "))
+        .unwrap_or_else(|_| job.args_json.clone());
+
+    format!(
+        "#{} [{}] {} — {}",
+        job.id,
+        job.status,
+        job.repo_path,
+        short_command(&cmd)
+    )
 }
 
 pub fn format_queue_job(job: &QueueJob) -> String {
@@ -518,7 +741,7 @@ mod tests {
         fs::create_dir_all(&repo_b).unwrap();
 
         let stale = enqueue_in_store(&store, &repo_a, &["-c".into(), "exit 0".into()]).unwrap();
-        store.mark_queue_job_running(stale, "old.log").unwrap();
+        assert!(store.mark_queue_job_running(stale, "old.log").unwrap());
 
         // Job 1 (repo A): fails
         let j1 = enqueue_in_store(
@@ -542,8 +765,16 @@ mod tests {
         )
         .unwrap();
 
-        run_queue_with_exe_options(&store, dir.path(), Path::new("/bin/sh"), false, true, false)
-            .unwrap();
+        run_queue_with_exe_options(
+            &store,
+            dir.path(),
+            Path::new("/bin/sh"),
+            false,
+            true,
+            false,
+            0,
+        )
+        .unwrap();
 
         let stale_job = store.get_queue_job(stale).unwrap().unwrap();
         assert_eq!(stale_job.status, "interrupted");
@@ -587,16 +818,86 @@ mod tests {
         let stderr_payload = b"\x1b[1;31mstderr\x1b[0m \x1b]0;title\x07oops\n";
 
         let mut parent_out = Vec::new();
-        let mut log_out = Vec::new();
-        tee_stream(&stdout_payload[..], &mut parent_out, &mut log_out).unwrap();
+        let log_out = Arc::new(Mutex::new(Vec::new()));
+        tee_stream(&stdout_payload[..], &mut parent_out, &log_out).unwrap();
         assert_eq!(parent_out, stdout_payload);
-        assert_eq!(log_out, b"stdout caf\xc3\xa9\n");
+        assert_eq!(log_out.lock().unwrap().as_slice(), b"stdout caf\xc3\xa9\n");
 
         let mut parent_err = Vec::new();
-        let mut log_err = Vec::new();
-        tee_stream(&stderr_payload[..], &mut parent_err, &mut log_err).unwrap();
+        let log_err = Arc::new(Mutex::new(Vec::new()));
+        tee_stream(&stderr_payload[..], &mut parent_err, &log_err).unwrap();
         assert_eq!(parent_err, stderr_payload);
-        assert_eq!(log_err, b"stderr oops\n");
+        assert_eq!(log_err.lock().unwrap().as_slice(), b"stderr oops\n");
+    }
+
+    /// Yields at most `chunk_size` bytes per read so each write to the shared log
+    /// covers one complete line when `chunk_size` matches the line length.
+    struct LineChunkReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk_size: usize,
+    }
+
+    impl Read for LineChunkReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let remaining = &self.data[self.pos..];
+            let n = remaining.len().min(self.chunk_size).min(buf.len());
+            buf[..n].copy_from_slice(&remaining[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn tee_stream_serializes_concurrent_stdout_and_stderr_log_writes() {
+        let line_len = "\x1b[1;36mstdout-line-0000\x1b[0m\n".len();
+        assert_eq!(line_len, "\x1b[1;31mstderr-line-0000\x1b[0m\n".len());
+
+        let mut stdout_payload = Vec::new();
+        let mut stderr_payload = Vec::new();
+        let mut expected_lines = Vec::new();
+        for i in 0..200 {
+            stdout_payload
+                .extend_from_slice(format!("\x1b[1;36mstdout-line-{i:04}\x1b[0m\n").as_bytes());
+            stderr_payload
+                .extend_from_slice(format!("\x1b[1;31mstderr-line-{i:04}\x1b[0m\n").as_bytes());
+            expected_lines.push(format!("stdout-line-{i:04}"));
+            expected_lines.push(format!("stderr-line-{i:04}"));
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let stdout_log = log.clone();
+        let stderr_log = log.clone();
+        let stdout_reader = LineChunkReader {
+            data: stdout_payload.clone(),
+            pos: 0,
+            chunk_size: line_len,
+        };
+        let stderr_reader = LineChunkReader {
+            data: stderr_payload.clone(),
+            pos: 0,
+            chunk_size: line_len,
+        };
+
+        let stdout_thread = std::thread::spawn(move || {
+            let mut parent = Vec::new();
+            tee_stream(stdout_reader, &mut parent, &stdout_log).unwrap();
+            parent
+        });
+        let stderr_thread = std::thread::spawn(move || {
+            let mut parent = Vec::new();
+            tee_stream(stderr_reader, &mut parent, &stderr_log).unwrap();
+            parent
+        });
+
+        assert_eq!(stdout_thread.join().unwrap(), stdout_payload);
+        assert_eq!(stderr_thread.join().unwrap(), stderr_payload);
+
+        let log_text = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let mut lines: Vec<&str> = log_text.lines().collect();
+        lines.sort_unstable();
+        expected_lines.sort();
+        assert_eq!(lines, expected_lines);
     }
 
     #[cfg(unix)]
@@ -607,8 +908,16 @@ mod tests {
 
         let (dir, store) = open_test_store();
         let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
-        run_queue_with_exe_options(&store, dir.path(), Path::new("/bin/sh"), false, false, true)
-            .unwrap();
+        run_queue_with_exe_options(
+            &store,
+            dir.path(),
+            Path::new("/bin/sh"),
+            false,
+            false,
+            true,
+            0,
+        )
+        .unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
         assert_eq!(job.status, "done");
         assert_eq!(fs::read_to_string(job.log_path.unwrap()).unwrap(), raw_log);
@@ -622,6 +931,7 @@ mod tests {
             false,
             false,
             false,
+            0,
         )
         .unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
@@ -630,6 +940,24 @@ mod tests {
             fs::read_to_string(job.log_path.unwrap()).unwrap(),
             "out\nerr\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_job_enforces_timeout_in_quiet_and_non_quiet_modes() {
+        for quiet in [true, false] {
+            let (dir, store) = open_test_store();
+            let logs_dir = dir.path().join("queue-logs");
+            fs::create_dir_all(&logs_dir).unwrap();
+            let id =
+                enqueue_in_store(&store, dir.path(), &["-c".into(), "sleep 30".into()]).unwrap();
+            let job = store.get_queue_job(id).unwrap().unwrap();
+            let ok = execute_job(&store, &logs_dir, Path::new("/bin/sh"), &job, quiet, 1).unwrap();
+            assert!(!ok);
+            let job = store.get_queue_job(id).unwrap().unwrap();
+            assert_eq!(job.status, "failed");
+            assert_eq!(job.last_error.as_deref(), Some("timed out after 1s"));
+        }
     }
 
     #[test]

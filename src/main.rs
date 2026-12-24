@@ -197,6 +197,15 @@ pub enum Commands {
     Queue {
         #[command(subcommand)]
         action: Option<QueueAction>,
+        /// Filter jobs by status
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum number of jobs to list
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Show full paths and timestamps
+        #[arg(long)]
+        verbose: bool,
     },
 }
 
@@ -213,11 +222,37 @@ pub enum QueueAction {
         /// Write output only to the job log file (no terminal mirroring)
         #[arg(long)]
         quiet: bool,
+        /// Kill a job after this many seconds (0 = no timeout)
+        #[arg(long = "job-timeout", value_name = "SECONDS", default_value_t = 0)]
+        job_timeout: u64,
+    },
+    /// List queued jobs (optionally filtered)
+    List {
+        /// Filter jobs by status
+        #[arg(long)]
+        status: Option<String>,
+        /// Maximum number of jobs to list
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Show full paths and timestamps
+        #[arg(long)]
+        verbose: bool,
     },
     /// Cancel a pending queued job by ID
     Cancel {
         /// Job ID to cancel
         id: i64,
+    },
+    /// Remove a queued job by ID
+    Remove {
+        /// Job ID to remove
+        id: i64,
+        /// Allow removing a running job
+        #[arg(long)]
+        force: bool,
+        /// Keep the job log file
+        #[arg(long = "keep-log")]
+        keep_log: bool,
     },
 }
 
@@ -276,22 +311,58 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             cli::queue::enqueue(global_path.as_deref(), &cwd, &args)?;
             Ok(())
         }
-        Some(Commands::Queue { action }) => match action {
-            None => cli::queue::list(global_path.as_deref(), &cwd),
+        Some(Commands::Queue {
+            action,
+            status,
+            limit,
+            verbose,
+        }) => match action {
+            None => cli::queue::list(
+                global_path.as_deref(),
+                &cwd,
+                status.as_deref(),
+                limit.unwrap_or(cli::queue::DEFAULT_LIST_LIMIT),
+                verbose,
+            ),
+            Some(QueueAction::List {
+                status,
+                limit,
+                verbose,
+            }) => cli::queue::list(
+                global_path.as_deref(),
+                &cwd,
+                status.as_deref(),
+                limit.unwrap_or(cli::queue::DEFAULT_LIST_LIMIT),
+                verbose,
+            ),
             Some(QueueAction::Run {
                 watch,
                 stop_on_fail,
                 quiet,
-            }) => cli::queue::run_queue_with_options(
-                global_path.as_deref(),
-                &cwd,
-                watch,
-                stop_on_fail,
-                quiet,
-            ),
+                job_timeout,
+            }) => {
+                cli::queue::install_sigint_handler();
+                tokio::task::spawn_blocking(move || {
+                    cli::queue::run_queue_with_options(
+                        global_path.as_deref(),
+                        &cwd,
+                        watch,
+                        stop_on_fail,
+                        quiet,
+                        job_timeout,
+                    )
+                })
+                .await
+                .map_err(|e| FlowError::Runner(format!("queue runner task failed: {e}")))?
+            }
             Some(QueueAction::Cancel { id }) => {
                 cli::queue::cancel(global_path.as_deref(), &cwd, id)
             }
+            Some(QueueAction::Remove {
+                id,
+                force,
+                keep_log,
+            }) => cli::queue::remove(global_path.as_deref(), &cwd, id, force, keep_log),
         },
         Some(Commands::Analyze {
             query,
@@ -493,14 +564,15 @@ mod tests {
         let q_list = Cli::try_parse_from(["flow", "queue"]).unwrap();
         assert!(matches!(
             q_list.command,
-            Some(Commands::Queue { action: None })
+            Some(Commands::Queue { action: None, .. })
         ));
 
         let q_cancel = Cli::try_parse_from(["flow", "queue", "cancel", "7"]).unwrap();
         assert!(matches!(
             q_cancel.command,
             Some(Commands::Queue {
-                action: Some(QueueAction::Cancel { id: 7 })
+                action: Some(QueueAction::Cancel { id: 7 }),
+                ..
             })
         ));
 
@@ -519,8 +591,10 @@ mod tests {
                 action: Some(QueueAction::Run {
                     watch: true,
                     stop_on_fail: true,
-                    quiet: true
-                })
+                    quiet: true,
+                    job_timeout: 0
+                }),
+                ..
             })
         ));
 
@@ -531,8 +605,20 @@ mod tests {
                 action: Some(QueueAction::Run {
                     watch: false,
                     stop_on_fail: false,
-                    quiet: false
-                })
+                    quiet: false,
+                    job_timeout: 0
+                }),
+                ..
+            })
+        ));
+
+        let q_run_timeout =
+            Cli::try_parse_from(["flow", "queue", "run", "--job-timeout", "5"]).unwrap();
+        assert!(matches!(
+            q_run_timeout.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Run { job_timeout: 5, .. }),
+                ..
             })
         ));
     }

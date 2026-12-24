@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use flow::store::{PhaseTimings, RunParams, RunStore, SCHEMA_VERSION};
 use rusqlite::Connection;
 use tempfile::tempdir;
@@ -379,9 +381,9 @@ fn store_queue_fifo_cancel_link_and_interrupted_recovery() {
     assert!(job2.finished_at.is_some());
 
     // Mark job 1 running, link a run, then verify stale running recovery.
-    store
+    assert!(store
         .mark_queue_job_running(id1, "/tmp/queue-logs/1.log")
-        .expect("mark running");
+        .expect("mark running"));
     assert!(!store.cancel_queue_job(id1).expect("cannot cancel running"));
     let run = store
         .create_run("a", "/repo/a", Some("first"), "plan", "running")
@@ -408,9 +410,9 @@ fn store_queue_fifo_cancel_link_and_interrupted_recovery() {
     assert!(job1_after.finished_at.is_some());
 
     // Finish job 3 with error.
-    store
+    assert!(store
         .mark_queue_job_running(id3, "/tmp/queue-logs/3.log")
-        .expect("run id3");
+        .expect("run id3"));
     store
         .finish_queue_job(id3, "failed", Some("exit code 1"))
         .expect("finish id3");
@@ -425,6 +427,82 @@ fn store_queue_fifo_cancel_link_and_interrupted_recovery() {
     assert_eq!(jobs[0].id, id3);
     assert_eq!(jobs[1].id, id2);
     assert_eq!(jobs[2].id, id1);
+}
+
+#[test]
+fn store_queue_helpers_remove_filtered_and_repo_exclusion() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("queue.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let id1 = store
+        .enqueue_job("/repo/a", r#"["history"]"#)
+        .expect("enqueue 1");
+    let id2 = store
+        .enqueue_job("/repo/a", r#"["plan"]"#)
+        .expect("enqueue 2");
+    let id3 = store
+        .enqueue_job("/repo/b", r#"["verify"]"#)
+        .expect("enqueue 3");
+
+    // Unfiltered listing returns everything, newest first.
+    let all = store.list_queue_jobs_filtered(None, 10).expect("list all");
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].id, id3);
+    assert_eq!(all[2].id, id1);
+
+    // Limit caps rows.
+    let capped = store
+        .list_queue_jobs_filtered(None, 2)
+        .expect("list capped");
+    assert_eq!(capped.len(), 2);
+    assert_eq!(capped[0].id, id3);
+    assert_eq!(capped[1].id, id2);
+
+    // Status filter matches only pending jobs so far.
+    let pending = store
+        .list_queue_jobs_filtered(Some("pending"), 10)
+        .expect("list pending");
+    assert_eq!(pending.len(), 3);
+    let done = store
+        .list_queue_jobs_filtered(Some("done"), 10)
+        .expect("list done");
+    assert!(done.is_empty());
+
+    // Repo exclusion skips jobs whose repo already failed.
+    let mut exclude = HashSet::new();
+    exclude.insert("/repo/a".to_string());
+    let next = store
+        .next_pending_job_excluding_repos(&exclude)
+        .expect("next excluding a")
+        .expect("exists");
+    assert_eq!(next.id, id3);
+    assert_eq!(next.repo_path, "/repo/b");
+
+    // Cancelling id2 makes it visible under the cancelled filter.
+    assert!(store.cancel_queue_job(id2).expect("cancel id2"));
+    let cancelled = store
+        .list_queue_jobs_filtered(Some("cancelled"), 10)
+        .expect("list cancelled");
+    assert_eq!(cancelled.len(), 1);
+    assert_eq!(cancelled[0].id, id2);
+
+    // remove_queue_job deletes the row exactly once.
+    assert!(store.remove_queue_job(id1).expect("remove id1"));
+    assert!(!store.remove_queue_job(id1).expect("remove id1 again"));
+    assert!(store.get_queue_job(id1).expect("get id1").is_none());
+
+    // delete_queue_job is the raw delete used by remove.
+    assert!(store.delete_queue_job(id3).expect("delete id3"));
+    assert!(!store.delete_queue_job(id3).expect("delete id3 again"));
+    assert!(store.get_queue_job(id3).expect("get id3").is_none());
+
+    // Remaining job is untouched.
+    let remaining = store
+        .list_queue_jobs_filtered(None, 10)
+        .expect("list remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, id2);
 }
 
 #[test]
@@ -483,5 +561,5 @@ fn store_v2_to_v3_migration_creates_queue_table() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 3);
+    assert_eq!(SCHEMA_VERSION, 4);
 }
