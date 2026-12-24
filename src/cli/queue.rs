@@ -414,7 +414,7 @@ fn short_command(cmd: &str) -> String {
     }
 }
 
-fn execute_job(
+pub fn execute_job(
     store: &RunStore,
     logs_dir: &Path,
     exe: &Path,
@@ -436,7 +436,14 @@ fn execute_job(
     let log_path = logs_dir.join(format!("{}.log", job.id));
     let log_file = File::create(&log_path)?;
 
-    store.mark_queue_job_running(job.id, &log_path.display().to_string())?;
+    if !store.try_mark_queue_job_running(job.id, &log_path.display().to_string())? {
+        let err = "job is no longer pending (cancelled?)";
+        store.finish_queue_job(job.id, "failed", Some(err))?;
+        if !quiet {
+            write_stdout_line(&format!("[queue #{}] failed: {err}", job.id))?;
+        }
+        return Ok(false);
+    }
 
     if !quiet {
         write_stdout_line(&format!(
@@ -648,7 +655,7 @@ mod tests {
         fs::create_dir_all(&repo_b).unwrap();
 
         let stale = enqueue_in_store(&store, &repo_a, &["-c".into(), "exit 0".into()]).unwrap();
-        store.mark_queue_job_running(stale, "old.log").unwrap();
+        assert!(store.try_mark_queue_job_running(stale, "old.log").unwrap());
 
         // Job 1 (repo A): fails
         let j1 = enqueue_in_store(
