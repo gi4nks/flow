@@ -277,11 +277,16 @@ async fn run_plan_phase(
         .as_deref()
         .or(ctx_opts.project_config.profile.as_deref())
         .unwrap_or("default");
-    let mut resolved =
-        load_resolved_config(ctx_opts.global_config_path.as_deref(), &opts.repo_dir)?;
-    apply_workflow_override(&mut resolved, ctx_opts.project_config.workflow.clone())?;
-    apply_profile_override(&mut resolved, ctx_opts.project_config.profile.clone())?;
-    let details = startup_details(&resolved, PhaseKind::Step);
+    let details = match ctx_opts.startup_details.as_deref() {
+        Some(details) => details.to_string(),
+        None => {
+            let mut resolved =
+                load_resolved_config(ctx_opts.global_config_path.as_deref(), &opts.repo_dir)?;
+            apply_workflow_override(&mut resolved, ctx_opts.project_config.workflow.clone())?;
+            apply_profile_override(&mut resolved, ctx_opts.project_config.profile.clone())?;
+            startup_details(&resolved, PhaseKind::Step)
+        }
+    };
     println!(
         "{}",
         color::banner(&format_startup_header_with_details(
