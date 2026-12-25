@@ -1,9 +1,10 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -937,6 +938,59 @@ impl RunStore {
         }
     }
 
+    /// Atomically claim the lowest-id pending job outside `exclude_repos` and mark it running.
+    pub fn claim_next_pending_job(
+        &self,
+        exclude_repos: &HashSet<String>,
+    ) -> Result<Option<QueueJob>, FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql)?;
+        let (sql, excluded) = pending_job_query(exclude_repos);
+        let candidate = {
+            let mut stmt = tx.prepare(&sql).map_err(map_sql)?;
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(excluded))
+                .map_err(map_sql)?;
+            match rows.next().map_err(map_sql)? {
+                Some(row) => Some(row_to_queue_job(row).map_err(map_sql)?),
+                None => None,
+            }
+        };
+        let Some(mut job) = candidate else {
+            return Ok(None);
+        };
+        let changed = tx
+            .execute(
+                "UPDATE queue SET status = 'running', started_at = ?1
+                 WHERE id = ?2 AND status = 'pending'",
+                params![now, job.id],
+            )
+            .map_err(map_sql)?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        job.status = "running".to_string();
+        job.started_at = Some(now);
+        tx.commit().map_err(map_sql)?;
+        Ok(Some(job))
+    }
+
+    /// Attach a log path to an already-claimed running job that has no log yet.
+    pub fn attach_queue_job_log(&self, id: i64, log_path: &str) -> Result<bool, FlowError> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE queue SET log_path = ?1
+                 WHERE id = ?2 AND status = 'running' AND log_path IS NULL",
+                params![log_path, id],
+            )
+            .map_err(map_sql)?;
+        Ok(changed > 0)
+    }
+
     pub fn mark_queue_job_running(&self, id: i64, log_path: &str) -> Result<bool, FlowError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
@@ -1117,23 +1171,18 @@ impl RunStore {
         S: AsRef<str>,
         I: IntoIterator<Item = S>,
     {
-        let failed: Vec<String> = failed_repos
+        let failed: HashSet<String> = failed_repos
             .into_iter()
             .map(|s| s.as_ref().to_string())
             .collect();
         if failed.is_empty() {
             return self.next_pending_job();
         }
+        let (sql, excluded) = pending_job_query(&failed);
         let conn = self.lock_conn()?;
-        let placeholders = (0..failed.len()).map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT {QUEUE_COLUMNS} FROM queue WHERE status = 'pending' AND repo_path NOT IN ({})
-             ORDER BY id ASC LIMIT 1",
-            placeholders
-        );
         let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
         let mut rows = stmt
-            .query(rusqlite::params_from_iter(failed.iter().cloned()))
+            .query(rusqlite::params_from_iter(excluded))
             .map_err(map_sql)?;
         if let Some(row) = rows.next().map_err(map_sql)? {
             Ok(Some(row_to_queue_job(row).map_err(map_sql)?))
@@ -1153,6 +1202,30 @@ impl RunStore {
     pub fn delete_queue_job(&self, id: i64) -> Result<bool, FlowError> {
         self.remove_queue_job(id)
     }
+}
+
+fn pending_job_query(exclude_repos: &HashSet<String>) -> (String, Vec<String>) {
+    let mut excluded: Vec<String> = exclude_repos.iter().cloned().collect();
+    if excluded.is_empty() {
+        return (
+            format!(
+                "SELECT {QUEUE_COLUMNS} FROM queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1"
+            ),
+            Vec::new(),
+        );
+    }
+    excluded.sort();
+    let placeholders = (0..excluded.len())
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    (
+        format!(
+            "SELECT {QUEUE_COLUMNS} FROM queue WHERE status = 'pending' AND repo_path NOT IN ({placeholders})
+             ORDER BY id ASC LIMIT 1"
+        ),
+        excluded,
+    )
 }
 
 fn row_to_queue_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueJob> {
@@ -1231,7 +1304,177 @@ fn map_sql(e: rusqlite::Error) -> FlowError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
     use super::RunStore;
+
+    #[test]
+    fn claim_next_pending_job_fifo_and_attach_log() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(&dir.path().join("runs.db")).expect("open");
+        let first = store.enqueue_job("/repo/a", "[]").expect("enqueue 1");
+        let second = store.enqueue_job("/repo/b", "[]").expect("enqueue 2");
+        let third = store.enqueue_job("/repo/c", "[]").expect("enqueue 3");
+        assert!(store.cancel_queue_job(third).expect("cancel 3"));
+
+        let job = store
+            .claim_next_pending_job(&HashSet::new())
+            .expect("claim 1")
+            .expect("has pending");
+        assert_eq!(job.id, first);
+        assert_eq!(job.status, "running");
+        assert!(job.started_at.is_some());
+        assert_eq!(job.log_path, None);
+
+        // next_pending_job stays read-only.
+        let peek = store.next_pending_job().expect("peek").expect("exists");
+        assert_eq!(peek.id, second);
+        assert_eq!(peek.status, "pending");
+
+        assert!(store
+            .attach_queue_job_log(first, "/tmp/queue-logs/1.log")
+            .expect("attach log"));
+        assert!(!store
+            .attach_queue_job_log(first, "/tmp/queue-logs/again.log")
+            .expect("attach log twice"));
+        assert!(!store
+            .attach_queue_job_log(second, "/tmp/queue-logs/2.log")
+            .expect("attach log to pending"));
+        assert!(!store
+            .attach_queue_job_log(third, "/tmp/queue-logs/3.log")
+            .expect("attach log to cancelled"));
+        assert!(!store
+            .mark_queue_job_running(first, "/tmp/queue-logs/override.log")
+            .expect("mark running does not override"));
+
+        let job = store
+            .claim_next_pending_job(&HashSet::new())
+            .expect("claim 2")
+            .expect("has pending");
+        assert_eq!(job.id, second);
+        assert_eq!(job.status, "running");
+        assert!(store
+            .claim_next_pending_job(&HashSet::new())
+            .expect("claim none")
+            .is_none());
+    }
+
+    #[test]
+    fn claim_next_pending_job_excludes_failed_and_in_flight_repos() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(&dir.path().join("runs.db")).expect("open");
+        let a1 = store.enqueue_job("/repo/a", "[]").expect("enqueue a1");
+        let b1 = store.enqueue_job("/repo/b", "[]").expect("enqueue b1");
+        let a2 = store.enqueue_job("/repo/a", "[]").expect("enqueue a2");
+        let c1 = store.enqueue_job("/repo/c", "[]").expect("enqueue c1");
+        assert!(store
+            .mark_queue_job_running(a1, "/tmp/a1.log")
+            .expect("running a1"));
+        store
+            .finish_queue_job(a1, "failed", Some("exit 1"))
+            .expect("finish a1");
+
+        let excluded = HashSet::from(["/repo/a".to_string(), "/repo/b".to_string()]);
+        let job = store
+            .claim_next_pending_job(&excluded)
+            .expect("claim")
+            .expect("eligible");
+        assert_eq!(job.id, c1);
+        assert_eq!(job.status, "running");
+        assert!(job.started_at.is_some());
+
+        assert!(store
+            .next_pending_job_excluding_repos(["/repo/a", "/repo/b", "/repo/c"])
+            .expect("peek")
+            .is_none());
+        let all = HashSet::from([
+            "/repo/a".to_string(),
+            "/repo/b".to_string(),
+            "/repo/c".to_string(),
+        ]);
+        assert!(store
+            .claim_next_pending_job(&all)
+            .expect("claim none")
+            .is_none());
+
+        // b1 and a2 remain pending; a2 can be claimed once /repo/a is allowed again.
+        let peek = store.next_pending_job().expect("peek").expect("exists");
+        assert_eq!(peek.id, b1);
+        assert_eq!(peek.status, "pending");
+        let job = store
+            .claim_next_pending_job(&HashSet::from(["/repo/b".to_string()]))
+            .expect("claim a2")
+            .expect("eligible");
+        assert_eq!(job.id, a2);
+    }
+
+    #[test]
+    fn claim_next_pending_job_concurrent_handles_never_duplicate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("runs.db");
+        let seed = RunStore::open(&db_path).expect("open seed");
+        let mut expected = Vec::new();
+        for i in 0..24 {
+            expected.push(
+                seed.enqueue_job(&format!("/repo/{i}"), "[]")
+                    .expect("enqueue"),
+            );
+        }
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let db_path = db_path.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                let store = RunStore::open(&db_path).expect("open worker");
+                barrier.wait();
+                let mut claimed = Vec::new();
+                while let Some(job) = store
+                    .claim_next_pending_job(&HashSet::new())
+                    .expect("claim")
+                {
+                    assert_eq!(job.status, "running");
+                    assert!(job.started_at.is_some());
+                    claimed.push(job.id);
+                }
+                claimed
+            }));
+        }
+        let mut all = Vec::new();
+        for handle in handles {
+            all.extend(handle.join().expect("join"));
+        }
+        all.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(all, expected);
+    }
+
+    #[test]
+    fn claim_next_pending_job_returns_none_without_eligible_rows() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = RunStore::open(&dir.path().join("runs.db")).expect("open");
+        assert!(store
+            .claim_next_pending_job(&HashSet::new())
+            .expect("claim empty")
+            .is_none());
+
+        let id = store.enqueue_job("/repo/a", "[]").expect("enqueue");
+        let excluded = HashSet::from(["/repo/a".to_string()]);
+        assert!(store
+            .claim_next_pending_job(&excluded)
+            .expect("claim excluded")
+            .is_none());
+
+        assert!(store
+            .mark_queue_job_running(id, "/tmp/a.log")
+            .expect("mark"));
+        assert!(store
+            .claim_next_pending_job(&HashSet::new())
+            .expect("claim running only")
+            .is_none());
+    }
 
     #[test]
     fn mark_queue_job_running_only_claims_pending() {
