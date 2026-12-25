@@ -1315,3 +1315,327 @@ async fn max_turns_reached_without_verify_fails_closed() {
         "task must remain unticked without Verify: {plan}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// T3: PLAN phase hardening — deterministic retry with strict no-edit
+// instruction, revert of accidental plan-phase edits on a clean start, and
+// preservation of pre-existing user work on a dirty start.
+// ---------------------------------------------------------------------------
+
+const PLAN_STRICT_RETRY_INSTRUCTION: &str = "IMPORTANT: PLAN phase may ONLY create PLAN.md in the repository root. Do NOT edit, create, or delete any other file and do NOT run mutating commands.";
+
+#[derive(Clone)]
+struct PlanAbuseRunner {
+    calls: Arc<Mutex<Vec<PhaseKind>>>,
+    prompts: Arc<Mutex<Vec<String>>>,
+    plan_calls: Arc<Mutex<usize>>,
+    /// First PLAN call writes a zero-task PLAN.md instead of omitting it.
+    first_writes_zero_task_plan: bool,
+    /// First PLAN call mutates a tracked file and creates an untracked source file.
+    first_mutates_source: bool,
+    /// Every PLAN call produces a zero-task PLAN.md.
+    persist_zero_task_plan: bool,
+    /// First PLAN call already writes a valid unchecked-task PLAN.md.
+    valid_on_first_call: bool,
+    /// Whether the accidental source mutation existed at the start of each PLAN call.
+    mutation_present_per_call: Arc<Mutex<Vec<bool>>>,
+}
+
+impl PlanAbuseRunner {
+    fn new(first_writes_zero_task_plan: bool, first_mutates_source: bool) -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            prompts: Arc::new(Mutex::new(Vec::new())),
+            plan_calls: Arc::new(Mutex::new(0)),
+            first_writes_zero_task_plan,
+            first_mutates_source,
+            persist_zero_task_plan: false,
+            valid_on_first_call: false,
+            mutation_present_per_call: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn recorded_calls(&self) -> Vec<PhaseKind> {
+        self.calls.lock().expect("lock").clone()
+    }
+
+    fn recorded_prompts(&self) -> Vec<String> {
+        self.prompts.lock().expect("lock").clone()
+    }
+}
+
+impl PhaseRunner for PlanAbuseRunner {
+    fn name(&self) -> &str {
+        "plan-abuse-mock"
+    }
+
+    fn run<'a>(
+        &'a self,
+        req: PhaseRequest,
+        _events: mpsc::Sender<RunEvent>,
+    ) -> BoxFuture<'a, Result<PhaseResult, FlowError>> {
+        Box::pin(async move {
+            self.calls.lock().expect("lock").push(req.phase);
+            if req.phase != PhaseKind::Plan {
+                return Ok(PhaseResult {
+                    exit_code: 0,
+                    output_text: "ok".into(),
+                });
+            }
+            self.prompts.lock().expect("lock").push(req.prompt);
+            let mut n = self.plan_calls.lock().expect("lock");
+            *n += 1;
+            let call = *n;
+            drop(n);
+
+            let plan_path = req.repo_dir.join("PLAN.md");
+            let mutated_path = req.repo_dir.join("src/implemented.rs");
+            let source_path = req.repo_dir.join("src/lib.rs");
+            self.mutation_present_per_call
+                .lock()
+                .expect("lock")
+                .push(mutated_path.exists());
+            if (call == 1 || self.persist_zero_task_plan) && self.first_mutates_source {
+                let mut source = fs::read_to_string(&source_path)?;
+                source.push_str("\npub fn implemented_during_plan() {}\n");
+                fs::write(&source_path, source)?;
+                fs::write(&mutated_path, "pub fn implemented_during_plan() {}\n")?;
+            }
+            if self.persist_zero_task_plan || (call == 1 && !self.valid_on_first_call) {
+                if self.first_writes_zero_task_plan || self.persist_zero_task_plan {
+                    fs::write(
+                        &plan_path,
+                        "# Plan\n\n- [x] **T1**: Already implemented during PLAN\n",
+                    )?;
+                } else {
+                    let _ = fs::remove_file(&plan_path);
+                }
+            } else {
+                fs::write(
+                    &plan_path,
+                    "- [ ] **T1**: First task\n- [ ] **T2**: Second task\n",
+                )?;
+            }
+
+            Ok(PhaseResult {
+                exit_code: 0,
+                output_text: "ok".into(),
+            })
+        })
+    }
+}
+
+fn init_git_repo_with_source(dir: &std::path::Path) {
+    init_git_repo(dir);
+    fs::create_dir_all(dir.join("src")).expect("mkdir src");
+    fs::write(dir.join("src/lib.rs"), "pub fn base() {}\n").expect("write src/lib.rs");
+    let run = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .status()
+            .expect("invoke git");
+        assert!(status.success(), "git {args:?} failed");
+    };
+    run(&["add", "src/lib.rs"]);
+    run(&["commit", "-m", "chore: add source"]);
+}
+
+fn plan_only_opts(dir: &std::path::Path) -> WorkflowOptions {
+    let mut opts = usage_runner_opts(dir);
+    opts.mode = WorkflowMode::PlanAndLoop;
+    opts.plan_only = true;
+    opts.goal = Some("Harden plan phase".into());
+    opts
+}
+
+#[tokio::test]
+async fn plan_retry_reverts_accidental_mutations_and_appends_strict_instruction() {
+    let dir = tempdir().expect("tempdir");
+    init_git_repo_with_source(dir.path());
+    let runner = PlanAbuseRunner::new(true, true);
+    let router = flow::engine::router_from_single(Arc::new(runner.clone()));
+    let outcome = flow::engine::run_workflow_with_router(
+        plan_only_opts(dir.path()),
+        flow::engine::ContextOptions::default(),
+        &router,
+    )
+    .await
+    .expect("strict retry should produce a valid plan");
+
+    assert_eq!(outcome, WorkflowOutcome::PlanOnly { remaining: 2 });
+    assert_eq!(
+        runner.recorded_calls(),
+        vec![PhaseKind::Plan, PhaseKind::Plan]
+    );
+    let prompts = runner.recorded_prompts();
+    assert_eq!(prompts.len(), 2);
+    assert!(
+        !prompts[0].contains(PLAN_STRICT_RETRY_INSTRUCTION),
+        "first PLAN prompt must not contain retry instruction"
+    );
+    assert!(
+        prompts[1].contains(PLAN_STRICT_RETRY_INSTRUCTION),
+        "retry prompt must contain strict no-edit instruction"
+    );
+    assert_eq!(
+        *runner.mutation_present_per_call.lock().expect("lock"),
+        vec![false, false],
+        "accidental mutations must be reverted before retry"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).expect("read src/lib.rs"),
+        "pub fn base() {}\n"
+    );
+    assert!(!dir.path().join("src/implemented.rs").exists());
+    let plan = fs::read_to_string(dir.path().join("PLAN.md")).expect("read PLAN.md");
+    assert!(plan.contains("- [ ] **T1**: First task"));
+}
+
+#[tokio::test]
+async fn plan_retry_without_plan_md_reverts_accidental_mutations() {
+    let dir = tempdir().expect("tempdir");
+    init_git_repo_with_source(dir.path());
+    let runner = PlanAbuseRunner::new(false, true);
+    let router = flow::engine::router_from_single(Arc::new(runner.clone()));
+    let outcome = flow::engine::run_workflow_with_router(
+        plan_only_opts(dir.path()),
+        flow::engine::ContextOptions::default(),
+        &router,
+    )
+    .await
+    .expect("missing PLAN.md should trigger strict retry");
+
+    assert_eq!(outcome, WorkflowOutcome::PlanOnly { remaining: 2 });
+    assert_eq!(
+        runner.recorded_calls(),
+        vec![PhaseKind::Plan, PhaseKind::Plan]
+    );
+    assert!(runner.recorded_prompts()[1].contains(PLAN_STRICT_RETRY_INSTRUCTION));
+    assert_eq!(
+        *runner.mutation_present_per_call.lock().expect("lock"),
+        vec![false, false]
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("src/lib.rs")).expect("read src/lib.rs"),
+        "pub fn base() {}\n"
+    );
+    assert!(!dir.path().join("src/implemented.rs").exists());
+}
+
+#[tokio::test]
+async fn dirty_start_plan_retry_preserves_user_work_and_skips_cleanup() {
+    let dir = tempdir().expect("tempdir");
+    init_git_repo_with_source(dir.path());
+    fs::write(dir.path().join("README.md"), "# User work in progress\n").expect("write");
+    fs::write(dir.path().join("user_work.txt"), "pre-existing\n").expect("write");
+
+    let runner = PlanAbuseRunner::new(true, true);
+    let router = flow::engine::router_from_single(Arc::new(runner.clone()));
+    let outcome = flow::engine::run_workflow_with_router(
+        plan_only_opts(dir.path()),
+        flow::engine::ContextOptions::default(),
+        &router,
+    )
+    .await
+    .expect("dirty-start plan retry should recover");
+
+    assert_eq!(outcome, WorkflowOutcome::PlanOnly { remaining: 2 });
+    assert_eq!(
+        runner.recorded_calls(),
+        vec![PhaseKind::Plan, PhaseKind::Plan]
+    );
+    assert!(runner.recorded_prompts()[1].contains(PLAN_STRICT_RETRY_INSTRUCTION));
+    assert_eq!(
+        *runner.mutation_present_per_call.lock().expect("lock"),
+        vec![false, true],
+        "no cleanup should run on a dirty start"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("README.md")).expect("read README.md"),
+        "# User work in progress\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("user_work.txt")).expect("read user_work.txt"),
+        "pre-existing\n"
+    );
+    assert!(fs::read_to_string(dir.path().join("src/lib.rs"))
+        .expect("read src/lib.rs")
+        .contains("implemented_during_plan"));
+    assert!(dir.path().join("src/implemented.rs").exists());
+}
+
+#[tokio::test]
+async fn dirty_start_with_valid_plan_skips_cleanup_and_retry() {
+    let dir = tempdir().expect("tempdir");
+    init_git_repo_with_source(dir.path());
+    fs::write(dir.path().join("README.md"), "# User work in progress\n").expect("write");
+
+    let mut runner = PlanAbuseRunner::new(true, true);
+    runner.valid_on_first_call = true;
+    let router = flow::engine::router_from_single(Arc::new(runner.clone()));
+    let outcome = flow::engine::run_workflow_with_router(
+        plan_only_opts(dir.path()),
+        flow::engine::ContextOptions::default(),
+        &router,
+    )
+    .await
+    .expect("valid plan should succeed without retry");
+
+    assert_eq!(outcome, WorkflowOutcome::PlanOnly { remaining: 2 });
+    assert_eq!(runner.recorded_calls(), vec![PhaseKind::Plan]);
+    assert_eq!(
+        fs::read_to_string(dir.path().join("README.md")).expect("read README.md"),
+        "# User work in progress\n",
+        "pre-existing dirty work must not be reverted"
+    );
+    assert!(fs::read_to_string(dir.path().join("src/lib.rs"))
+        .expect("read src/lib.rs")
+        .contains("implemented_during_plan"));
+    assert!(dir.path().join("src/implemented.rs").exists());
+}
+
+#[tokio::test]
+async fn persistent_zero_task_plan_fails_closed_with_revert_note() {
+    let dir = tempdir().expect("tempdir");
+    init_git_repo_with_source(dir.path());
+    let mut runner = PlanAbuseRunner::new(true, true);
+    runner.persist_zero_task_plan = true;
+    let router = flow::engine::router_from_single(Arc::new(runner.clone()));
+
+    let err = flow::engine::run_workflow_with_router(
+        plan_only_opts(dir.path()),
+        flow::engine::ContextOptions::default(),
+        &router,
+    )
+    .await
+    .expect_err("persistent zero-task PLAN.md must fail closed");
+    match err {
+        FlowError::Runner(msg) => {
+            assert!(
+                msg.contains("did not produce unchecked tasks in PLAN.md"),
+                "got: {msg}"
+            );
+            assert!(
+                msg.contains("accidental plan-phase edits were reverted"),
+                "got: {msg}"
+            );
+        }
+        other => panic!("expected FlowError::Runner, got: {other:?}"),
+    }
+    assert_eq!(
+        runner.recorded_calls(),
+        vec![PhaseKind::Plan, PhaseKind::Plan]
+    );
+    assert!(runner.recorded_prompts()[1].contains(PLAN_STRICT_RETRY_INSTRUCTION));
+    assert_eq!(
+        *runner.mutation_present_per_call.lock().expect("lock"),
+        vec![false, false],
+        "accidental mutations must be reverted before the retry"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("PLAN.md")).expect("read PLAN.md"),
+        "# Plan\n\n- [x] **T1**: Already implemented during PLAN\n"
+    );
+}

@@ -23,8 +23,9 @@ use crate::error::FlowError;
 use crate::hooks::{run_hook_with_context, HookContext};
 use crate::integrations::deploy::execute_complete_pipeline_with_cache;
 use crate::integrations::git::{
-    commit_code_changes_with_snapshot, ensure_workflow_branch, head_sha, is_git_repo,
-    last_commit_subjects, status_snapshot, GitStatusSnapshot,
+    commit_code_changes_with_snapshot, ensure_workflow_branch, has_dirty_code_changes_async,
+    head_sha, is_git_repo, last_commit_subjects, revert_plan_working_tree_async, status_snapshot,
+    GitStatusSnapshot,
 };
 use crate::integrations::version::BumpRequest;
 use crate::prompts;
@@ -351,6 +352,7 @@ async fn run_plan_phase(
 
     let (staged_dir, disable_defaults) = stage_skills_for_query(ctx_opts, goal, skill_index)?;
     let skills_path = staged_dir.as_ref().map(|d| d.path().to_path_buf());
+    let started_clean = !has_dirty_code_changes_async(&opts.repo_dir).await?;
     let llm_started = Instant::now();
     let stats = invoke_phase(
         plan_runner,
@@ -368,13 +370,33 @@ async fn run_plan_phase(
     timings.tools_ms += stats.tools_ms;
     record_usage(ctx_opts, &stats);
     let mut total_stats = stats;
-    if !plan_path.is_file() {
+    let plan_has_tasks = plan_path.is_file()
+        && plan_io::read_plan(plan_path)
+            .map(|doc| doc.count_remaining() > 0)
+            .unwrap_or(false);
+    let mut reverted_plan_edits = false;
+    if !plan_has_tasks || (started_clean && has_dirty_code_changes_async(&opts.repo_dir).await?) {
+        if started_clean {
+            revert_plan_working_tree_async(&opts.repo_dir).await?;
+            for transient in ["PLAN.md", "PROGRESS.md"] {
+                if let Err(e) = std::fs::remove_file(opts.repo_dir.join(transient)) {
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        return Err(e.into());
+                    }
+                }
+            }
+            reverted_plan_edits = true;
+        }
         eprintln!(
             "{}",
-            color::warn("Warning: /plan did not create PLAN.md; retrying once...")
+            color::warn(if reverted_plan_edits {
+                "Warning: /plan produced invalid output or modified files; reverted plan-phase edits and retrying once..."
+            } else {
+                "Warning: /plan produced invalid output; retrying once..."
+            })
         );
         let retry_prompt = format!(
-            "{prompt}\n\nIMPORTANT: Your previous attempt did not write `PLAN.md` to disk. Use the write tool NOW to create `PLAN.md` in the repository root and stop."
+            "{prompt}\n\nIMPORTANT: PLAN phase may ONLY create PLAN.md in the repository root. Do NOT edit, create, or delete any other file and do NOT run mutating commands. Write 2-5 unchecked tasks (`- [ ] **T1**: ... | Files: ... | Verify: ...`) in PLAN.md and stop immediately."
         );
         let retry_llm_started = Instant::now();
         let retry_stats = invoke_phase(
@@ -416,9 +438,12 @@ async fn run_plan_phase(
     let remaining = doc.count_remaining();
     if remaining == 0 {
         finish_phase_row(ctx_opts, phase_id, &total_stats, &timings, "failed", 1);
-        return Err(FlowError::Runner(
-            "/plan did not produce unchecked tasks in PLAN.md".into(),
-        ));
+        let message = if reverted_plan_edits {
+            "/plan did not produce unchecked tasks in PLAN.md (accidental plan-phase edits were reverted)"
+        } else {
+            "/plan did not produce unchecked tasks in PLAN.md"
+        };
+        return Err(FlowError::Runner(message.into()));
     }
     plan_io::ensure_progress_initialized(&opts.repo_dir, goal, &doc);
 

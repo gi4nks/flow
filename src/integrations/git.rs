@@ -97,6 +97,24 @@ pub async fn has_dirty_code_changes_async(repo_dir: &Path) -> Result<bool, FlowE
     )
 }
 
+/// Revert accidental working-tree mutations from a PLAN phase that started clean.
+/// Call only when the run started with no dirty code changes; user work is never touched.
+pub async fn revert_plan_working_tree_async(repo_dir: &Path) -> Result<(), FlowError> {
+    if !is_git_repo_async(repo_dir).await {
+        return Ok(());
+    }
+    for args in [&["checkout", "--", "."][..], &["clean", "-fd"][..]] {
+        let (ok, _, err) = run_git_async(repo_dir, args).await?;
+        if !ok {
+            return Err(FlowError::Integration(
+                "git",
+                format!("git {} failed: {err}", args[0]),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn parse_status_porcelain(out: &str) -> GitStatusSnapshot {
     let mut paths = Vec::new();
     let mut has_code_changes = false;
