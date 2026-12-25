@@ -1352,6 +1352,7 @@ mod tests {
             started_at: Some("2026-01-01T00:00:01Z".into()),
             finished_at: Some("2026-01-01T00:00:02Z".into()),
             last_error: None,
+            retried_from_job_id: None,
         };
         let line = format_queue_job(&job);
         assert!(line.contains("#42"));
@@ -1427,6 +1428,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             last_error: None,
+            retried_from_job_id: None,
         };
         let header = String::from_utf8(strip_ansi(queue_table_header().as_bytes())).unwrap();
         let row = String::from_utf8(strip_ansi(format_queue_job_compact(&job).as_bytes())).unwrap();

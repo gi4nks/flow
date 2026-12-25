@@ -561,7 +561,7 @@ fn store_v2_to_v3_migration_creates_queue_table() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
 }
 
 #[test]
@@ -751,4 +751,130 @@ fn store_cancel_running_execution_reconciles_linked_run() {
         "cancelled"
     );
     assert!(!store.cancel_running_execution(id).expect("cancel again"));
+}
+
+#[test]
+fn store_enqueue_retry_job_records_source_and_migrates_v4_idempotently() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("retry.db");
+
+    // Seed a v4 database with a pre-existing queue row lacking retried_from_job_id.
+    {
+        let conn = Connection::open(&db_path).expect("open v4");
+        conn.execute_batch(
+            r#"CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                goal TEXT,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE phases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                exit_code INTEGER
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                ts TEXT NOT NULL
+            );
+            CREATE TABLE artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                url_or_path TEXT NOT NULL,
+                sha256 TEXT
+            );
+            CREATE TABLE queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_path TEXT NOT NULL,
+                args_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                log_path TEXT,
+                run_id TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                last_error TEXT,
+                pid INTEGER,
+                pgid INTEGER
+            );
+            INSERT INTO queue (repo_path, args_json, status, created_at)
+            VALUES ('/repo/legacy', '["step"]', 'pending', '2025-01-01T00:00:00Z');
+            PRAGMA user_version = 4;"#,
+        )
+        .expect("seed v4");
+    }
+
+    let store = RunStore::open(&db_path).expect("migrate v4->v5");
+    let legacy = store.get_queue_job(1).expect("get legacy").expect("exists");
+    assert_eq!(legacy.retried_from_job_id, None);
+
+    let retry_id = store
+        .enqueue_retry_job(1, "/repo/legacy", r#"["step"]"#)
+        .expect("enqueue retry");
+    let retry = store
+        .get_queue_job(retry_id)
+        .expect("get retry")
+        .expect("exists");
+    assert_eq!(retry.status, "pending");
+    assert_eq!(retry.retried_from_job_id, Some(1));
+    assert_eq!(retry.repo_path, "/repo/legacy");
+    assert_eq!(retry.args_json, r#"["step"]"#);
+
+    let regular_id = store
+        .enqueue_job("/repo/other", r#"["plan"]"#)
+        .expect("enqueue regular");
+    assert_eq!(
+        store
+            .get_queue_job(regular_id)
+            .expect("get regular")
+            .unwrap()
+            .retried_from_job_id,
+        None
+    );
+    assert_eq!(
+        store.next_pending_job().expect("next pending").unwrap().id,
+        1
+    );
+    assert_eq!(
+        store
+            .list_queue_jobs_filtered(Some("pending"), 10)
+            .expect("filtered")
+            .len(),
+        3
+    );
+    assert_eq!(
+        store
+            .next_pending_job_excluding_repos(["/repo/legacy"])
+            .expect("excluding legacy")
+            .unwrap()
+            .id,
+        regular_id
+    );
+    assert!(store
+        .list_queue_jobs(10)
+        .expect("list")
+        .iter()
+        .any(|job| job.id == retry_id && job.retried_from_job_id == Some(1)));
+
+    drop(store);
+    let _store = RunStore::open(&db_path).expect("reopen idempotent");
+    let conn = Connection::open(&db_path).expect("inspect db");
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("user_version");
+    assert_eq!(version, SCHEMA_VERSION);
 }

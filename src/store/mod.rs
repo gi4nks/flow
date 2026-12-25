@@ -10,7 +10,10 @@ use uuid::Uuid;
 use crate::error::FlowError;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
+
+const QUEUE_COLUMNS: &str = "id, repo_path, args_json, status, log_path, run_id,
+        created_at, started_at, finished_at, last_error, retried_from_job_id";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunRecord {
@@ -68,6 +71,7 @@ pub struct QueueJob {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub last_error: Option<String>,
+    pub retried_from_job_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -207,6 +211,21 @@ impl RunStore {
                 .map_err(|e| {
                     FlowError::Config(format!("failed to create idx_queue_status_repo_id: {e}"))
                 })?;
+            }
+            if current_version < 5 {
+                let mut stmt = conn.prepare("PRAGMA table_info(queue)").map_err(map_sql)?;
+                let columns = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(map_sql)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(map_sql)?;
+                if !columns.iter().any(|c| c == "retried_from_job_id") {
+                    conn.execute(
+                        "ALTER TABLE queue ADD COLUMN retried_from_job_id INTEGER",
+                        [],
+                    )
+                    .map_err(map_sql)?;
+                }
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(|e| FlowError::Config(format!("failed to set user_version: {e}")))?;
@@ -836,12 +855,30 @@ impl RunStore {
     }
 
     pub fn enqueue_job(&self, repo_path: &str, args_json: &str) -> Result<i64, FlowError> {
+        self.insert_pending_job(None, repo_path, args_json)
+    }
+
+    pub fn enqueue_retry_job(
+        &self,
+        retried_from_job_id: i64,
+        repo_path: &str,
+        args_json: &str,
+    ) -> Result<i64, FlowError> {
+        self.insert_pending_job(Some(retried_from_job_id), repo_path, args_json)
+    }
+
+    fn insert_pending_job(
+        &self,
+        retried_from_job_id: Option<i64>,
+        repo_path: &str,
+        args_json: &str,
+    ) -> Result<i64, FlowError> {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
         conn.execute(
-            "INSERT INTO queue (repo_path, args_json, status, created_at)
-             VALUES (?1, ?2, 'pending', ?3)",
-            params![repo_path, args_json, now],
+            "INSERT INTO queue (repo_path, args_json, status, created_at, retried_from_job_id)
+             VALUES (?1, ?2, 'pending', ?3, ?4)",
+            params![repo_path, args_json, now, retried_from_job_id],
         )
         .map_err(map_sql)?;
         Ok(conn.last_insert_rowid())
@@ -849,13 +886,8 @@ impl RunStore {
 
     pub fn list_queue_jobs(&self, limit: usize) -> Result<Vec<QueueJob>, FlowError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, repo_path, args_json, status, log_path, run_id,
-                        created_at, started_at, finished_at, last_error
-                 FROM queue ORDER BY id DESC LIMIT ?1",
-            )
-            .map_err(map_sql)?;
+        let sql = format!("SELECT {QUEUE_COLUMNS} FROM queue ORDER BY id DESC LIMIT ?1");
+        let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
         let rows = stmt
             .query_map(params![limit as i64], row_to_queue_job)
             .map_err(map_sql)?;
@@ -868,13 +900,8 @@ impl RunStore {
 
     pub fn get_queue_job(&self, id: i64) -> Result<Option<QueueJob>, FlowError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, repo_path, args_json, status, log_path, run_id,
-                        created_at, started_at, finished_at, last_error
-                 FROM queue WHERE id = ?1",
-            )
-            .map_err(map_sql)?;
+        let sql = format!("SELECT {QUEUE_COLUMNS} FROM queue WHERE id = ?1");
+        let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
         let mut rows = stmt.query(params![id]).map_err(map_sql)?;
         if let Some(row) = rows.next().map_err(map_sql)? {
             Ok(Some(row_to_queue_job(row).map_err(map_sql)?))
@@ -898,13 +925,10 @@ impl RunStore {
 
     pub fn next_pending_job(&self) -> Result<Option<QueueJob>, FlowError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, repo_path, args_json, status, log_path, run_id,
-                        created_at, started_at, finished_at, last_error
-                 FROM queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1",
-            )
-            .map_err(map_sql)?;
+        let sql = format!(
+            "SELECT {QUEUE_COLUMNS} FROM queue WHERE status = 'pending' ORDER BY id ASC LIMIT 1"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
         let mut rows = stmt.query([]).map_err(map_sql)?;
         if let Some(row) = rows.next().map_err(map_sql)? {
             Ok(Some(row_to_queue_job(row).map_err(map_sql)?))
@@ -1070,14 +1094,11 @@ impl RunStore {
         limit: usize,
     ) -> Result<Vec<QueueJob>, FlowError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, repo_path, args_json, status, log_path, run_id,
-                        created_at, started_at, finished_at, last_error
-                 FROM queue WHERE (?1 IS NULL OR status = ?1)
-                 ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'running' THEN 1 WHEN 'interrupted' THEN 2 WHEN 'failed' THEN 3 WHEN 'done' THEN 4 ELSE 5 END, id DESC LIMIT ?2",
-            )
-            .map_err(map_sql)?;
+        let sql = format!(
+            "SELECT {QUEUE_COLUMNS} FROM queue WHERE (?1 IS NULL OR status = ?1)
+             ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'running' THEN 1 WHEN 'interrupted' THEN 2 WHEN 'failed' THEN 3 WHEN 'done' THEN 4 ELSE 5 END, id DESC LIMIT ?2"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(map_sql)?;
         let rows = stmt
             .query_map(params![status, limit as i64], row_to_queue_job)
             .map_err(map_sql)?;
@@ -1106,9 +1127,7 @@ impl RunStore {
         let conn = self.lock_conn()?;
         let placeholders = (0..failed.len()).map(|_| "?").collect::<Vec<_>>().join(",");
         let sql = format!(
-            "SELECT id, repo_path, args_json, status, log_path, run_id,
-                    created_at, started_at, finished_at, last_error
-             FROM queue WHERE status = 'pending' AND repo_path NOT IN ({})
+            "SELECT {QUEUE_COLUMNS} FROM queue WHERE status = 'pending' AND repo_path NOT IN ({})
              ORDER BY id ASC LIMIT 1",
             placeholders
         );
@@ -1148,6 +1167,7 @@ fn row_to_queue_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueJob> {
         started_at: row.get(7)?,
         finished_at: row.get(8)?,
         last_error: row.get(9)?,
+        retried_from_job_id: row.get(10)?,
     })
 }
 

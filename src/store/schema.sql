@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS queue (
     last_error TEXT,
     pid INTEGER,
     pgid INTEGER,
+    retried_from_job_id INTEGER,
     FOREIGN KEY(run_id) REFERENCES runs(id)
 );
 
