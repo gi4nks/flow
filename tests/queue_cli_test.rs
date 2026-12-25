@@ -114,7 +114,16 @@ fn enqueue_preserves_raw_args_and_queue_lists_jobs() {
     );
     assert_eq!(
         serde_json::from_str::<Vec<String>>(&job.args_json).unwrap(),
-        vec!["--dry-run", "--max-steps", "3", "--profile", "agy", "ship"]
+        vec![
+            "--dry-run",
+            "--max-steps",
+            "3",
+            "--profile",
+            "agy",
+            "ship",
+            "--bump",
+            "auto"
+        ]
     );
 
     let list_out = env.flow(&env.repo_a, &["queue"]);
@@ -1596,9 +1605,11 @@ fn queue_retry_creates_pending_row_with_verbatim_args_and_preserves_original() {
     assert_eq!(retried.status, "pending");
     assert_eq!(retried.repo_path, original.repo_path);
     assert_eq!(retried.args_json, original.args_json);
+    let mut expected_args = raw_args.clone();
+    expected_args.extend(["--bump".to_string(), "auto".to_string()]);
     assert_eq!(
         serde_json::from_str::<Vec<String>>(&retried.args_json).unwrap(),
-        raw_args
+        expected_args
     );
     assert_eq!(retried.retried_from_job_id, Some(id));
     assert_eq!(retried.log_path, None);
@@ -1663,9 +1674,11 @@ fn queue_retry_refuses_pending_running_and_unknown_ids() {
     let retried = store.get_queue_job(cancelled_retry_id).unwrap().unwrap();
     assert_eq!(retried.status, "pending");
     assert_eq!(retried.retried_from_job_id, Some(pending_id));
+    let mut expected_pending_args = pending_args.clone();
+    expected_pending_args.extend(["--bump".to_string(), "auto".to_string()]);
     assert_eq!(
         serde_json::from_str::<Vec<String>>(&retried.args_json).unwrap(),
-        pending_args
+        expected_pending_args
     );
     assert!(!env.repo_a.join("retry-pwned").exists());
 

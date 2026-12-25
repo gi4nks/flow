@@ -8,6 +8,7 @@ use flow::integrations::git::{
     commit_code_changes, commit_code_changes_opts, current_branch, ensure_workflow_branch,
     has_dirty_code_changes, head_sha, last_commit_subjects, merge_workflow_branch, status_snapshot,
 };
+use flow::integrations::version::BumpRequest;
 use tempfile::tempdir;
 
 fn init_git(dir: &Path) {
@@ -237,4 +238,72 @@ async fn complete_skips_verify_gate_on_clean_unchanged_head() {
         marker.exists(),
         "verify gate should have run on different HEAD"
     );
+}
+
+#[tokio::test]
+async fn complete_bumps_version_by_default_and_respects_bump_skip() {
+    let dir = tempdir().expect("tempdir");
+    init_git(dir.path());
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write manifest");
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["add", "Cargo.toml"])
+        .status()
+        .expect("add manifest")
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["commit", "-m", "chore: add manifest"])
+        .status()
+        .expect("commit manifest")
+        .success());
+
+    let mut project = flow::config::ProjectConfig::default();
+    project.complete.steps = vec!["version".to_string()];
+
+    // bump_request = None inserts the version step with effective Auto.
+    execute_complete_pipeline_with_cache(dir.path(), &project, false, None, None, true, None, None)
+        .await
+        .expect("default auto bump");
+    let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).expect("read manifest");
+    assert!(
+        manifest.contains("version = \"0.1.1\""),
+        "expected patch bump, got: {manifest}"
+    );
+    let tags = Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["tag", "--list"])
+        .output()
+        .expect("tag list");
+    assert_eq!(String::from_utf8_lossy(&tags.stdout).trim(), "v0.1.1");
+
+    // BumpRequest::Skip leaves the version and tags untouched.
+    execute_complete_pipeline_with_cache(
+        dir.path(),
+        &project,
+        false,
+        Some(BumpRequest::Skip),
+        None,
+        true,
+        None,
+        None,
+    )
+    .await
+    .expect("skip bump");
+    let manifest = fs::read_to_string(dir.path().join("Cargo.toml")).expect("read manifest");
+    assert!(manifest.contains("version = \"0.1.1\""));
+    let tags = Command::new("git")
+        .arg("-C")
+        .arg(dir.path())
+        .args(["tag", "--list"])
+        .output()
+        .expect("tag list");
+    assert_eq!(String::from_utf8_lossy(&tags.stdout).trim(), "v0.1.1");
 }
