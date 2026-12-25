@@ -216,6 +216,18 @@ pub enum Commands {
     },
 }
 
+fn parse_slots(value: &str) -> Result<usize, String> {
+    let slots: usize = value
+        .parse()
+        .map_err(|_| format!("--slots must be an integer between 1 and 4 (got '{value}')"))?;
+    if !(1..=4).contains(&slots) {
+        return Err(format!(
+            "--slots must be between 1 and 4 (got {slots}); usage: flow queue run --slots <1..4>"
+        ));
+    }
+    Ok(slots)
+}
+
 #[derive(Debug, Subcommand)]
 pub enum QueueAction {
     /// Run queued jobs strictly FIFO
@@ -232,6 +244,9 @@ pub enum QueueAction {
         /// Kill a job after this many seconds (0 = no timeout)
         #[arg(long = "job-timeout", value_name = "SECONDS", default_value_t = 0)]
         job_timeout: u64,
+        /// Maximum number of jobs to run concurrently (1..=4, default: 1)
+        #[arg(long = "slots", value_name = "N", default_value_t = 1, value_parser = parse_slots)]
+        slots: usize,
     },
     /// List queued jobs (optionally filtered)
     List {
@@ -364,16 +379,18 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
                 stop_on_fail,
                 quiet,
                 job_timeout,
+                slots,
             }) => {
                 cli::queue::install_sigint_handler();
                 tokio::task::spawn_blocking(move || {
-                    cli::queue::run_queue_with_options(
+                    cli::queue::run_queue_with_options_slots(
                         global_path.as_deref(),
                         &cwd,
                         watch,
                         stop_on_fail,
                         quiet,
                         job_timeout,
+                        slots,
                     )
                 })
                 .await
@@ -630,7 +647,8 @@ mod tests {
                     watch: true,
                     stop_on_fail: true,
                     quiet: true,
-                    job_timeout: 0
+                    job_timeout: 0,
+                    slots: 1
                 }),
                 ..
             })
@@ -644,7 +662,8 @@ mod tests {
                     watch: false,
                     stop_on_fail: false,
                     quiet: false,
-                    job_timeout: 0
+                    job_timeout: 0,
+                    slots: 1
                 }),
                 ..
             })
@@ -659,6 +678,32 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn cli_parses_queue_run_slots() {
+        let q_slots = Cli::try_parse_from(["flow", "queue", "run", "--slots", "4"]).unwrap();
+        assert!(matches!(
+            q_slots.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Run { slots: 4, .. }),
+                ..
+            })
+        ));
+
+        for invalid in ["0", "5"] {
+            let err = Cli::try_parse_from(["flow", "queue", "run", "--slots", invalid])
+                .expect_err("--slots outside 1..=4 must be rejected");
+            let message = err.to_string();
+            assert!(
+                message.contains("--slots must be between 1 and 4"),
+                "unexpected error for --slots {invalid}: {message}"
+            );
+            assert!(
+                message.contains("usage:"),
+                "error should include usage for --slots {invalid}: {message}"
+            );
+        }
     }
 
     #[test]
