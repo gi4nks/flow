@@ -248,6 +248,11 @@ pub enum QueueAction {
         /// Job ID to stop
         id: i64,
     },
+    /// Re-enqueue a finished queued job by ID
+    Retry {
+        /// Job ID to retry
+        id: i64,
+    },
     /// Remove a queued job by ID
     Remove {
         /// Job ID to remove
@@ -364,6 +369,10 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
                 cli::queue::cancel(global_path.as_deref(), &cwd, id)
             }
             Some(QueueAction::Stop { id }) => cli::queue::stop(global_path.as_deref(), &cwd, id),
+            Some(QueueAction::Retry { id }) => {
+                cli::queue::retry(global_path.as_deref(), &cwd, id)?;
+                Ok(())
+            }
             Some(QueueAction::Remove {
                 id,
                 force,
@@ -578,6 +587,15 @@ mod tests {
             q_cancel.command,
             Some(Commands::Queue {
                 action: Some(QueueAction::Cancel { id: 7 }),
+                ..
+            })
+        ));
+
+        let q_retry = Cli::try_parse_from(["flow", "queue", "retry", "7"]).unwrap();
+        assert!(matches!(
+            q_retry.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Retry { id: 7 }),
                 ..
             })
         ));

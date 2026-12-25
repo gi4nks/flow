@@ -149,6 +149,34 @@ pub fn enqueue_in_store(store: &RunStore, cwd: &Path, args: &[String]) -> Result
     store.enqueue_job(&repo_dir.display().to_string(), &args_json)
 }
 
+/// Re-enqueue a finished queue job with the same repository and raw arguments
+/// (no shell interpolation), printing only the new numeric job id to stdout.
+pub fn retry(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<i64, FlowError> {
+    let resolved = load_resolved_config(global_path, cwd)?;
+    eprintln!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
+    let db_path = expand_tilde(&resolved.global.state.db_path);
+    let store = RunStore::open(&db_path)?;
+    let new_id = retry_in_store(&store, id)?;
+    write_stdout_line(&new_id.to_string())?;
+    Ok(new_id)
+}
+
+pub fn retry_in_store(store: &RunStore, id: i64) -> Result<i64, FlowError> {
+    let job = store
+        .get_queue_job(id)?
+        .ok_or_else(|| FlowError::Usage(format!("queue job {id} not found")))?;
+    if matches!(job.status.as_str(), "pending" | "running") {
+        return Err(FlowError::Usage(format!(
+            "queue job {id} cannot be retried (status: {})",
+            job.status
+        )));
+    }
+    store.enqueue_retry_job(id, &job.repo_path, &job.args_json)
+}
+
 pub fn list(
     global_path: Option<&Path>,
     cwd: &Path,
@@ -1056,6 +1084,36 @@ mod tests {
         );
         assert!(cancel_in_store(&store, id).is_err());
         assert!(cancel_in_store(&store, 9999).is_err());
+    }
+
+    #[test]
+    fn retry_creates_pending_copy_with_raw_args_and_refuses_active_ids() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let args = vec![
+            "complete".to_string(),
+            "--dry-run".to_string(),
+            "$(id)".to_string(),
+        ];
+        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+
+        assert!(retry_in_store(&store, 9999).is_err());
+        assert!(retry_in_store(&store, id).is_err());
+
+        assert!(store.mark_queue_job_running(id, "job.log").unwrap());
+        assert!(retry_in_store(&store, id).is_err());
+
+        store.finish_queue_job(id, "failed", Some("boom")).unwrap();
+        let retry_id = retry_in_store(&store, id).unwrap();
+        assert_ne!(retry_id, id);
+        let original = store.get_queue_job(id).unwrap().unwrap();
+        let retried = store.get_queue_job(retry_id).unwrap().unwrap();
+        assert_eq!(retried.status, "pending");
+        assert_eq!(retried.retried_from_job_id, Some(id));
+        assert_eq!(retried.repo_path, original.repo_path);
+        assert_eq!(retried.args_json, original.args_json);
+        assert_eq!(retried.args_json, serde_json::to_string(&args).unwrap());
     }
 
     #[test]
