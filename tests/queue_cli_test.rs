@@ -1496,17 +1496,24 @@ fn queue_retry_creates_pending_row_with_verbatim_args_and_preserves_original() {
     ];
     let raw_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
     let id = env.enqueue(&env.repo_a, &raw_refs);
-    let run_out = env.flow(&env.repo_a, &["queue", "run"]);
-    assert!(
-        run_out.status.success(),
-        "queue run failed: {}",
-        String::from_utf8_lossy(&run_out.stderr)
-    );
 
     let store = env.open_store();
+    let logs_dir = env.state_dir.join("queue-logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+    let log_path = logs_dir.join(format!("{id}.log"));
+    fs::write(
+        &log_path,
+        "Would run /plan for: ship $(touch should-not-exist) && echo 'retry-marker' | cat > d trailing; arg | with metachars\n",
+    )
+    .unwrap();
+    store
+        .mark_queue_job_running(id, &log_path.display().to_string())
+        .unwrap();
+    store
+        .finish_queue_job(id, "failed", Some("simulated failure"))
+        .unwrap();
     let original = store.get_queue_job(id).unwrap().unwrap();
-    assert_eq!(original.status, "done");
-    let log_path = original.log_path.clone().expect("original log path");
+    assert_eq!(original.status, "failed");
     let log = fs::read_to_string(&log_path).unwrap();
     assert!(
         log.contains("Would run /plan for: ship $(touch should-not-exist) && echo 'retry-marker' | cat > d trailing; arg | with metachars"),
@@ -1549,8 +1556,8 @@ fn queue_retry_creates_pending_row_with_verbatim_args_and_preserves_original() {
     assert_eq!(retried.finished_at, None);
 
     let unchanged = store.get_queue_job(id).unwrap().unwrap();
-    assert_eq!(unchanged.status, "done");
-    assert_eq!(unchanged.log_path, Some(log_path.clone()));
+    assert_eq!(unchanged.status, "failed");
+    assert_eq!(unchanged.log_path, Some(log_path.display().to_string()));
     assert_eq!(unchanged.finished_at, original.finished_at);
     assert_eq!(unchanged.retried_from_job_id, None);
     assert!(Path::new(&log_path).exists());
@@ -1647,6 +1654,20 @@ fn queue_retry_refuses_pending_running_and_unknown_ids() {
             .unwrap()
             .retried_from_job_id,
         Some(failed_id)
+    );
+
+    let done_id = env.enqueue(&env.repo_a, &["history"]);
+    let store = env.open_store();
+    store
+        .mark_queue_job_running(done_id, "/tmp/retry-done.log")
+        .unwrap();
+    store.finish_queue_job(done_id, "done", None).unwrap();
+    let refused_done = env.flow(&env.repo_a, &["queue", "retry", &done_id.to_string()]);
+    assert!(!refused_done.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused_done.stderr).contains("cannot be retried (status: done)"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&refused_done.stderr)
     );
 
     let missing = env.flow(&env.repo_a, &["queue", "retry", "99999"]);

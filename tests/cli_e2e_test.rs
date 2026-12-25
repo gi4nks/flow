@@ -299,8 +299,35 @@ max_steps = 10
     assert!(!repo.join("e2e-retry-pwned").exists());
     assert!(!store.list_runs_with_summaries(20).unwrap().is_empty());
 
-    let retry_out = isolated_cmd(dir.path())
+    // Retry requires a terminal failed/interrupted/cancelled job; done is refused.
+    let done_retry = isolated_cmd(dir.path())
         .args(["queue", "retry", &first_id.to_string()])
+        .current_dir(&repo)
+        .output()
+        .expect("done retry");
+    assert!(!done_retry.status.success(), "done job was retried");
+
+    let fail_enqueue = isolated_cmd(dir.path())
+        .args(["enqueue", "--", "history"])
+        .current_dir(&repo)
+        .output()
+        .expect("enqueue failing job");
+    assert!(fail_enqueue.status.success());
+    let failed_id = String::from_utf8_lossy(&fail_enqueue.stdout)
+        .trim()
+        .parse::<i64>()
+        .expect("bare numeric failed job id");
+    let failed_log = dir.path().join(format!("{failed_id}.log"));
+    fs::write(&failed_log, "simulated failure log\n").expect("write failed log");
+    store
+        .mark_queue_job_running(failed_id, &failed_log.display().to_string())
+        .expect("mark failing job running");
+    store
+        .finish_queue_job(failed_id, "failed", Some("simulated failure"))
+        .expect("finish failing job");
+
+    let retry_out = isolated_cmd(dir.path())
+        .args(["queue", "retry", &failed_id.to_string()])
         .current_dir(&repo)
         .output()
         .expect("retry");
@@ -318,12 +345,18 @@ max_steps = 10
     assert!(!retry_stdout.contains("flow v"));
 
     let retried = store.get_queue_job(retry_id).unwrap().expect("retry job");
+    let failed_original = store
+        .get_queue_job(failed_id)
+        .unwrap()
+        .expect("failed original job");
     assert_eq!(retried.status, "pending");
-    assert_eq!(retried.retried_from_job_id, Some(first_id));
-    assert_eq!(retried.repo_path, original.repo_path);
+    assert_eq!(retried.retried_from_job_id, Some(failed_id));
+    assert_eq!(retried.repo_path, failed_original.repo_path);
+    assert_eq!(retried.args_json, failed_original.args_json);
+    assert_eq!(failed_original.status, "failed");
     assert_eq!(
-        serde_json::from_str::<Vec<String>>(&retried.args_json).unwrap(),
-        raw_args
+        failed_original.log_path,
+        Some(failed_log.display().to_string())
     );
     let unchanged = store.get_queue_job(first_id).unwrap().unwrap();
     assert_eq!(unchanged.status, "done");
@@ -338,9 +371,9 @@ max_steps = 10
     );
     assert_eq!(queue_json["schema_version"], 1);
     let jobs = queue_json["jobs"].as_array().unwrap();
-    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs.len(), 3);
     let retried_json = jobs.iter().find(|j| j["id"] == retry_id).unwrap();
-    assert_eq!(retried_json["retried_from_job_id"], first_id);
+    assert_eq!(retried_json["retried_from_job_id"], failed_id);
     assert_eq!(retried_json["status"], "pending");
     for key in [
         "id",

@@ -168,7 +168,7 @@ pub fn retry_in_store(store: &RunStore, id: i64) -> Result<i64, FlowError> {
     let job = store
         .get_queue_job(id)?
         .ok_or_else(|| FlowError::Usage(format!("queue job {id} not found")))?;
-    if matches!(job.status.as_str(), "pending" | "running") {
+    if !matches!(job.status.as_str(), "failed" | "interrupted" | "cancelled") {
         return Err(FlowError::Usage(format!(
             "queue job {id} cannot be retried (status: {})",
             job.status
@@ -403,8 +403,13 @@ pub fn run_queue_with_exe_options(
             break;
         };
 
-        let ok = execute_job(store, &logs_dir, exe, &job, quiet, job_timeout_secs)?;
-        if !ok && stop_on_fail {
+        let _ok = execute_job(store, &logs_dir, exe, &job, quiet, job_timeout_secs)?;
+        // An explicit stop/cancel is not a failure and must not trip --stop-on-fail.
+        if stop_on_fail
+            && store
+                .get_queue_job(job.id)?
+                .is_some_and(|j| j.status == "failed")
+        {
             failed_repos.insert(job.repo_path);
         }
         poll_interval = WATCH_POLL_INITIAL;

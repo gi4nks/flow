@@ -176,26 +176,33 @@ fn spawn_cancellation_handler(
             ) else {
                 return;
             };
-            tokio::select! {
-                _ = sigint.recv() => {}
-                _ = sigterm.recv() => {}
+            let exit_code = tokio::select! {
+                _ = sigint.recv() => 130,  // 128 + SIGINT(2)
+                _ = sigterm.recv() => 143, // 128 + SIGTERM(15)
+            };
+            flag.store(true, Ordering::SeqCst);
+            if let Some(id) = run_id.as_deref() {
+                let _ = store.update_run_status(id, "cancelled");
             }
+            if let Some(job_id) = job_id {
+                let _ = store.finish_queue_job(job_id, "cancelled", None);
+            }
+            std::process::exit(exit_code);
         }
         #[cfg(not(unix))]
         {
             if tokio::signal::ctrl_c().await.is_err() {
                 return;
             }
+            flag.store(true, Ordering::SeqCst);
+            if let Some(id) = run_id.as_deref() {
+                let _ = store.update_run_status(id, "cancelled");
+            }
+            if let Some(job_id) = job_id {
+                let _ = store.finish_queue_job(job_id, "cancelled", None);
+            }
+            std::process::exit(130);
         }
-
-        flag.store(true, Ordering::SeqCst);
-        if let Some(id) = run_id.as_deref() {
-            let _ = store.update_run_status(id, "cancelled");
-        }
-        if let Some(job_id) = job_id {
-            let _ = store.finish_queue_job(job_id, "cancelled", None);
-        }
-        std::process::exit(143);
     }))
 }
 
