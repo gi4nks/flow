@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -481,8 +481,8 @@ pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Read chunks from `reader` immediately flushing raw bytes to `parent` and
-/// ANSI-stripped bytes to the mutex-serialized `log`.
+/// Read chunks from `reader` immediately flushing raw bytes (including ANSI
+/// escape sequences) to both `parent` and the mutex-serialized `log`.
 pub fn tee_stream<R: Read, P: Write, L: Write>(
     mut reader: R,
     parent: &mut P,
@@ -506,7 +506,7 @@ pub fn tee_stream<R: Read, P: Write, L: Write>(
         let mut log = log
             .lock()
             .map_err(|_| FlowError::Io(io::Error::other("mutex poisoned")))?;
-        log.write_all(&strip_ansi(chunk)).map_err(FlowError::Io)?;
+        log.write_all(chunk).map_err(FlowError::Io)?;
         log.flush().map_err(FlowError::Io)?;
     }
     Ok(())
@@ -740,7 +740,10 @@ pub fn execute_job(
         }
     }
 
-    if !quiet && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+    let color_forced_off = ["CLICOLOR_FORCE", "FORCE_COLOR"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| v == "0"));
+    if std::env::var_os("NO_COLOR").is_none() && !color_forced_off {
         cmd.env("CLICOLOR_FORCE", "1");
     }
 
