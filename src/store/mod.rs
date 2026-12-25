@@ -3,7 +3,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -188,6 +188,18 @@ impl RunStore {
                 })?;
             }
             if current_version < 4 {
+                let mut stmt = conn.prepare("PRAGMA table_info(queue)").map_err(map_sql)?;
+                let columns = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(map_sql)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(map_sql)?;
+                for col in ["pid", "pgid"] {
+                    if !columns.iter().any(|c| c == col) {
+                        conn.execute(&format!("ALTER TABLE queue ADD COLUMN {col} INTEGER"), [])
+                            .map_err(map_sql)?;
+                    }
+                }
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_queue_status_repo_id ON queue(status, repo_path, id)",
                     [],
@@ -927,6 +939,123 @@ impl RunStore {
         )
         .map_err(map_sql)?;
         Ok(())
+    }
+
+    pub fn set_queue_job_process(&self, id: i64, pid: i32, pgid: i32) -> Result<(), FlowError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE queue SET pid = ?1, pgid = ?2 WHERE id = ?3",
+            params![pid, pgid, id],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn get_queue_job_process(&self, id: i64) -> Result<Option<(i32, i32)>, FlowError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT pid, pgid FROM queue WHERE id = ?1")
+            .map_err(map_sql)?;
+        let mut rows = stmt.query(params![id]).map_err(map_sql)?;
+        if let Some(row) = rows.next().map_err(map_sql)? {
+            let pid: Option<i32> = row.get(0).map_err(map_sql)?;
+            let pgid: Option<i32> = row.get(1).map_err(map_sql)?;
+            Ok(pid.zip(pgid))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn is_queue_job_cancelled(&self, id: i64) -> Result<bool, FlowError> {
+        let conn = self.lock_conn()?;
+        let cancelled: i64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0)
+                 FROM queue WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .map_err(map_sql)?;
+        Ok(cancelled != 0)
+    }
+
+    pub fn finish_queue_job_if_running(
+        &self,
+        id: i64,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<bool, FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE queue SET status = ?1, finished_at = ?2, last_error = ?3
+                 WHERE id = ?4 AND status = 'running'",
+                params![status, now, last_error, id],
+            )
+            .map_err(map_sql)?;
+        Ok(changed > 0)
+    }
+
+    pub fn update_run_status_if_running(
+        &self,
+        run_id: &str,
+        status: &str,
+    ) -> Result<bool, FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE runs SET status = ?1, updated_at = ?2
+                 WHERE id = ?3 AND status = 'running'",
+                params![status, now, run_id],
+            )
+            .map_err(map_sql)?;
+        Ok(changed > 0)
+    }
+
+    pub fn record_queue_job_stale_error(&self, id: i64, err: &str) -> Result<(), FlowError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE queue SET last_error = ?1 WHERE id = ?2 AND status = 'running'",
+            params![err, id],
+        )
+        .map_err(map_sql)?;
+        Ok(())
+    }
+
+    pub fn cancel_running_execution(&self, id: i64) -> Result<bool, FlowError> {
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction().map_err(map_sql)?;
+        let run_id: Option<String> = tx
+            .query_row(
+                "SELECT run_id FROM queue WHERE id = ?1 AND status = 'running'",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_sql)?;
+        let changed = tx
+            .execute(
+                "UPDATE queue SET status = 'cancelled', finished_at = ?1
+                 WHERE id = ?2 AND status = 'running'",
+                params![now, id],
+            )
+            .map_err(map_sql)?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        if let Some(run_id) = run_id {
+            tx.execute(
+                "UPDATE runs SET status = 'cancelled', updated_at = ?1
+                 WHERE id = ?2 AND status = 'running'",
+                params![now, run_id],
+            )
+            .map_err(map_sql)?;
+        }
+        tx.commit().map_err(map_sql)?;
+        Ok(true)
     }
 
     pub fn mark_running_queue_interrupted(&self) -> Result<usize, FlowError> {

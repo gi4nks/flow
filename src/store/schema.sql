@@ -79,6 +79,8 @@ CREATE TABLE IF NOT EXISTS queue (
     started_at TEXT,
     finished_at TEXT,
     last_error TEXT,
+    pid INTEGER,
+    pgid INTEGER,
     FOREIGN KEY(run_id) REFERENCES runs(id)
 );
 
