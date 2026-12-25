@@ -1,0 +1,34 @@
+# Spec: Make `prompts/plan.md` carry three focused prompt improvements — a conditional CONTEXT.md/ADR sync task, long-file chunk reading guidance, and single-backslash Verify shell regex guidance — with a minimal regression test so the rules cannot silently disappear.
+
+- **Date**: 2026-12-25 22:22:46 +0000
+- **Branch**: flow/apply-exactly-three-focused-impr-20261225
+- **Status**: Completed (1/1 tasks)
+
+## Goal
+
+Make `prompts/plan.md` carry three focused prompt improvements — a conditional CONTEXT.md/ADR sync task, long-file chunk reading guidance, and single-backslash Verify shell regex guidance — with a minimal regression test so the rules cannot silently disappear.
+
+## Non-Negotiable Constraints
+
+- Modify ONLY `prompts/plan.md` and (optionally) `src/prompts.rs`; do NOT touch `prompts/step.md`, `prompts/complete.md`, or any application logic.
+- Preserve the existing `prompts/plan.md` structure (`## Goal`, `## Non-Negotiable Constraints`, `## Micro-Tasks`, `Stop once PLAN.md is written`, `Requirement: $@`) and all existing rules intact; integrate additions cleanly without bloating the prompt.
+- Use surgical `edit` changes, not whole-file rewrites.
+- Keep `flow` stack-agnostic, zero-bloat, and deterministic; documentation and comments in English.
+- CONTEXT.md is capped at 100 lines / 2000 tokens (`.flow.toml [context]`), so the context-sync rule must say replace-don't-append and keep under budget.
+- Leave whole-repo lint/format/full-suite checks (`make check`) to `flow complete` (`[verify] gate = "make check"`), and note `flow complete` runs `make install` to embed the updated prompt.
+
+## Tasks
+
+- [x] **T1**: Add the three rules to `prompts/plan.md` via surgical edits and add one minimal `#[cfg(test)]` assertion in `src/prompts.rs` that `EMBEDDED_PLAN` contains all three rules. (1) In the `## Micro-Tasks` bullet, after the "do NOT add a separate final verification-only task" clause (or as a tightly coupled sentence in line 11), add: "If (and only if) the requirement introduces or changes a domain invariant, persistent schema, public CLI/API contract, module boundary, or major dependency — or invalidates an existing ADR — append ONE final context-sync task updating CONTEXT.md (replace-don't-append, keep under budget) and creating/updating/superseding the relevant ADR under docs/adr/ with Verify: `flow context check`. Skip it for bugfixes, tests, UI tweaks, and internal refactors. This documentation task is the one allowed exception to the 'do NOT add a separate final verification-only task' rule (it is a docs task, not a verification-only task)." (2) Add the reading guidance near line 1: "When reading files over 400 lines, request chunks of at least 400 lines (avoid 100-line micro-slices) so planning does not exhaust turns re-reading the same file." (3) Add the regex guidance near line 7 or the Verify guidance: "In single-quoted shell regexes inside Verify: (e.g. grep -E '...'), use single backslashes (\., \?), never doubled \\." | Files: `prompts/plan.md`, `src/prompts.rs` | Verify: `cargo test prompts::tests`
+
+## Execution Log
+
+# Progress Log
+
+## Goal
+Apply exactly three focused improvements to `prompts/plan.md` in pi-flow (/srv/data/Projects/github/gi4nks/pi-flow). Do NOT modify `prompts/step.md`, `prompts/complete.md`, or any application logic beyond a small regression test if appropriate. Context: `CONTEXT.md` and `docs/adr/` are never updated by normal flow runs because none of the prompts mention them. The rule belongs in plan.md (not step.md) so the planner decides once per run whether documentation sync is architecturally relevant, avoiding per-step token waste. Add to `prompts/plan.md`: 1. Conditional context/ADR sync rule (the primary fix): "If (and only if) the requirement introduces or changes a domain invariant, persistent schema, public CLI/API contract, module boundary, or major dependency — or invalidates an existing ADR — append ONE final context-sync task updating CONTEXT.md (replace-don't-append, keep under budget) and creating/updating/superseding the relevant ADR under docs/adr/ with Verify: `flow context check`. Skip it for bugfixes, tests, UI tweaks, and internal refactors." Make clear this documentation task is the one allowed exception to the existing "do NOT add a separate final verification-only task" rule (it is a docs task, not a verification-only task). 2. Long-file reading guidance: "When reading files over 400 lines, request chunks of at least 400 lines (avoid 100-line micro-slices) so planning does not exhaust turns re-reading the same file." 3. No double-escaping in Verify shell regexes: "In single-quoted shell regexes inside Verify: (e.g. grep -E '...'), use single backslashes (\., \?), never doubled \\." Keep the existing plan.md structure (`## Goal`, `## Non-Negotiable Constraints`, `## Micro-Tasks`, `Stop once PLAN.md is written`, `Requirement: $@`) and all existing rules intact; integrate the three additions cleanly without bloating the prompt. Optionally add a small deterministic Rust test (in `src/prompts.rs` or `tests/`) asserting `EMBEDDED_PLAN` contains the three rules so they cannot silently disappear; keep it minimal. Verify with `make check` (cargo fmt --check, clippy -D warnings, cargo test). `flow complete` will run `make install` to embed the updated prompt into the host `flow` binary.
+
+Next task: done
+
+## T1 — Add the three rules to `prompts/plan.md` via surgical edits and add one minimal `#[cfg(test)]` assertion in `src/prompts.rs` that `EMBEDDED_PLAN` contains all three rules. (1) In the `## Micro-Tasks` bullet, after the "do NOT add a separate final verification-only task" clause (or as a tightly coupled sentence in line 11), add: "If (and only if) the requirement introduces or changes a domain invariant, persistent schema, public CLI/API contract, module boundary, or major dependency — or invalidates an existing ADR — append ONE final context-sync task updating CONTEXT.md (replace-don't-append, keep under budget) and creating/updating/superseding the relevant ADR under docs/adr/ with Verify: `flow context check`. Skip it for bugfixes, tests, UI tweaks, and internal refactors. This documentation task is the one allowed exception to the 'do NOT add a separate final verification-only task' rule (it is a docs task, not a verification-only task)." (2) Add the reading guidance near line 1: "When reading files over 400 lines, request chunks of at least 400 lines (avoid 100-line micro-slices) so planning does not exhaust turns re-reading the same file." (3) Add the regex guidance near line 7 or the Verify guidance: "In single-quoted shell regexes inside Verify: (e.g. grep -E '...'), use single backslashes (\., \?), never doubled \\." [2026-12-25 22:22:39]
+- **Verify**: `cargo test prompts::tests` passed (auto-verified by `flow`).
