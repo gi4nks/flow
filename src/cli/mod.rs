@@ -189,10 +189,10 @@ fn spawn_cancellation_handler(
 
         flag.store(true, Ordering::SeqCst);
         if let Some(id) = run_id.as_deref() {
-            let _ = store.update_run_status_if_running(id, "cancelled");
+            let _ = store.update_run_status(id, "cancelled");
         }
         if let Some(job_id) = job_id {
-            let _ = store.finish_queue_job_if_running(job_id, "cancelled", None);
+            let _ = store.finish_queue_job(job_id, "cancelled", None);
         }
         std::process::exit(143);
     }))

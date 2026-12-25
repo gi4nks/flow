@@ -260,7 +260,8 @@ impl RunStore {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
         conn.execute(
-            "UPDATE runs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE runs SET status = ?1, updated_at = ?2
+             WHERE id = ?3 AND status = 'running'",
             params![status, now, run_id],
         )
         .map_err(|e| FlowError::Runner(format!("sqlite update run: {e}")))?;
@@ -934,7 +935,8 @@ impl RunStore {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn()?;
         conn.execute(
-            "UPDATE queue SET status = ?1, finished_at = ?2, last_error = ?3 WHERE id = ?4",
+            "UPDATE queue SET status = ?1, finished_at = ?2, last_error = ?3
+             WHERE id = ?4 AND status = 'running'",
             params![status, now, last_error, id],
         )
         .map_err(map_sql)?;
@@ -977,41 +979,6 @@ impl RunStore {
             )
             .map_err(map_sql)?;
         Ok(cancelled != 0)
-    }
-
-    pub fn finish_queue_job_if_running(
-        &self,
-        id: i64,
-        status: &str,
-        last_error: Option<&str>,
-    ) -> Result<bool, FlowError> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn()?;
-        let changed = conn
-            .execute(
-                "UPDATE queue SET status = ?1, finished_at = ?2, last_error = ?3
-                 WHERE id = ?4 AND status = 'running'",
-                params![status, now, last_error, id],
-            )
-            .map_err(map_sql)?;
-        Ok(changed > 0)
-    }
-
-    pub fn update_run_status_if_running(
-        &self,
-        run_id: &str,
-        status: &str,
-    ) -> Result<bool, FlowError> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn()?;
-        let changed = conn
-            .execute(
-                "UPDATE runs SET status = ?1, updated_at = ?2
-                 WHERE id = ?3 AND status = 'running'",
-                params![status, now, run_id],
-            )
-            .map_err(map_sql)?;
-        Ok(changed > 0)
     }
 
     pub fn record_queue_job_stale_error(&self, id: i64, err: &str) -> Result<(), FlowError> {

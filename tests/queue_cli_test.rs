@@ -666,11 +666,8 @@ fn execute_job_rejects_stale_snapshot_when_job_was_cancelled() {
     assert!(!ok);
 
     let job = store.get_queue_job(id).unwrap().unwrap();
-    assert_eq!(job.status, "failed");
-    assert_eq!(
-        job.last_error.as_deref(),
-        Some("job is no longer pending (cancelled?)")
-    );
+    assert_eq!(job.status, "cancelled");
+    assert_eq!(job.last_error, None);
 }
 
 #[test]
@@ -1243,4 +1240,217 @@ fn queue_list_orders_active_jobs_first_with_global_summary() {
     assert!(
         plain.contains("Summary: pending=2 running=0 failed=1 interrupted=0 done=1 cancelled=0")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn execute_job_persists_child_pid_pgid_and_keeps_cancelled_status() {
+    use std::time::{Duration, Instant};
+
+    use flow::cli::queue::execute_job;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let id = env.enqueue(&env.repo_a, &["-c", "sleep 30"]);
+    let store = env.open_store();
+    let snapshot = store.get_queue_job(id).unwrap().unwrap();
+    let logs_dir = env.state_dir.join("queue-logs");
+    fs::create_dir_all(&logs_dir).unwrap();
+
+    let worker_store = store.clone();
+    let worker = std::thread::spawn(move || {
+        execute_job(
+            &worker_store,
+            &logs_dir,
+            Path::new("/bin/sh"),
+            &snapshot,
+            true,
+            0,
+        )
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some((pid, pgid)) = store.get_queue_job_process(id).unwrap() {
+            assert!(pid > 0);
+            assert_eq!(pid, pgid);
+            break;
+        }
+        assert!(Instant::now() < deadline, "child pid/pgid not persisted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(store.cancel_running_execution(id).unwrap());
+    assert!(!worker.join().unwrap().unwrap());
+    let job = store.get_queue_job(id).unwrap().unwrap();
+    assert_eq!(job.status, "cancelled");
+    assert_eq!(job.last_error, None);
+}
+
+#[cfg(unix)]
+fn spawn_detached_sh(script: &str) -> std::process::Child {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(script)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn().expect("spawn detached sh")
+}
+
+#[cfg(unix)]
+fn setup_stop_env(env: &TestEnv) -> (i64, flow::store::RunRecord) {
+    let store = env.open_store();
+    let id = env.enqueue(&env.repo_a, &["history"]);
+    assert!(store.mark_queue_job_running(id, "/tmp/stop.log").unwrap());
+    let run = store
+        .create_run(
+            "repo-a",
+            &env.repo_a.display().to_string(),
+            None,
+            "full",
+            "running",
+        )
+        .unwrap();
+    store.link_queue_job_run(id, &run.id).unwrap();
+    (id, run)
+}
+
+#[cfg(unix)]
+#[test]
+fn flow_queue_stop_gracefully_cancels_running_job_and_linked_run() {
+    let env = TestEnv::new();
+    let (id, run) = setup_stop_env(&env);
+    let store = env.open_store();
+    let marker = env.state_dir.join("term-received");
+    let script = format!(
+        "trap 'echo stopped > \"{}\"; exit 0' TERM; sleep 30 & wait $!",
+        marker.display()
+    );
+    let mut child = spawn_detached_sh(&script);
+    let pid = child.id() as i32;
+    store.set_queue_job_process(id, pid, pid).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    let stop = env.flow(&env.repo_a, &["queue", "stop", &id.to_string()]);
+    assert!(
+        stop.status.success(),
+        "queue stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    assert!(
+        child.wait().unwrap().success(),
+        "child did not exit cleanly"
+    );
+    assert!(marker.exists(), "SIGTERM trap did not run");
+    assert_eq!(
+        store.get_queue_job(id).unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(store.get_run(&run.id).unwrap().unwrap().status, "cancelled");
+}
+
+#[cfg(unix)]
+#[test]
+fn flow_queue_stop_escalates_to_sigkill_and_reconciles_orphan() {
+    use std::time::Duration;
+
+    let env = TestEnv::new();
+    let (id, run) = setup_stop_env(&env);
+    let store = env.open_store();
+    let mut child = spawn_detached_sh("trap '' TERM; sleep 30 & wait $!");
+    let pid = child.id() as i32;
+    store.set_queue_job_process(id, pid, pid).unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+
+    let stop = env.flow(&env.repo_a, &["queue", "stop", &id.to_string()]);
+    assert!(
+        stop.status.success(),
+        "queue stop failed: {}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "SIGTERM-ignoring child survived stop");
+    assert_eq!(
+        store.get_queue_job(id).unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(store.get_run(&run.id).unwrap().unwrap().status, "cancelled");
+}
+
+#[cfg(unix)]
+#[test]
+fn watch_sigint_finishes_inflight_job_and_leaves_next_pending() {
+    use std::time::{Duration, Instant};
+
+    use flow::cli::queue::{
+        install_sigint_handler, reset_shutdown_flag, run_queue_with_exe_options,
+    };
+
+    struct SigintGuard;
+    impl Drop for SigintGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+            }
+            reset_shutdown_flag();
+        }
+    }
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let _guard = SigintGuard;
+    reset_shutdown_flag();
+    install_sigint_handler();
+
+    let env = TestEnv::new();
+    let marker = env.state_dir.join("inflight-finished");
+    let script = format!("sleep 1; echo done > '{}'", marker.display());
+    let id1 = env.enqueue(&env.repo_a, &["-c", &script]);
+    let id2 = env.enqueue(&env.repo_a, &["-c", "echo should-not-run"]);
+    let store = env.open_store();
+
+    let signaler_store = store.clone();
+    let signaler = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if signaler_store
+                .get_queue_job(id1)
+                .unwrap()
+                .map(|j| j.status == "running")
+                .unwrap_or(false)
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "first job never entered running");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+    });
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        true,
+        false,
+        true,
+        0,
+    )
+    .unwrap();
+    signaler.join().unwrap();
+
+    let j1 = store.get_queue_job(id1).unwrap().unwrap();
+    assert_eq!(j1.status, "done", "last_error={:?}", j1.last_error);
+    assert!(marker.exists(), "in-flight job was killed by SIGINT");
+    assert_eq!(store.get_queue_job(id2).unwrap().unwrap().status, "pending");
 }

@@ -590,7 +590,13 @@ fn store_queue_status_counts_and_active_first_ordering() {
         ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
     ];
 
+    assert!(store
+        .mark_queue_job_running(id1, "/tmp/queue/1.log")
+        .expect("run 1"));
     store.finish_queue_job(id1, "done", None).expect("finish 1");
+    assert!(store
+        .mark_queue_job_running(id3, "/tmp/queue/3.log")
+        .expect("run 3"));
     store
         .finish_queue_job(id3, "failed", Some("exit code 1"))
         .expect("finish 3");
@@ -605,6 +611,9 @@ fn store_queue_status_counts_and_active_first_ordering() {
         .mark_queue_job_running(id6, "/tmp/queue/6.log")
         .expect("run 6"));
     assert!(store.cancel_queue_job(id7).expect("cancel 7"));
+    assert!(store
+        .mark_queue_job_running(id8, "/tmp/queue/8.log")
+        .expect("run 8"));
     store.finish_queue_job(id8, "done", None).expect("finish 8");
 
     // Counts cover the whole queue, independent of listing limits, and omit zero-count statuses.
@@ -644,4 +653,102 @@ fn store_queue_status_counts_and_active_first_ordering() {
     let page = store.list_queue_jobs_filtered(None, 3).expect("page");
     let page_ids: Vec<i64> = page.iter().map(|j| j.id).collect();
     assert_eq!(page_ids, vec![id4, id2, id6]);
+}
+
+#[test]
+fn store_status_guards_do_not_overwrite_cancelled_run_or_queue() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("guards.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let run = store
+        .create_run("app", "/repo/a", None, "full", "running")
+        .expect("create run");
+    store
+        .update_run_status(&run.id, "cancelled")
+        .expect("cancel run");
+    store
+        .update_run_status(&run.id, "completed")
+        .expect("attempt overwrite");
+    assert_eq!(
+        store.get_run(&run.id).expect("get").unwrap().status,
+        "cancelled"
+    );
+
+    let id = store
+        .enqueue_job("/repo/a", r#"["history"]"#)
+        .expect("enqueue");
+    assert!(store
+        .mark_queue_job_running(id, "/tmp/guards.log")
+        .expect("mark running"));
+    store
+        .finish_queue_job(id, "cancelled", None)
+        .expect("cancel queue");
+    let before = store.get_queue_job(id).expect("get").unwrap();
+    store
+        .finish_queue_job(id, "done", Some("late worker"))
+        .expect("attempt overwrite");
+    let after = store.get_queue_job(id).expect("get").unwrap();
+    assert_eq!(after.status, "cancelled");
+    assert_eq!(after.finished_at, before.finished_at);
+    assert_eq!(after.last_error, None);
+    store
+        .record_queue_job_stale_error(id, "stale snapshot")
+        .expect("stale error");
+    assert_eq!(
+        store.get_queue_job(id).expect("get").unwrap().last_error,
+        None
+    );
+}
+
+#[test]
+fn store_queue_job_process_persists_pid_and_pgid() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("process.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let id = store
+        .enqueue_job("/repo/a", r#"["history"]"#)
+        .expect("enqueue");
+    assert_eq!(store.get_queue_job_process(id).expect("none"), None);
+
+    store
+        .set_queue_job_process(id, 4321, 4321)
+        .expect("set process");
+    assert_eq!(
+        store.get_queue_job_process(id).expect("get"),
+        Some((4321, 4321))
+    );
+    assert_eq!(store.get_queue_job_process(999).expect("missing"), None);
+}
+
+#[test]
+fn store_cancel_running_execution_reconciles_linked_run() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("reconcile.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let id = store
+        .enqueue_job("/repo/a", r#"["history"]"#)
+        .expect("enqueue");
+    assert!(store
+        .mark_queue_job_running(id, "/tmp/reconcile.log")
+        .expect("mark running"));
+    let run = store
+        .create_run("a", "/repo/a", None, "full", "running")
+        .expect("create run");
+    store.link_queue_job_run(id, &run.id).expect("link run");
+
+    assert!(store
+        .cancel_running_execution(id)
+        .expect("cancel execution"));
+    assert_eq!(
+        store.get_queue_job(id).expect("get").unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        store.get_run(&run.id).expect("get").unwrap().status,
+        "cancelled"
+    );
+    assert!(!store.cancel_running_execution(id).expect("cancel again"));
 }

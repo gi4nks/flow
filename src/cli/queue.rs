@@ -644,6 +644,18 @@ pub fn execute_job(
     quiet: bool,
     job_timeout_secs: u64,
 ) -> Result<bool, FlowError> {
+    let log_path = logs_dir.join(format!("{}.log", job.id));
+    let log_file = File::create(&log_path)?;
+
+    if !store.mark_queue_job_running(job.id, &log_path.display().to_string())? {
+        let err = "job is no longer pending (cancelled?)";
+        store.record_queue_job_stale_error(job.id, err)?;
+        if !quiet {
+            write_stdout_line(&format!("[queue #{}] failed: {err}", job.id))?;
+        }
+        return Ok(false);
+    }
+
     let args: Vec<String> = match serde_json::from_str(&job.args_json) {
         Ok(a) => a,
         Err(e) => {
@@ -655,18 +667,6 @@ pub fn execute_job(
             return Ok(false);
         }
     };
-
-    let log_path = logs_dir.join(format!("{}.log", job.id));
-    let log_file = File::create(&log_path)?;
-
-    if !store.mark_queue_job_running(job.id, &log_path.display().to_string())? {
-        let err = "job is no longer pending (cancelled?)";
-        store.finish_queue_job(job.id, "failed", Some(err))?;
-        if !quiet {
-            write_stdout_line(&format!("[queue #{}] failed: {err}", job.id))?;
-        }
-        return Ok(false);
-    }
 
     if !quiet {
         write_stdout_line(&color::dim(&format!(
@@ -1331,9 +1331,7 @@ mod tests {
                 std::thread::sleep(POLL_STEP);
             }
 
-            assert!(store
-                .finish_queue_job_if_running(id, "cancelled", None)
-                .unwrap());
+            store.finish_queue_job(id, "cancelled", None).unwrap();
             assert!(!worker.join().unwrap().unwrap());
             let job = store.get_queue_job(id).unwrap().unwrap();
             assert_eq!(job.status, "cancelled");
