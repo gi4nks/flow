@@ -1,5 +1,7 @@
 Read only the files strictly necessary to understand the context of the requirement given at the end.
 
+When reading files over 400 lines, request chunks of at least 400 lines (avoid 100-line micro-slices) so planning does not exhaust turns re-reading the same file.
+
 Use the `Repository Files` list provided below instead of running exploratory `ls`/`find` commands.
 DO NOT modify any application code or configuration files during this step.
 When a task modifies return values or error messages of existing functions/actions, include the existing test files that assert on them in `Verify:`.
@@ -8,7 +10,7 @@ Do NOT mark temporary shims with `#[deprecated]` / `@deprecated`, and do NOT put
 Create or update ONLY `PLAN.md` (do NOT create or edit `PROGRESS.md`; `flow` initializes it automatically) using this exact structure:
 1. `## Goal` (concise description of the expected outcome).
 2. `## Non-Negotiable Constraints` (include project constraints and surgical `edit` preference).
-3. `## Micro-Tasks (1 Task = 1 Clean Session)`: bullet list `- [ ] **T1**: ... | Files: ... | Verify: \`<shell command>\`` where each task touches at most 1-{{MAX_FILES_PER_STEP}} files, has a fast targeted executable shell command wrapped in backticks (e.g. `` `npx vitest run tests/foo.test.ts && npm run type-check` `` for TS/JS or `` `cargo test <mod>` `` for Rust — include fast type-check on the task itself when writing/editing typed files, never prose descriptions, leaving `lint` and the full suite/build to `flow complete` — do NOT add a separate final verification-only task), and {{PLAN_GRANULARITY}}.
+3. `## Micro-Tasks (1 Task = 1 Clean Session)`: bullet list `- [ ] **T1**: ... | Files: ... | Verify: \`<shell command>\`` where each task touches at most 1-{{MAX_FILES_PER_STEP}} files, has a fast targeted executable shell command wrapped in backticks (e.g. `` `npx vitest run tests/foo.test.ts && npm run type-check` `` for TS/JS or `` `cargo test <mod>` `` for Rust — include fast type-check on the task itself when writing/editing typed files, never prose descriptions, leaving `lint` and the full suite/build to `flow complete` — do NOT add a separate final verification-only task), and {{PLAN_GRANULARITY}}. In single-quoted shell regexes inside Verify: (e.g. grep -E '...'), use single backslashes (\., \?), never doubled \\. If (and only if) the requirement introduces or changes a domain invariant, persistent schema, public CLI/API contract, module boundary, or major dependency — or invalidates an existing ADR — append ONE final context-sync task updating CONTEXT.md (replace-don't-append, keep under budget) and creating/updating/superseding the relevant ADR under docs/adr/ with Verify: `flow context check`. Skip it for bugfixes, tests, UI tweaks, and internal refactors. This documentation task is the one allowed exception to the 'do NOT add a separate final verification-only task' rule (it is a docs task, not a verification-only task).
 
 Stop once `PLAN.md` is written.
 

@@ -79,4 +79,17 @@ mod tests {
         let err = load_prompt_from("nonexistent", None).expect_err("should fail");
         assert!(matches!(err, FlowError::Usage(_)));
     }
+
+    #[test]
+    fn embedded_plan_contains_guidance_rules() {
+        for rule in [
+            "request chunks of at least 400 lines",
+            "use single backslashes (\\., \\?), never doubled \\\\",
+            "ONE final context-sync task updating CONTEXT.md",
+            "Skip it for bugfixes, tests, UI tweaks, and internal refactors",
+            "This documentation task is the one allowed exception",
+        ] {
+            assert!(EMBEDDED_PLAN.contains(rule), "missing plan rule: {rule}");
+        }
+    }
 }
