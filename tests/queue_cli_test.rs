@@ -537,7 +537,7 @@ fn queue_run_prints_status_lines_and_mirrors_dry_run_stdout() {
 }
 
 #[test]
-fn queue_run_clicolor_force_preserves_ansi_in_parent_and_clean_log() {
+fn queue_run_clicolor_force_preserves_ansi_in_parent_and_log() {
     let env = TestEnv::new();
     fs::write(env.repo_a.join("PLAN.md"), "- [ ] task-color\n").unwrap();
 
@@ -571,10 +571,13 @@ fn queue_run_clicolor_force_preserves_ansi_in_parent_and_clean_log() {
     )
     .unwrap();
     assert!(
-        stdout_log.contains("Next:   [ ] task-color"),
+        stdout_log.contains("Next:") && stdout_log.contains("task-color"),
         "unexpected stdout log: {stdout_log}"
     );
-    assert!(!stdout_log.contains('\x1b'));
+    assert!(
+        stdout_log.contains("\x1b[1;35mNext:\x1b[0m"),
+        "missing ANSI in stdout log: {stdout_log}"
+    );
 
     let stderr_log = fs::read_to_string(
         store
@@ -587,7 +590,50 @@ fn queue_run_clicolor_force_preserves_ansi_in_parent_and_clean_log() {
     .unwrap();
     assert!(stderr_log.contains("warn: "));
     assert!(stderr_log.contains("CONTEXT.md"));
-    assert!(!stderr_log.contains('\x1b'));
+    assert!(
+        stderr_log.contains("\x1b[33mwarn: "),
+        "missing ANSI in stderr log: {stderr_log}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_run_preserves_raw_ansi_in_log_without_tty_and_honors_no_color() {
+    let env = TestEnv::new();
+
+    let colored_id = env.enqueue(&env.repo_a, &["context", "check"]);
+    let colored_out = env.flow(&env.repo_a, &["queue", "run"]);
+    assert!(
+        colored_out.status.success(),
+        "queue run failed: {}",
+        String::from_utf8_lossy(&colored_out.stderr)
+    );
+    let colored_job = env.open_store().get_queue_job(colored_id).unwrap().unwrap();
+    assert_eq!(colored_job.status, "done");
+    let colored_log = fs::read_to_string(colored_job.log_path.unwrap()).unwrap();
+    assert!(
+        colored_log.contains("\x1b[33mwarn: "),
+        "expected ANSI in child log without a TTY: {colored_log:?}"
+    );
+
+    let plain_id = env.enqueue(&env.repo_a, &["context", "check"]);
+    let plain_out = env.flow_with_env(&env.repo_a, &["queue", "run"], &[("NO_COLOR", "1")]);
+    assert!(
+        plain_out.status.success(),
+        "queue run with NO_COLOR failed: {}",
+        String::from_utf8_lossy(&plain_out.stderr)
+    );
+    let plain_job = env.open_store().get_queue_job(plain_id).unwrap().unwrap();
+    assert_eq!(plain_job.status, "done");
+    let plain_log = fs::read_to_string(plain_job.log_path.unwrap()).unwrap();
+    assert!(
+        plain_log.contains("warn: "),
+        "expected warn text in NO_COLOR log: {plain_log:?}"
+    );
+    assert!(
+        !plain_log.contains('\x1b'),
+        "NO_COLOR leaked ANSI into child log: {plain_log:?}"
+    );
 }
 
 #[test]
@@ -671,11 +717,11 @@ fn execute_job_rejects_stale_snapshot_when_job_was_cancelled() {
 }
 
 #[test]
-fn tee_stream_single_writer_interleaving_keeps_intact_ansi_stripped_lines() {
+fn tee_stream_single_writer_interleaving_keeps_intact_raw_ansi_lines() {
     use std::io::{self, Read};
     use std::sync::{Arc, Barrier, Mutex};
 
-    use flow::cli::queue::{strip_ansi, tee_stream};
+    use flow::cli::queue::tee_stream;
 
     struct LineChunkReader {
         data: Vec<u8>,
@@ -702,8 +748,8 @@ fn tee_stream_single_writer_interleaving_keeps_intact_ansi_stripped_lines() {
     for i in 0..200 {
         stdout_payload.extend_from_slice(format!("\x1b[1;36mstdout-{i:04}\x1b[0m\n").as_bytes());
         stderr_payload.extend_from_slice(format!("\x1b[1;31mstderr-{i:04}\x1b[0m\n").as_bytes());
-        expected.push(format!("stdout-{i:04}"));
-        expected.push(format!("stderr-{i:04}"));
+        expected.push(format!("\x1b[1;36mstdout-{i:04}\x1b[0m"));
+        expected.push(format!("\x1b[1;31mstderr-{i:04}\x1b[0m"));
     }
 
     let log = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -750,19 +796,19 @@ fn tee_stream_single_writer_interleaving_keeps_intact_ansi_stripped_lines() {
     assert_eq!(stderr_thread.join().unwrap(), stderr_payload);
 
     let log_bytes = log.lock().unwrap().clone();
-    assert!(!log_bytes.contains(&0x1b), "ANSI leaked into shared log");
+    assert!(log_bytes.contains(&0x1b), "ANSI missing from shared log");
     let log_text = String::from_utf8(log_bytes).unwrap();
     let mut lines: Vec<&str> = log_text.lines().collect();
     lines.sort_unstable();
     expected.sort();
     let expected_refs: Vec<&str> = expected.iter().map(String::as_str).collect();
     assert_eq!(lines, expected_refs);
-    // Independently confirm every recorded line is exactly strip_ansi of a raw line.
+    // Independently confirm every recorded line is exactly one raw ANSI line.
     let mut raw_lines: Vec<Vec<u8>> = stdout_payload
         .split(|b| *b == b'\n')
         .chain(stderr_payload.split(|b| *b == b'\n'))
         .filter(|line| !line.is_empty())
-        .map(strip_ansi)
+        .map(|line| line.to_vec())
         .collect();
     raw_lines.sort();
     let observed: Vec<Vec<u8>> = lines.iter().map(|l| l.as_bytes().to_vec()).collect();

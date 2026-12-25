@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -481,8 +481,8 @@ pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Read chunks from `reader` immediately flushing raw bytes to `parent` and
-/// ANSI-stripped bytes to the mutex-serialized `log`.
+/// Read chunks from `reader` immediately flushing raw bytes (including ANSI
+/// escape sequences) to both `parent` and the mutex-serialized `log`.
 pub fn tee_stream<R: Read, P: Write, L: Write>(
     mut reader: R,
     parent: &mut P,
@@ -506,7 +506,7 @@ pub fn tee_stream<R: Read, P: Write, L: Write>(
         let mut log = log
             .lock()
             .map_err(|_| FlowError::Io(io::Error::other("mutex poisoned")))?;
-        log.write_all(&strip_ansi(chunk)).map_err(FlowError::Io)?;
+        log.write_all(chunk).map_err(FlowError::Io)?;
         log.flush().map_err(FlowError::Io)?;
     }
     Ok(())
@@ -740,7 +740,10 @@ pub fn execute_job(
         }
     }
 
-    if !quiet && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none() {
+    let color_forced_off = ["CLICOLOR_FORCE", "FORCE_COLOR"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| v == "0"));
+    if std::env::var_os("NO_COLOR").is_none() && !color_forced_off {
         cmd.env("CLICOLOR_FORCE", "1");
     }
 
@@ -1225,7 +1228,7 @@ mod tests {
     }
 
     #[test]
-    fn tee_stream_mirrors_raw_parent_bytes_and_writes_stripped_log_for_stdout_and_stderr() {
+    fn tee_stream_mirrors_raw_parent_bytes_and_preserves_raw_ansi_in_log_for_stdout_and_stderr() {
         let stdout_payload = b"\x1b[1;36mstdout\x1b[0m caf\xc3\xa9\n";
         let stderr_payload = b"\x1b[1;31mstderr\x1b[0m \x1b]0;title\x07oops\n";
 
@@ -1233,13 +1236,13 @@ mod tests {
         let log_out = Arc::new(Mutex::new(Vec::new()));
         tee_stream(&stdout_payload[..], &mut parent_out, &log_out).unwrap();
         assert_eq!(parent_out, stdout_payload);
-        assert_eq!(log_out.lock().unwrap().as_slice(), b"stdout caf\xc3\xa9\n");
+        assert_eq!(log_out.lock().unwrap().as_slice(), stdout_payload);
 
         let mut parent_err = Vec::new();
         let log_err = Arc::new(Mutex::new(Vec::new()));
         tee_stream(&stderr_payload[..], &mut parent_err, &log_err).unwrap();
         assert_eq!(parent_err, stderr_payload);
-        assert_eq!(log_err.lock().unwrap().as_slice(), b"stderr oops\n");
+        assert_eq!(log_err.lock().unwrap().as_slice(), stderr_payload);
     }
 
     /// Yields at most `chunk_size` bytes per read so each write to the shared log
@@ -1273,8 +1276,8 @@ mod tests {
                 .extend_from_slice(format!("\x1b[1;36mstdout-line-{i:04}\x1b[0m\n").as_bytes());
             stderr_payload
                 .extend_from_slice(format!("\x1b[1;31mstderr-line-{i:04}\x1b[0m\n").as_bytes());
-            expected_lines.push(format!("stdout-line-{i:04}"));
-            expected_lines.push(format!("stderr-line-{i:04}"));
+            expected_lines.push(format!("\x1b[1;36mstdout-line-{i:04}\x1b[0m"));
+            expected_lines.push(format!("\x1b[1;31mstderr-line-{i:04}\x1b[0m"));
         }
 
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1314,7 +1317,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn execute_job_strips_ansi_from_tee_log_and_keeps_quiet_file_only_logging() {
+    fn execute_job_preserves_raw_ansi_in_tee_log_and_keeps_quiet_file_only_logging() {
         let script = "printf '\\033[1;32mout\\033[0m\\n'; printf '\\033[1;31merr\\033[0m\\n' >&2";
         let raw_log = "\x1b[1;32mout\x1b[0m\n\x1b[1;31merr\x1b[0m\n";
 
@@ -1351,7 +1354,74 @@ mod tests {
         let log_text = fs::read_to_string(job.log_path.unwrap()).unwrap();
         let mut lines: Vec<&str> = log_text.lines().collect();
         lines.sort_unstable();
-        assert_eq!(lines, vec!["err", "out"]);
+        let mut expected_lines: Vec<&str> = raw_log.lines().collect();
+        expected_lines.sort_unstable();
+        assert_eq!(lines, expected_lines);
+    }
+
+    /// Serializes tests that mutate process-wide color environment variables.
+    #[cfg(unix)]
+    static COLOR_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    struct ColorEnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    #[cfg(unix)]
+    impl ColorEnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            Self(
+                keys.iter()
+                    .map(|&key| (key, std::env::var_os(key)))
+                    .collect(),
+            )
+        }
+
+        fn set(&self, overrides: &[(&str, &str)]) {
+            for &(key, _) in &self.0 {
+                std::env::remove_var(key);
+            }
+            for &(key, value) in overrides {
+                std::env::set_var(key, value);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ColorEnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in &self.0 {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_job_forces_color_without_tty_and_honors_color_disable_env() {
+        let _guard = COLOR_ENV_TEST_LOCK.lock().unwrap();
+        let env_guard = ColorEnvGuard::new(&["NO_COLOR", "CLICOLOR_FORCE", "FORCE_COLOR"]);
+        let script = "printf 'CLICOLOR_FORCE=%s\\n' \"$CLICOLOR_FORCE\"";
+        let cases: &[(&[(&str, &str)], &str)] = &[
+            (&[], "CLICOLOR_FORCE=1\n"),
+            (&[("NO_COLOR", "1")], "CLICOLOR_FORCE=\n"),
+            (&[("CLICOLOR_FORCE", "0")], "CLICOLOR_FORCE=0\n"),
+        ];
+
+        for (overrides, expected) in cases {
+            env_guard.set(overrides);
+            let (dir, store) = open_test_store();
+            let logs_dir = dir.path().join("queue-logs");
+            fs::create_dir_all(&logs_dir).unwrap();
+            let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+            let job = store.get_queue_job(id).unwrap().unwrap();
+            assert!(execute_job(&store, &logs_dir, Path::new("/bin/sh"), &job, true, 0).unwrap());
+            let job = store.get_queue_job(id).unwrap().unwrap();
+            let log = fs::read_to_string(job.log_path.unwrap()).unwrap();
+            assert_eq!(log, *expected, "unexpected child env for {overrides:?}");
+        }
     }
 
     #[cfg(unix)]
