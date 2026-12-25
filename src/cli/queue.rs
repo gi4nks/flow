@@ -183,15 +183,27 @@ pub fn list(
     status: Option<&str>,
     limit: usize,
     verbose: bool,
+    json: bool,
 ) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
-    println!(
-        "{}",
-        color::banner(&format_startup_header("queue", &resolved.project_name))
-    );
+    if !json {
+        println!(
+            "{}",
+            color::banner(&format_startup_header("queue", &resolved.project_name))
+        );
+    }
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
     let jobs = store.list_queue_jobs_filtered(status, limit)?;
+    if json {
+        return super::json_output::print_json(&super::json_output::QueueJsonOutput {
+            schema_version: super::json_output::JSON_SCHEMA_VERSION,
+            jobs: jobs
+                .iter()
+                .map(super::json_output::QueueJobJson::from)
+                .collect(),
+        });
+    }
     let counts = store.queue_status_counts()?;
     if jobs.is_empty() {
         write_stdout_line(&format!(
@@ -221,7 +233,7 @@ pub fn list_filtered(
     limit: usize,
     verbose: bool,
 ) -> Result<(), FlowError> {
-    list(global_path, cwd, status, limit, verbose)
+    list(global_path, cwd, status, limit, verbose, false)
 }
 
 pub fn cancel(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<(), FlowError> {

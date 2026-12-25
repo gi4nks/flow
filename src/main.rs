@@ -152,7 +152,11 @@ pub enum Commands {
     /// Check dependencies, providers, and integrations
     Doctor,
     /// Show recent runs from local SQLite store
-    History,
+    History {
+        /// Print runs as JSON instead of human-readable lines
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a strict read-only analysis of the current project
     Analyze {
         /// Analysis question or focus area
@@ -206,6 +210,9 @@ pub enum Commands {
         /// Show full paths and timestamps
         #[arg(long)]
         verbose: bool,
+        /// Print jobs as JSON (no banner)
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -237,6 +244,9 @@ pub enum QueueAction {
         /// Show full paths and timestamps
         #[arg(long)]
         verbose: bool,
+        /// Print jobs as JSON (no banner)
+        #[arg(long)]
+        json: bool,
     },
     /// Cancel a pending queued job by ID
     Cancel {
@@ -313,7 +323,7 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             let resolved = load_resolved_config(global_path.as_deref(), &cwd)?;
             run_doctor(&resolved).await
         }
-        Some(Commands::History) => cli::history::run(global_path.as_deref(), &cwd),
+        Some(Commands::History { json }) => cli::history::run(global_path.as_deref(), &cwd, json),
         Some(Commands::Benchmark { action }) => {
             cli::benchmark::run(global_path.as_deref(), &cwd, action)
         }
@@ -326,6 +336,7 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             status,
             limit,
             verbose,
+            json,
         }) => match action {
             None => cli::queue::list(
                 global_path.as_deref(),
@@ -333,17 +344,20 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
                 status.as_deref(),
                 limit.unwrap_or(cli::queue::DEFAULT_LIST_LIMIT),
                 verbose,
+                json,
             ),
             Some(QueueAction::List {
                 status,
                 limit,
                 verbose,
+                json,
             }) => cli::queue::list(
                 global_path.as_deref(),
                 &cwd,
                 status.as_deref(),
                 limit.unwrap_or(cli::queue::DEFAULT_LIST_LIMIT),
                 verbose,
+                json,
             ),
             Some(QueueAction::Run {
                 watch,
@@ -495,7 +509,7 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, Commands, QueueAction};
+    use super::{Cli, Commands, ConfigAction, QueueAction};
 
     #[test]
     fn cli_parses_top_level_profile_override() {
@@ -643,6 +657,38 @@ mod tests {
             Some(Commands::Queue {
                 action: Some(QueueAction::Run { job_timeout: 5, .. }),
                 ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_parses_json_read_flags() {
+        let q = Cli::try_parse_from(["flow", "queue", "--json"]).unwrap();
+        assert!(matches!(
+            q.command,
+            Some(Commands::Queue { json: true, .. })
+        ));
+
+        let q_list = Cli::try_parse_from(["flow", "queue", "list", "--json"]).unwrap();
+        assert!(matches!(
+            q_list.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::List { json: true, .. }),
+                ..
+            })
+        ));
+
+        let hist = Cli::try_parse_from(["flow", "history", "--json"]).unwrap();
+        assert!(matches!(
+            hist.command,
+            Some(Commands::History { json: true })
+        ));
+
+        let cfg = Cli::try_parse_from(["flow", "config", "show", "--json"]).unwrap();
+        assert!(matches!(
+            cfg.command,
+            Some(Commands::Config {
+                action: Some(ConfigAction::Show { json: true, .. })
             })
         ));
     }

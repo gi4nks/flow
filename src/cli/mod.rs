@@ -5,6 +5,7 @@ pub mod config;
 pub mod context;
 pub mod craft;
 pub mod history;
+pub mod json_output;
 pub mod loop_cmd;
 pub mod queue;
 
