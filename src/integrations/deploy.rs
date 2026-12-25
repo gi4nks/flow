@@ -177,11 +177,7 @@ pub async fn execute_complete_pipeline_with_cache(
         project.complete.steps.clone()
     };
 
-    if matches!(
-        bump_request,
-        Some(BumpRequest::Auto | BumpRequest::Explicit(_))
-    ) && !steps.iter().any(|s| s == "version")
-    {
+    if !matches!(bump_request, Some(BumpRequest::Skip)) && !steps.iter().any(|s| s == "version") {
         if let Some(push_pos) = steps.iter().position(|s| s == "push") {
             steps.insert(push_pos, "version".to_string());
         } else {
