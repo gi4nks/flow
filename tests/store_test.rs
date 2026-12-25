@@ -561,7 +561,7 @@ fn store_v2_to_v3_migration_creates_queue_table() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(SCHEMA_VERSION, 4);
+    assert_eq!(SCHEMA_VERSION, 5);
 }
 
 #[test]
@@ -590,7 +590,13 @@ fn store_queue_status_counts_and_active_first_ordering() {
         ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[6], ids[7],
     ];
 
+    assert!(store
+        .mark_queue_job_running(id1, "/tmp/queue/1.log")
+        .expect("run 1"));
     store.finish_queue_job(id1, "done", None).expect("finish 1");
+    assert!(store
+        .mark_queue_job_running(id3, "/tmp/queue/3.log")
+        .expect("run 3"));
     store
         .finish_queue_job(id3, "failed", Some("exit code 1"))
         .expect("finish 3");
@@ -605,6 +611,9 @@ fn store_queue_status_counts_and_active_first_ordering() {
         .mark_queue_job_running(id6, "/tmp/queue/6.log")
         .expect("run 6"));
     assert!(store.cancel_queue_job(id7).expect("cancel 7"));
+    assert!(store
+        .mark_queue_job_running(id8, "/tmp/queue/8.log")
+        .expect("run 8"));
     store.finish_queue_job(id8, "done", None).expect("finish 8");
 
     // Counts cover the whole queue, independent of listing limits, and omit zero-count statuses.
@@ -644,4 +653,228 @@ fn store_queue_status_counts_and_active_first_ordering() {
     let page = store.list_queue_jobs_filtered(None, 3).expect("page");
     let page_ids: Vec<i64> = page.iter().map(|j| j.id).collect();
     assert_eq!(page_ids, vec![id4, id2, id6]);
+}
+
+#[test]
+fn store_status_guards_do_not_overwrite_cancelled_run_or_queue() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("guards.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let run = store
+        .create_run("app", "/repo/a", None, "full", "running")
+        .expect("create run");
+    store
+        .update_run_status(&run.id, "cancelled")
+        .expect("cancel run");
+    store
+        .update_run_status(&run.id, "completed")
+        .expect("attempt overwrite");
+    assert_eq!(
+        store.get_run(&run.id).expect("get").unwrap().status,
+        "cancelled"
+    );
+
+    let id = store
+        .enqueue_job("/repo/a", r#"["history"]"#)
+        .expect("enqueue");
+    assert!(store
+        .mark_queue_job_running(id, "/tmp/guards.log")
+        .expect("mark running"));
+    store
+        .finish_queue_job(id, "cancelled", None)
+        .expect("cancel queue");
+    let before = store.get_queue_job(id).expect("get").unwrap();
+    store
+        .finish_queue_job(id, "done", Some("late worker"))
+        .expect("attempt overwrite");
+    let after = store.get_queue_job(id).expect("get").unwrap();
+    assert_eq!(after.status, "cancelled");
+    assert_eq!(after.finished_at, before.finished_at);
+    assert_eq!(after.last_error, None);
+    store
+        .record_queue_job_stale_error(id, "stale snapshot")
+        .expect("stale error");
+    assert_eq!(
+        store.get_queue_job(id).expect("get").unwrap().last_error,
+        None
+    );
+}
+
+#[test]
+fn store_queue_job_process_persists_pid_and_pgid() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("process.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let id = store
+        .enqueue_job("/repo/a", r#"["history"]"#)
+        .expect("enqueue");
+    assert_eq!(store.get_queue_job_process(id).expect("none"), None);
+
+    store
+        .set_queue_job_process(id, 4321, 4321)
+        .expect("set process");
+    assert_eq!(
+        store.get_queue_job_process(id).expect("get"),
+        Some((4321, 4321))
+    );
+    assert_eq!(store.get_queue_job_process(999).expect("missing"), None);
+}
+
+#[test]
+fn store_cancel_running_execution_reconciles_linked_run() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("reconcile.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let id = store
+        .enqueue_job("/repo/a", r#"["history"]"#)
+        .expect("enqueue");
+    assert!(store
+        .mark_queue_job_running(id, "/tmp/reconcile.log")
+        .expect("mark running"));
+    let run = store
+        .create_run("a", "/repo/a", None, "full", "running")
+        .expect("create run");
+    store.link_queue_job_run(id, &run.id).expect("link run");
+
+    assert!(store
+        .cancel_running_execution(id)
+        .expect("cancel execution"));
+    assert_eq!(
+        store.get_queue_job(id).expect("get").unwrap().status,
+        "cancelled"
+    );
+    assert_eq!(
+        store.get_run(&run.id).expect("get").unwrap().status,
+        "cancelled"
+    );
+    assert!(!store.cancel_running_execution(id).expect("cancel again"));
+}
+
+#[test]
+fn store_enqueue_retry_job_records_source_and_migrates_v4_idempotently() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("retry.db");
+
+    // Seed a v4 database with a pre-existing queue row lacking retried_from_job_id.
+    {
+        let conn = Connection::open(&db_path).expect("open v4");
+        conn.execute_batch(
+            r#"CREATE TABLE runs (
+                id TEXT PRIMARY KEY,
+                project TEXT NOT NULL,
+                repo_path TEXT NOT NULL,
+                goal TEXT,
+                mode TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE phases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                runner TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                exit_code INTEGER
+            );
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                ts TEXT NOT NULL
+            );
+            CREATE TABLE artifacts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                url_or_path TEXT NOT NULL,
+                sha256 TEXT
+            );
+            CREATE TABLE queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                repo_path TEXT NOT NULL,
+                args_json TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                log_path TEXT,
+                run_id TEXT,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT,
+                last_error TEXT,
+                pid INTEGER,
+                pgid INTEGER
+            );
+            INSERT INTO queue (repo_path, args_json, status, created_at)
+            VALUES ('/repo/legacy', '["step"]', 'pending', '2025-01-01T00:00:00Z');
+            PRAGMA user_version = 4;"#,
+        )
+        .expect("seed v4");
+    }
+
+    let store = RunStore::open(&db_path).expect("migrate v4->v5");
+    let legacy = store.get_queue_job(1).expect("get legacy").expect("exists");
+    assert_eq!(legacy.retried_from_job_id, None);
+
+    let retry_id = store
+        .enqueue_retry_job(1, "/repo/legacy", r#"["step"]"#)
+        .expect("enqueue retry");
+    let retry = store
+        .get_queue_job(retry_id)
+        .expect("get retry")
+        .expect("exists");
+    assert_eq!(retry.status, "pending");
+    assert_eq!(retry.retried_from_job_id, Some(1));
+    assert_eq!(retry.repo_path, "/repo/legacy");
+    assert_eq!(retry.args_json, r#"["step"]"#);
+
+    let regular_id = store
+        .enqueue_job("/repo/other", r#"["plan"]"#)
+        .expect("enqueue regular");
+    assert_eq!(
+        store
+            .get_queue_job(regular_id)
+            .expect("get regular")
+            .unwrap()
+            .retried_from_job_id,
+        None
+    );
+    assert_eq!(
+        store.next_pending_job().expect("next pending").unwrap().id,
+        1
+    );
+    assert_eq!(
+        store
+            .list_queue_jobs_filtered(Some("pending"), 10)
+            .expect("filtered")
+            .len(),
+        3
+    );
+    assert_eq!(
+        store
+            .next_pending_job_excluding_repos(["/repo/legacy"])
+            .expect("excluding legacy")
+            .unwrap()
+            .id,
+        regular_id
+    );
+    assert!(store
+        .list_queue_jobs(10)
+        .expect("list")
+        .iter()
+        .any(|job| job.id == retry_id && job.retried_from_job_id == Some(1)));
+
+    drop(store);
+    let _store = RunStore::open(&db_path).expect("reopen idempotent");
+    let conn = Connection::open(&db_path).expect("inspect db");
+    let version: i32 = conn
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .expect("user_version");
+    assert_eq!(version, SCHEMA_VERSION);
 }

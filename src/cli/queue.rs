@@ -149,21 +149,61 @@ pub fn enqueue_in_store(store: &RunStore, cwd: &Path, args: &[String]) -> Result
     store.enqueue_job(&repo_dir.display().to_string(), &args_json)
 }
 
+/// Re-enqueue a finished queue job with the same repository and raw arguments
+/// (no shell interpolation), printing only the new numeric job id to stdout.
+pub fn retry(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<i64, FlowError> {
+    let resolved = load_resolved_config(global_path, cwd)?;
+    eprintln!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
+    let db_path = expand_tilde(&resolved.global.state.db_path);
+    let store = RunStore::open(&db_path)?;
+    let new_id = retry_in_store(&store, id)?;
+    write_stdout_line(&new_id.to_string())?;
+    Ok(new_id)
+}
+
+pub fn retry_in_store(store: &RunStore, id: i64) -> Result<i64, FlowError> {
+    let job = store
+        .get_queue_job(id)?
+        .ok_or_else(|| FlowError::Usage(format!("queue job {id} not found")))?;
+    if !matches!(job.status.as_str(), "failed" | "interrupted" | "cancelled") {
+        return Err(FlowError::Usage(format!(
+            "queue job {id} cannot be retried (status: {})",
+            job.status
+        )));
+    }
+    store.enqueue_retry_job(id, &job.repo_path, &job.args_json)
+}
+
 pub fn list(
     global_path: Option<&Path>,
     cwd: &Path,
     status: Option<&str>,
     limit: usize,
     verbose: bool,
+    json: bool,
 ) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
-    println!(
-        "{}",
-        color::banner(&format_startup_header("queue", &resolved.project_name))
-    );
+    if !json {
+        println!(
+            "{}",
+            color::banner(&format_startup_header("queue", &resolved.project_name))
+        );
+    }
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
     let jobs = store.list_queue_jobs_filtered(status, limit)?;
+    if json {
+        return super::json_output::print_json(&super::json_output::QueueJsonOutput {
+            schema_version: super::json_output::JSON_SCHEMA_VERSION,
+            jobs: jobs
+                .iter()
+                .map(super::json_output::QueueJobJson::from)
+                .collect(),
+        });
+    }
     let counts = store.queue_status_counts()?;
     if jobs.is_empty() {
         write_stdout_line(&format!(
@@ -193,7 +233,7 @@ pub fn list_filtered(
     limit: usize,
     verbose: bool,
 ) -> Result<(), FlowError> {
-    list(global_path, cwd, status, limit, verbose)
+    list(global_path, cwd, status, limit, verbose, false)
 }
 
 pub fn cancel(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<(), FlowError> {
@@ -220,6 +260,38 @@ pub fn cancel_in_store(store: &RunStore, id: i64) -> Result<(), FlowError> {
             job.status
         ))),
     }
+}
+
+/// Stop a running queue job by signalling its process group and reconciling
+/// runs + queue status to `cancelled` if the child did not update them.
+pub fn stop(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<(), FlowError> {
+    let resolved = load_resolved_config(global_path, cwd)?;
+    println!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
+    let db_path = expand_tilde(&resolved.global.state.db_path);
+    let store = RunStore::open(&db_path)?;
+    stop_in_store(&store, id)?;
+    write_stdout_line(&format!("Stopped queue job {id}."))?;
+    Ok(())
+}
+
+pub fn stop_in_store(store: &RunStore, id: i64) -> Result<(), FlowError> {
+    let job = store
+        .get_queue_job(id)?
+        .ok_or_else(|| FlowError::Usage(format!("queue job {id} not found")))?;
+    if job.status != "running" {
+        return Err(FlowError::Usage(format!(
+            "queue job {id} cannot be stopped (status: {})",
+            job.status
+        )));
+    }
+    if let Some((pid, pgid)) = store.get_queue_job_process(id)? {
+        stop_process_group(pid, pgid);
+    }
+    store.cancel_running_execution(id)?;
+    Ok(())
 }
 
 pub fn remove(
@@ -331,8 +403,13 @@ pub fn run_queue_with_exe_options(
             break;
         };
 
-        let ok = execute_job(store, &logs_dir, exe, &job, quiet, job_timeout_secs)?;
-        if !ok && stop_on_fail {
+        let _ok = execute_job(store, &logs_dir, exe, &job, quiet, job_timeout_secs)?;
+        // An explicit stop/cancel is not a failure and must not trip --stop-on-fail.
+        if stop_on_fail
+            && store
+                .get_queue_job(job.id)?
+                .is_some_and(|j| j.status == "failed")
+        {
             failed_repos.insert(job.repo_path);
         }
         poll_interval = WATCH_POLL_INITIAL;
@@ -443,47 +520,161 @@ fn short_command(cmd: &str) -> String {
     }
 }
 
-/// Kill the timed-out child's whole process group, falling back to the child itself.
+const CANCEL_SIGTERM_GRACE: Duration = Duration::from_secs(2);
+const STOP_SIGTERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Send SIGTERM to the recorded process group, wait a bounded grace while
+/// polling for it to exit, then escalate to SIGKILL. Stale or mismatched
+/// pid/pgid values are ignored so an unrelated process group is never signalled.
 #[cfg(unix)]
-fn kill_timed_out_child(child: &mut Child) {
-    let pid = child.id() as libc::pid_t;
-    if unsafe { libc::kill(-pid, libc::SIGKILL) } != 0 {
+fn stop_process_group(pid: i32, pgid: i32) {
+    if pid <= 0 || pid != pgid || !process_group_alive(pgid) {
+        return;
+    }
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + STOP_SIGTERM_GRACE;
+    while process_group_alive(pgid) && Instant::now() < deadline {
+        std::thread::sleep(POLL_STEP);
+    }
+    if process_group_alive(pgid) {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + POLL_STEP * 2;
+        while process_group_alive(pgid) && Instant::now() < deadline {
+            std::thread::sleep(POLL_STEP);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: i32) -> bool {
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn stop_process_group(_pid: i32, _pgid: i32) {}
+
+enum ChildOutcome {
+    Done,
+    Failed(String),
+    Cancelled,
+}
+
+impl ChildOutcome {
+    fn and_tee(self, tee_result: Result<(), String>) -> Self {
+        match self {
+            Self::Cancelled => Self::Cancelled,
+            Self::Done => match tee_result {
+                Ok(()) => Self::Done,
+                Err(err) => Self::Failed(err),
+            },
+            Self::Failed(err) => Self::Failed(err),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn terminate_child_group(child: &mut Child) {
+    let pgid = child.id() as libc::pid_t;
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_child_group(child: &mut Child) {
+    let _ = child.kill();
+}
+
+/// Kill the child's whole process group, falling back to the child itself.
+#[cfg(unix)]
+fn kill_child_group(child: &mut Child) {
+    let pgid = child.id() as libc::pid_t;
+    if unsafe { libc::kill(-pgid, libc::SIGKILL) } != 0 {
         let _ = child.kill();
     }
 }
 
 #[cfg(not(unix))]
-fn kill_timed_out_child(child: &mut Child) {
+fn kill_child_group(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// Persist the child's pid/pgid for external stop reconciliation. `pre_exec`
+/// calls `setpgid(0, 0)`, so the process group id equals the child pid.
+#[cfg(unix)]
+fn record_child_process(store: &RunStore, job_id: i64, child: &Child) {
+    let pid = child.id() as i32;
+    let _ = store.set_queue_job_process(job_id, pid, pid);
+}
+
+#[cfg(not(unix))]
+fn record_child_process(_store: &RunStore, _job_id: i64, _child: &Child) {}
+
 /// Poll a spawned child every 100ms. On shutdown, let the child finish naturally
 /// rather than killing it, so its output is flushed and the job result is recorded.
+/// When the queue row is marked `cancelled`, send SIGTERM to the whole process
+/// group and escalate to SIGKILL after a short grace, reporting cancellation so
+/// the worker does not overwrite the terminal status.
 /// When `job_timeout_secs` is non-zero, kill its process group on expiry, even
 /// during graceful shutdown, so a hung job cannot bypass the timeout.
-fn wait_for_child(child: &mut Child, job_timeout_secs: u64) -> Result<(), String> {
+fn wait_for_child(
+    child: &mut Child,
+    store: &RunStore,
+    job_id: i64,
+    job_timeout_secs: u64,
+) -> ChildOutcome {
     let started = Instant::now();
     let limit = (job_timeout_secs > 0).then(|| Duration::from_secs(job_timeout_secs));
+    let mut cancel_sent_at: Option<Instant> = None;
     loop {
-        if let Some(status) = child.try_wait().map_err(|e| format!("wait error: {e}"))? {
+        let cancelled = store.is_queue_job_cancelled(job_id).unwrap_or(false);
+        let exited = match child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            Ok(None) => None,
+            Err(e) => return ChildOutcome::Failed(format!("wait error: {e}")),
+        };
+        if let Some(status) = exited {
+            if cancel_sent_at.is_some() || cancelled {
+                kill_child_group(child);
+                return ChildOutcome::Cancelled;
+            }
             return if status.success() {
-                Ok(())
+                ChildOutcome::Done
             } else {
-                Err(format!("exit status: {status}"))
+                ChildOutcome::Failed(format!("exit status: {status}"))
             };
         }
         if let Some(limit) = limit {
             if started.elapsed() >= limit {
-                kill_timed_out_child(child);
+                kill_child_group(child);
                 let _ = child.wait();
-                return Err(format!("timed out after {job_timeout_secs}s"));
+                return ChildOutcome::Failed(format!("timed out after {job_timeout_secs}s"));
             }
         }
-        if shutdown_requested() && limit.is_none() {
+        if cancelled {
+            match cancel_sent_at {
+                None => {
+                    terminate_child_group(child);
+                    cancel_sent_at = Some(Instant::now());
+                }
+                Some(sent_at) if sent_at.elapsed() >= CANCEL_SIGTERM_GRACE => {
+                    kill_child_group(child);
+                    let _ = child.wait();
+                    return ChildOutcome::Cancelled;
+                }
+                _ => {}
+            }
+        }
+        if cancel_sent_at.is_none() && shutdown_requested() && limit.is_none() {
             return match child.wait() {
-                Ok(status) if status.success() => Ok(()),
-                Ok(status) => Err(format!("exit status: {status}")),
-                Err(e) => Err(format!("wait error: {e}")),
+                Ok(status) if status.success() => ChildOutcome::Done,
+                Ok(status) => ChildOutcome::Failed(format!("exit status: {status}")),
+                Err(e) => ChildOutcome::Failed(format!("wait error: {e}")),
             };
         }
         std::thread::sleep(POLL_STEP);
@@ -498,6 +689,18 @@ pub fn execute_job(
     quiet: bool,
     job_timeout_secs: u64,
 ) -> Result<bool, FlowError> {
+    let log_path = logs_dir.join(format!("{}.log", job.id));
+    let log_file = File::create(&log_path)?;
+
+    if !store.mark_queue_job_running(job.id, &log_path.display().to_string())? {
+        let err = "job is no longer pending (cancelled?)";
+        store.record_queue_job_stale_error(job.id, err)?;
+        if !quiet {
+            write_stdout_line(&format!("[queue #{}] failed: {err}", job.id))?;
+        }
+        return Ok(false);
+    }
+
     let args: Vec<String> = match serde_json::from_str(&job.args_json) {
         Ok(a) => a,
         Err(e) => {
@@ -509,18 +712,6 @@ pub fn execute_job(
             return Ok(false);
         }
     };
-
-    let log_path = logs_dir.join(format!("{}.log", job.id));
-    let log_file = File::create(&log_path)?;
-
-    if !store.mark_queue_job_running(job.id, &log_path.display().to_string())? {
-        let err = "job is no longer pending (cancelled?)";
-        store.finish_queue_job(job.id, "failed", Some(err))?;
-        if !quiet {
-            write_stdout_line(&format!("[queue #{}] failed: {err}", job.id))?;
-        }
-        return Ok(false);
-    }
 
     if !quiet {
         write_stdout_line(&color::dim(&format!(
@@ -553,18 +744,22 @@ pub fn execute_job(
         cmd.env("CLICOLOR_FORCE", "1");
     }
 
-    let result: Result<(), String> = if quiet {
+    let result = if quiet {
         let stdout_file = log_file.try_clone()?;
         cmd.stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(log_file));
         match cmd.spawn() {
-            Ok(mut child) => wait_for_child(&mut child, job_timeout_secs),
-            Err(e) => Err(format!("spawn error: {e}")),
+            Ok(mut child) => {
+                record_child_process(store, job.id, &child);
+                wait_for_child(&mut child, store, job.id, job_timeout_secs)
+            }
+            Err(e) => ChildOutcome::Failed(format!("spawn error: {e}")),
         }
     } else {
         cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         match cmd.spawn() {
             Ok(mut child) => {
+                record_child_process(store, job.id, &child);
                 let child_stdout = child.stdout.take().expect("piped stdout");
                 let child_stderr = child.stderr.take().expect("piped stderr");
                 let shared_log = Arc::new(Mutex::new(log_file));
@@ -578,7 +773,7 @@ pub fn execute_job(
                     tee_stream(child_stderr, &mut io::stderr(), &stderr_log)
                 });
 
-                let status_result = wait_for_child(&mut child, job_timeout_secs);
+                let status_result = wait_for_child(&mut child, store, job.id, job_timeout_secs);
                 let tee_result: Result<(), String> = (|| {
                     let stdout_res = stdout_thread
                         .join()
@@ -590,21 +785,37 @@ pub fn execute_job(
                     stderr_res.map_err(|e| format!("stderr tee error: {e}"))?;
                     Ok(())
                 })();
-                status_result.and(tee_result)
+                status_result.and_tee(tee_result)
             }
-            Err(e) => Err(format!("spawn error: {e}")),
+            Err(e) => ChildOutcome::Failed(format!("spawn error: {e}")),
         }
     };
 
     match result {
-        Ok(()) => {
+        // A terminal `cancelled` written by the child or `queue stop` must not be
+        // overwritten by the worker's later done/failed outcome.
+        ChildOutcome::Done | ChildOutcome::Failed(_)
+            if store.is_queue_job_cancelled(job.id).unwrap_or(false) =>
+        {
+            if !quiet {
+                write_stdout_line(&format!("[queue #{}] cancelled", job.id))?;
+            }
+            Ok(false)
+        }
+        ChildOutcome::Done => {
             store.finish_queue_job(job.id, "done", None)?;
             if !quiet {
                 write_stdout_line(&format!("[queue #{}] done", job.id))?;
             }
             Ok(true)
         }
-        Err(err) => {
+        ChildOutcome::Cancelled => {
+            if !quiet {
+                write_stdout_line(&format!("[queue #{}] cancelled", job.id))?;
+            }
+            Ok(false)
+        }
+        ChildOutcome::Failed(err) => {
             store.finish_queue_job(job.id, "failed", Some(&err))?;
             if !quiet {
                 let summary = err.strip_prefix("exit status: ").unwrap_or(&err);
@@ -893,6 +1104,36 @@ mod tests {
     }
 
     #[test]
+    fn retry_creates_pending_copy_with_raw_args_and_refuses_active_ids() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let args = vec![
+            "complete".to_string(),
+            "--dry-run".to_string(),
+            "$(id)".to_string(),
+        ];
+        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+
+        assert!(retry_in_store(&store, 9999).is_err());
+        assert!(retry_in_store(&store, id).is_err());
+
+        assert!(store.mark_queue_job_running(id, "job.log").unwrap());
+        assert!(retry_in_store(&store, id).is_err());
+
+        store.finish_queue_job(id, "failed", Some("boom")).unwrap();
+        let retry_id = retry_in_store(&store, id).unwrap();
+        assert_ne!(retry_id, id);
+        let original = store.get_queue_job(id).unwrap().unwrap();
+        let retried = store.get_queue_job(retry_id).unwrap().unwrap();
+        assert_eq!(retried.status, "pending");
+        assert_eq!(retried.retried_from_job_id, Some(id));
+        assert_eq!(retried.repo_path, original.repo_path);
+        assert_eq!(retried.args_json, original.args_json);
+        assert_eq!(retried.args_json, serde_json::to_string(&args).unwrap());
+    }
+
+    #[test]
     fn flock_rejects_concurrent_acquisition_and_releases_on_drop() {
         let dir = TempDir::new().unwrap();
         let lock_path = dir.path().join("queue.lock");
@@ -1131,6 +1372,48 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn execute_job_persists_child_process_and_preserves_cancelled_status() {
+        for quiet in [true, false] {
+            let (dir, store) = open_test_store();
+            let logs_dir = dir.path().join("queue-logs");
+            fs::create_dir_all(&logs_dir).unwrap();
+            let id =
+                enqueue_in_store(&store, dir.path(), &["-c".into(), "sleep 30".into()]).unwrap();
+            let job = store.get_queue_job(id).unwrap().unwrap();
+
+            let worker_store = store.clone();
+            let worker = std::thread::spawn(move || {
+                execute_job(
+                    &worker_store,
+                    &logs_dir,
+                    Path::new("/bin/sh"),
+                    &job,
+                    quiet,
+                    0,
+                )
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some((pid, pgid)) = store.get_queue_job_process(id).unwrap() {
+                    assert!(pid > 0);
+                    assert_eq!(pid, pgid);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "child pid/pgid not persisted");
+                std::thread::sleep(POLL_STEP);
+            }
+
+            store.finish_queue_job(id, "cancelled", None).unwrap();
+            assert!(!worker.join().unwrap().unwrap());
+            let job = store.get_queue_job(id).unwrap().unwrap();
+            assert_eq!(job.status, "cancelled");
+            assert_eq!(job.last_error, None);
+        }
+    }
+
     #[test]
     fn format_queue_job_includes_key_fields() {
         let job = QueueJob {
@@ -1144,6 +1427,7 @@ mod tests {
             started_at: Some("2026-01-01T00:00:01Z".into()),
             finished_at: Some("2026-01-01T00:00:02Z".into()),
             last_error: None,
+            retried_from_job_id: None,
         };
         let line = format_queue_job(&job);
         assert!(line.contains("#42"));
@@ -1219,6 +1503,7 @@ mod tests {
             started_at: None,
             finished_at: None,
             last_error: None,
+            retried_from_job_id: None,
         };
         let header = String::from_utf8(strip_ansi(queue_table_header().as_bytes())).unwrap();
         let row = String::from_utf8(strip_ansi(format_queue_job_compact(&job).as_bytes())).unwrap();
