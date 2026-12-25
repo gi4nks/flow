@@ -837,6 +837,7 @@ fn job_timeout_kills_sleeping_job_and_marks_it_failed() {
         false,
         true,
         timeout.as_secs(),
+        1,
     )
     .unwrap();
     assert!(
@@ -918,6 +919,7 @@ fn watch_shutdown_finishes_inflight_job_and_leaves_next_pending() {
             false,
             true,
             0,
+            1,
         )
     });
 
@@ -990,6 +992,7 @@ fn watch_shutdown_still_enforces_job_timeout_on_hung_job() {
         false,
         true,
         timeout.as_secs(),
+        1,
     )
     .unwrap();
     signaler.join().unwrap();
@@ -1491,6 +1494,7 @@ fn watch_sigint_finishes_inflight_job_and_leaves_next_pending() {
         false,
         true,
         0,
+        1,
     )
     .unwrap();
     signaler.join().unwrap();
@@ -1855,4 +1859,248 @@ fn json_read_commands_emit_schema_v1_stable_fields_without_banner() {
         names["workflows"],
         serde_json::json!(["agy", "hybrid", "local"])
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_slots_two_different_repos_overlap() {
+    use flow::cli::queue::run_queue_with_exe_options;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let start_a = env.state_dir.join("start-a");
+    let start_b = env.state_dir.join("start-b");
+    let done_a = env.state_dir.join("done-a");
+    let done_b = env.state_dir.join("done-b");
+
+    let script_a = format!(
+        "echo a > '{}'; i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; echo done > '{}'",
+        start_a.display(),
+        start_b.display(),
+        done_a.display()
+    );
+    let script_b = format!(
+        "echo b > '{}'; i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; echo done > '{}'",
+        start_b.display(),
+        start_a.display(),
+        done_b.display()
+    );
+    let id_a = env.enqueue(&env.repo_a, &["-c", &script_a]);
+    let id_b = env.enqueue(&env.repo_b, &["-c", &script_b]);
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        false,
+        false,
+        true,
+        0,
+        2,
+    )
+    .unwrap();
+
+    for id in [id_a, id_b] {
+        let job = store.get_queue_job(id).unwrap().unwrap();
+        assert_eq!(job.status, "done", "last_error={:?}", job.last_error);
+    }
+    assert!(done_a.exists(), "repo-a job did not overlap repo-b job");
+    assert!(done_b.exists(), "repo-b job did not overlap repo-a job");
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_slots_two_jobs_same_repo_never_overlap() {
+    use flow::cli::queue::run_queue_with_exe_options;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let events = env.state_dir.join("events.log");
+    let first_end = env.state_dir.join("first-end");
+    let second_start = env.state_dir.join("second-start");
+
+    let script_first = format!(
+        "echo first-start >> '{}'; sleep 0.2; [ -f '{}' ] && exit 9; echo first-end >> '{}'; echo done > '{}'",
+        events.display(),
+        second_start.display(),
+        events.display(),
+        first_end.display()
+    );
+    let script_second = format!(
+        "echo second-start >> '{}'; echo done > '{}'; i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; echo second-end >> '{}'",
+        events.display(),
+        second_start.display(),
+        first_end.display(),
+        events.display()
+    );
+    let first = env.enqueue(&env.repo_a, &["-c", &script_first]);
+    let second = env.enqueue(&env.repo_a, &["-c", &script_second]);
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        false,
+        false,
+        true,
+        0,
+        2,
+    )
+    .unwrap();
+
+    assert_eq!(store.get_queue_job(first).unwrap().unwrap().status, "done");
+    assert_eq!(store.get_queue_job(second).unwrap().unwrap().status, "done");
+    let sequence = fs::read_to_string(events).unwrap();
+    assert_eq!(
+        sequence.lines().collect::<Vec<_>>(),
+        vec!["first-start", "first-end", "second-start", "second-end"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_slots_one_stays_sequential_fifo() {
+    use flow::cli::queue::run_queue_with_exe_options;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let events = env.state_dir.join("events.log");
+
+    let mut ids = Vec::new();
+    for (i, repo) in [&env.repo_a, &env.repo_b, &env.repo_a].iter().enumerate() {
+        let n = i + 1;
+        let script = format!(
+            "echo start-{n} >> '{}'; sleep 0.1; echo end-{n} >> '{}'",
+            events.display(),
+            events.display()
+        );
+        ids.push(env.enqueue(repo, &["-c", &script]));
+    }
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        false,
+        false,
+        true,
+        0,
+        1,
+    )
+    .unwrap();
+
+    for id in ids {
+        assert_eq!(store.get_queue_job(id).unwrap().unwrap().status, "done");
+    }
+    let sequence = fs::read_to_string(events).unwrap();
+    assert_eq!(
+        sequence.lines().collect::<Vec<_>>(),
+        vec!["start-1", "end-1", "start-2", "end-2", "start-3", "end-3"]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_parallel_slots_shutdown_finishes_inflight_and_leaves_pending() {
+    use std::time::{Duration, Instant};
+
+    use flow::cli::queue::{
+        request_shutdown, reset_shutdown_flag, run_queue_with_exe_options, shutdown_requested,
+    };
+
+    struct ShutdownGuard;
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            reset_shutdown_flag();
+        }
+    }
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let _guard = ShutdownGuard;
+    reset_shutdown_flag();
+    assert!(!shutdown_requested());
+
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let marker_a = env.state_dir.join("done-a");
+    let marker_b = env.state_dir.join("done-b");
+    let script_a = format!("sleep 1; echo done > '{}'", marker_a.display());
+    let script_b = format!("sleep 1; echo done > '{}'", marker_b.display());
+    let id_a = env.enqueue(&env.repo_a, &["-c", &script_a]);
+    let id_b = env.enqueue(&env.repo_b, &["-c", &script_b]);
+    let id_pending = env.enqueue(&env.repo_a, &["-c", "echo should-not-run"]);
+
+    let signaler_store = store.clone();
+    let signaler = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let running = [id_a, id_b].iter().all(|id| {
+                signaler_store
+                    .get_queue_job(*id)
+                    .unwrap()
+                    .is_some_and(|j| j.status == "running")
+            });
+            if running {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both in-flight jobs never entered running state"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        request_shutdown();
+    });
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        true,
+        false,
+        true,
+        0,
+        2,
+    )
+    .unwrap();
+    signaler.join().unwrap();
+
+    assert_eq!(store.get_queue_job(id_a).unwrap().unwrap().status, "done");
+    assert_eq!(store.get_queue_job(id_b).unwrap().unwrap().status, "done");
+    assert!(marker_a.exists(), "in-flight job a was killed on shutdown");
+    assert!(marker_b.exists(), "in-flight job b was killed on shutdown");
+    assert_eq!(
+        store.get_queue_job(id_pending).unwrap().unwrap().status,
+        "pending"
+    );
+}
+
+#[test]
+fn queue_run_rejects_invalid_slots_and_accepts_valid_slots() {
+    let env = TestEnv::new();
+    for invalid in ["0", "5"] {
+        let out = env.flow(&env.repo_a, &["queue", "run", "--slots", invalid]);
+        assert!(!out.status.success(), "--slots {invalid} was accepted");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--slots must be between 1 and 4")
+                && stderr.contains("usage: flow queue run --slots <1..4>"),
+            "unexpected stderr for --slots {invalid}: {stderr}"
+        );
+    }
+
+    let id_a = env.enqueue(&env.repo_a, &["history"]);
+    let id_b = env.enqueue(&env.repo_b, &["history"]);
+    let out = env.flow(&env.repo_a, &["queue", "run", "--slots", "2", "--quiet"]);
+    assert!(
+        out.status.success(),
+        "queue run --slots 2 failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let store = env.open_store();
+    assert_eq!(store.get_queue_job(id_a).unwrap().unwrap().status, "done");
+    assert_eq!(store.get_queue_job(id_b).unwrap().unwrap().status, "done");
 }

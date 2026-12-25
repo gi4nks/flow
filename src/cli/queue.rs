@@ -338,25 +338,6 @@ pub fn run_queue_with_options(
     stop_on_fail: bool,
     quiet: bool,
     job_timeout_secs: u64,
-) -> Result<(), FlowError> {
-    run_queue_with_options_slots(
-        global_path,
-        cwd,
-        watch,
-        stop_on_fail,
-        quiet,
-        job_timeout_secs,
-        1,
-    )
-}
-
-pub fn run_queue_with_options_slots(
-    global_path: Option<&Path>,
-    cwd: &Path,
-    watch: bool,
-    stop_on_fail: bool,
-    quiet: bool,
-    job_timeout_secs: u64,
     slots: usize,
 ) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
@@ -371,7 +352,7 @@ pub fn run_queue_with_options_slots(
     let store = RunStore::open(&db_path)?;
     let exe = std::env::current_exe()
         .map_err(|e| FlowError::Runner(format!("failed to resolve current executable: {e}")))?;
-    run_queue_with_exe_slots(
+    run_queue_with_exe_options(
         &store,
         &state_dir,
         &exe,
@@ -383,29 +364,8 @@ pub fn run_queue_with_options_slots(
     )
 }
 
-pub fn run_queue_with_exe_options(
-    store: &RunStore,
-    state_dir: &Path,
-    exe: &Path,
-    watch: bool,
-    stop_on_fail: bool,
-    quiet: bool,
-    job_timeout_secs: u64,
-) -> Result<(), FlowError> {
-    run_queue_with_exe_slots(
-        store,
-        state_dir,
-        exe,
-        watch,
-        stop_on_fail,
-        quiet,
-        job_timeout_secs,
-        1,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
-pub fn run_queue_with_exe_slots(
+pub fn run_queue_with_exe_options(
     store: &RunStore,
     state_dir: &Path,
     exe: &Path,
@@ -575,6 +535,7 @@ fn run_queue_parallel(
             if shutdown_requested() {
                 break;
             }
+            let had_in_flight = !handles.is_empty();
             drain_finished_slot_tasks(&mut handles).await?;
 
             let Ok(permit) = semaphore.clone().try_acquire_owned() else {
@@ -605,7 +566,12 @@ fn run_queue_parallel(
                     continue;
                 }
                 if handles.is_empty() {
-                    break;
+                    if !had_in_flight {
+                        break;
+                    }
+                    // A task finished during the claim attempt and released its
+                    // repo; retry claiming before deciding the queue is drained.
+                    continue;
                 }
                 sleep_with_shutdown_async(POLL_STEP).await;
                 continue;
@@ -1517,6 +1483,7 @@ mod tests {
             true,
             false,
             0,
+            1,
         )
         .unwrap();
 
@@ -1660,6 +1627,7 @@ mod tests {
             false,
             true,
             0,
+            1,
         )
         .unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
@@ -1676,6 +1644,7 @@ mod tests {
             false,
             false,
             0,
+            1,
         )
         .unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
@@ -1988,7 +1957,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn run_queue_with_exe_slots_two_repos_overlap() {
+    fn run_queue_parallel_two_repos_overlap() {
         let (dir, store) = open_test_store();
         let repo_a = dir.path().join("repo-a");
         let repo_b = dir.path().join("repo-b");
@@ -2014,7 +1983,7 @@ mod tests {
         let id_a = enqueue_in_store(&store, &repo_a, &["-c".into(), script_a]).unwrap();
         let id_b = enqueue_in_store(&store, &repo_b, &["-c".into(), script_b]).unwrap();
 
-        run_queue_with_exe_slots(
+        run_queue_with_exe_options(
             &store,
             dir.path(),
             Path::new("/bin/sh"),
@@ -2036,7 +2005,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn run_queue_with_exe_slots_never_overlaps_same_repo() {
+    fn run_queue_parallel_never_overlaps_same_repo() {
         let (dir, store) = open_test_store();
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -2060,7 +2029,7 @@ mod tests {
         let first = enqueue_in_store(&store, &repo, &["-c".into(), script_first]).unwrap();
         let second = enqueue_in_store(&store, &repo, &["-c".into(), script_second]).unwrap();
 
-        run_queue_with_exe_slots(
+        run_queue_with_exe_options(
             &store,
             dir.path(),
             Path::new("/bin/sh"),
@@ -2080,7 +2049,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn run_queue_with_exe_slots_one_slot_preserves_sequential_stop_on_fail() {
+    fn run_queue_parallel_one_slot_preserves_sequential_stop_on_fail() {
         let (dir, store) = open_test_store();
         let repo_a = dir.path().join("repo-a");
         let repo_b = dir.path().join("repo-b");
@@ -2110,7 +2079,7 @@ mod tests {
         )
         .unwrap();
 
-        run_queue_with_exe_slots(
+        run_queue_with_exe_options(
             &store,
             dir.path(),
             Path::new("/bin/sh"),

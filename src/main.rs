@@ -383,7 +383,7 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             }) => {
                 cli::queue::install_sigint_handler();
                 tokio::task::spawn_blocking(move || {
-                    cli::queue::run_queue_with_options_slots(
+                    cli::queue::run_queue_with_options(
                         global_path.as_deref(),
                         &cwd,
                         watch,
