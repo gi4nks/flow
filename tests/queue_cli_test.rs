@@ -1454,3 +1454,338 @@ fn watch_sigint_finishes_inflight_job_and_leaves_next_pending() {
     assert!(marker.exists(), "in-flight job was killed by SIGINT");
     assert_eq!(store.get_queue_job(id2).unwrap().unwrap().status, "pending");
 }
+
+fn assert_json_without_banner(output: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        !stdout.contains("flow v") && !stdout.contains('\u{1b}'),
+        "ANSI banner leaked into json stdout: {stdout:?}"
+    );
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid json output: {e}; stdout={stdout:?}"))
+}
+
+fn assert_queue_job_json_fields(job: &serde_json::Value) {
+    for key in [
+        "id",
+        "status",
+        "repo_path",
+        "args_json",
+        "log_path",
+        "run_id",
+        "retried_from_job_id",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "last_error",
+    ] {
+        assert!(
+            job.get(key).is_some(),
+            "missing queue job field {key}: {job}"
+        );
+    }
+}
+
+#[test]
+fn queue_retry_creates_pending_row_with_verbatim_args_and_preserves_original() {
+    let env = TestEnv::new();
+    let raw_args = vec![
+        "--dry-run".to_string(),
+        "ship $(touch should-not-exist) && echo 'retry-marker' | cat > d".to_string(),
+        "trailing; arg | with metachars".to_string(),
+    ];
+    let raw_refs: Vec<&str> = raw_args.iter().map(String::as_str).collect();
+    let id = env.enqueue(&env.repo_a, &raw_refs);
+    let run_out = env.flow(&env.repo_a, &["queue", "run"]);
+    assert!(
+        run_out.status.success(),
+        "queue run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+
+    let store = env.open_store();
+    let original = store.get_queue_job(id).unwrap().unwrap();
+    assert_eq!(original.status, "done");
+    let log_path = original.log_path.clone().expect("original log path");
+    let log = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log.contains("Would run /plan for: ship $(touch should-not-exist) && echo 'retry-marker' | cat > d trailing; arg | with metachars"),
+        "log was: {log}"
+    );
+    assert!(!env.repo_a.join("should-not-exist").exists());
+
+    let retry_out = env.flow(&env.repo_a, &["queue", "retry", &id.to_string()]);
+    assert!(
+        retry_out.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    let retry_stdout = String::from_utf8_lossy(&retry_out.stdout);
+    let new_id = retry_stdout
+        .trim()
+        .parse::<i64>()
+        .expect("retry stdout must be a bare numeric id");
+    assert!(new_id > id);
+    assert!(
+        !retry_stdout.contains("flow v"),
+        "banner leaked: {retry_stdout:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&retry_out.stderr).contains("flow v"),
+        "retry banner missing from stderr"
+    );
+
+    let retried = store.get_queue_job(new_id).unwrap().unwrap();
+    assert_eq!(retried.status, "pending");
+    assert_eq!(retried.repo_path, original.repo_path);
+    assert_eq!(retried.args_json, original.args_json);
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&retried.args_json).unwrap(),
+        raw_args
+    );
+    assert_eq!(retried.retried_from_job_id, Some(id));
+    assert_eq!(retried.log_path, None);
+    assert_eq!(retried.run_id, None);
+    assert_eq!(retried.finished_at, None);
+
+    let unchanged = store.get_queue_job(id).unwrap().unwrap();
+    assert_eq!(unchanged.status, "done");
+    assert_eq!(unchanged.log_path, Some(log_path.clone()));
+    assert_eq!(unchanged.finished_at, original.finished_at);
+    assert_eq!(unchanged.retried_from_job_id, None);
+    assert!(Path::new(&log_path).exists());
+    assert_eq!(fs::read_to_string(&log_path).unwrap(), log);
+
+    let json = assert_json_without_banner(&env.flow(&env.repo_a, &["queue", "--json"]));
+    assert_eq!(json["schema_version"], 1);
+    let jobs = json["jobs"].as_array().expect("jobs array");
+    assert_eq!(jobs.len(), 2);
+    let original_json = jobs.iter().find(|j| j["id"] == id).unwrap();
+    let retried_json = jobs.iter().find(|j| j["id"] == new_id).unwrap();
+    assert_queue_job_json_fields(original_json);
+    assert_queue_job_json_fields(retried_json);
+    assert_eq!(
+        original_json["retried_from_job_id"],
+        serde_json::Value::Null
+    );
+    assert_eq!(retried_json["retried_from_job_id"], id);
+    assert_eq!(retried_json["status"], "pending");
+}
+
+#[test]
+fn queue_retry_refuses_pending_running_and_unknown_ids() {
+    let env = TestEnv::new();
+    let store = env.open_store();
+
+    let pending_args = vec![
+        "--dry-run".to_string(),
+        "ship $(touch retry-pwned) && echo 'hi' | cat".to_string(),
+    ];
+    let pending_refs: Vec<&str> = pending_args.iter().map(String::as_str).collect();
+    let pending_id = env.enqueue(&env.repo_a, &pending_refs);
+    let refused = env.flow(&env.repo_a, &["queue", "retry", &pending_id.to_string()]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("cannot be retried"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    let cancel = env.flow(&env.repo_a, &["queue", "cancel", &pending_id.to_string()]);
+    assert!(cancel.status.success());
+    let retry_cancelled = env.flow(&env.repo_a, &["queue", "retry", &pending_id.to_string()]);
+    assert!(
+        retry_cancelled.status.success(),
+        "retry of cancelled job failed: {}",
+        String::from_utf8_lossy(&retry_cancelled.stderr)
+    );
+    let cancelled_retry_id = String::from_utf8_lossy(&retry_cancelled.stdout)
+        .trim()
+        .parse::<i64>()
+        .unwrap();
+    let retried = store.get_queue_job(cancelled_retry_id).unwrap().unwrap();
+    assert_eq!(retried.status, "pending");
+    assert_eq!(retried.retried_from_job_id, Some(pending_id));
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&retried.args_json).unwrap(),
+        pending_args
+    );
+    assert!(!env.repo_a.join("retry-pwned").exists());
+
+    let running_id = env.enqueue(&env.repo_a, &["history"]);
+    assert!(store
+        .mark_queue_job_running(running_id, "/tmp/retry-running.log")
+        .unwrap());
+    let refused_running = env.flow(&env.repo_a, &["queue", "retry", &running_id.to_string()]);
+    assert!(!refused_running.status.success());
+    assert_eq!(
+        store.get_queue_job(running_id).unwrap().unwrap().status,
+        "running"
+    );
+
+    let failed_id = env.enqueue(&env.repo_a, &["history"]);
+    assert!(store
+        .mark_queue_job_running(failed_id, "/tmp/retry-failed.log")
+        .unwrap());
+    store
+        .finish_queue_job(failed_id, "failed", Some("boom"))
+        .unwrap();
+    let retry_failed = env.flow(&env.repo_a, &["queue", "retry", &failed_id.to_string()]);
+    assert!(
+        retry_failed.status.success(),
+        "retry of failed job failed: {}",
+        String::from_utf8_lossy(&retry_failed.stderr)
+    );
+    let failed_retry_id = String::from_utf8_lossy(&retry_failed.stdout)
+        .trim()
+        .parse::<i64>()
+        .unwrap();
+    assert_eq!(
+        store
+            .get_queue_job(failed_retry_id)
+            .unwrap()
+            .unwrap()
+            .retried_from_job_id,
+        Some(failed_id)
+    );
+
+    let missing = env.flow(&env.repo_a, &["queue", "retry", "99999"]);
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("not found"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
+fn json_read_commands_emit_schema_v1_stable_fields_without_banner() {
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let color = [("CLICOLOR_FORCE", "1")];
+
+    let done_id = env.enqueue(&env.repo_a, &["--dry-run", "history-json-marker"]);
+    let run_out = env.flow(&env.repo_a, &["queue", "run"]);
+    assert!(
+        run_out.status.success(),
+        "queue run failed: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    let pending_id = env.enqueue(&env.repo_a, &["--dry-run", "json-pending"]);
+
+    let run = store
+        .create_run(
+            "repo-a",
+            &env.repo_a.display().to_string(),
+            Some("json history goal"),
+            "dry_run",
+            "completed",
+        )
+        .unwrap();
+    let phase_id = store
+        .record_phase_start(&run.id, "step", "native:local")
+        .unwrap();
+    store
+        .record_phase_timings(
+            phase_id,
+            &flow::store::PhaseTimings {
+                pack_ms: 11,
+                llm_ttft_ms: 22,
+                llm_total_ms: 33,
+                tools_ms: 44,
+                verify_ms: 55,
+                git_ms: 66,
+                human_wait_ms: 77,
+            },
+        )
+        .unwrap();
+    store.record_phase_usage(phase_id, 10, 2, 3, 4).unwrap();
+    store.record_phase_end(phase_id, "completed", 0).unwrap();
+
+    let queue_json =
+        assert_json_without_banner(&env.flow_with_env(&env.repo_a, &["queue", "--json"], &color));
+    assert_eq!(queue_json["schema_version"], 1);
+    let jobs = queue_json["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    for job in jobs {
+        assert_queue_job_json_fields(job);
+    }
+    assert_eq!(
+        jobs.iter().find(|j| j["id"] == done_id).unwrap()["status"],
+        "done"
+    );
+    assert_eq!(
+        jobs.iter().find(|j| j["id"] == pending_id).unwrap()["status"],
+        "pending"
+    );
+
+    let filtered = assert_json_without_banner(&env.flow_with_env(
+        &env.repo_a,
+        &["queue", "list", "--json", "--status", "pending"],
+        &color,
+    ));
+    assert_eq!(filtered["schema_version"], 1);
+    let filtered_jobs = filtered["jobs"].as_array().unwrap();
+    assert_eq!(filtered_jobs.len(), 1);
+    assert_eq!(filtered_jobs[0]["id"], pending_id);
+    assert_queue_job_json_fields(&filtered_jobs[0]);
+
+    let history_json =
+        assert_json_without_banner(&env.flow_with_env(&env.repo_a, &["history", "--json"], &color));
+    assert_eq!(history_json["schema_version"], 1);
+    let runs = history_json["runs"].as_array().unwrap();
+    let json_run = runs.iter().find(|r| r["id"] == run.id).unwrap();
+    assert_eq!(json_run["project"], "repo-a");
+    assert_eq!(json_run["status"], "completed");
+    assert_eq!(json_run["mode"], "dry_run");
+    for key in [
+        "pack_ms",
+        "llm_ttft_ms",
+        "llm_total_ms",
+        "tools_ms",
+        "verify_ms",
+        "git_ms",
+        "human_wait_ms",
+    ] {
+        assert!(
+            json_run["timings"].get(key).is_some(),
+            "missing timings.{key}"
+        );
+    }
+    assert_eq!(json_run["timings"]["pack_ms"], 11);
+    assert_eq!(json_run["timings"]["human_wait_ms"], 77);
+    for key in [
+        "prompt_tokens",
+        "cached_tokens",
+        "completion_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(json_run["usage"].get(key).is_some(), "missing usage.{key}");
+    }
+    assert_eq!(json_run["usage"]["prompt_tokens"], 10);
+    assert_eq!(json_run["usage"]["reasoning_tokens"], 4);
+
+    let config_json = assert_json_without_banner(&env.flow_with_env(
+        &env.repo_a,
+        &["config", "show", "--json"],
+        &color,
+    ));
+    assert_eq!(config_json["schema_version"], 1);
+    for key in [
+        "providers",
+        "profiles",
+        "workflows",
+        "active_workflow_name",
+        "active_profile_name",
+        "project_name",
+        "available_names",
+    ] {
+        assert!(config_json.get(key).is_some(), "missing config field {key}");
+    }
+    let names = &config_json["available_names"];
+    assert_eq!(names["profiles"], serde_json::json!(["agy", "local-fast"]));
+    assert_eq!(
+        names["workflows"],
+        serde_json::json!(["agy", "hybrid", "local"])
+    );
+}

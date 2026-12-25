@@ -194,3 +194,239 @@ max_steps = 10
         String::from_utf8_lossy(&bench_schema.stderr)
     );
 }
+
+fn json_from_command(cmd: &mut Command) -> serde_json::Value {
+    let out = cmd.output().expect("command output");
+    assert!(
+        out.status.success(),
+        "command failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("flow v") && !stdout.contains('\u{1b}'),
+        "ANSI banner leaked into json stdout: {stdout:?}"
+    );
+    serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("invalid json output: {e}; stdout={stdout:?}"))
+}
+
+#[test]
+fn cli_e2e_retry_and_json_read_commands() {
+    let dir = tempdir().expect("tempdir");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    let global_cfg = dir.path().join("config.toml");
+    fs::write(
+        &global_cfg,
+        r#"
+[profiles.local-fast]
+runner = "pi-dev"
+max_skills_per_step = 3
+max_files_per_step = 3
+max_steps = 10
+"#,
+    )
+    .expect("write global cfg");
+    let path_env = setup_mock_pi(dir.path());
+    let db_path = dir.path().join("home/.local/state/flow/runs.db");
+
+    let init = isolated_cmd(dir.path())
+        .arg("init")
+        .current_dir(&repo)
+        .output()
+        .expect("init");
+    assert!(init.status.success());
+
+    let raw_args = vec![
+        "--dry-run".to_string(),
+        "ship $(touch e2e-retry-pwned) && echo 'ok' | cat".to_string(),
+    ];
+    let enqueue_out = isolated_cmd(dir.path())
+        .args(["enqueue", "--"])
+        .args(&raw_args)
+        .current_dir(&repo)
+        .output()
+        .expect("enqueue");
+    assert!(
+        enqueue_out.status.success(),
+        "enqueue stderr: {}",
+        String::from_utf8_lossy(&enqueue_out.stderr)
+    );
+    let first_id = String::from_utf8_lossy(&enqueue_out.stdout)
+        .trim()
+        .parse::<i64>()
+        .expect("bare numeric job id");
+    assert!(
+        String::from_utf8_lossy(&enqueue_out.stderr).contains("flow v"),
+        "enqueue banner missing from stderr"
+    );
+    assert!(!repo.join("e2e-retry-pwned").exists());
+
+    let pending_retry = isolated_cmd(dir.path())
+        .args(["queue", "retry", &first_id.to_string()])
+        .current_dir(&repo)
+        .output()
+        .expect("pending retry");
+    assert!(!pending_retry.status.success(), "pending job was retried");
+
+    let queue_run = isolated_cmd(dir.path())
+        .args(["queue", "run", "--quiet"])
+        .env("PATH", &path_env)
+        .env("PI_FLOW_CONFIG", &global_cfg)
+        .current_dir(&repo)
+        .output()
+        .expect("queue run");
+    assert!(
+        queue_run.status.success(),
+        "queue run stderr: {}",
+        String::from_utf8_lossy(&queue_run.stderr)
+    );
+
+    let store = flow::store::RunStore::open(&db_path).expect("open isolated store");
+    let original = store
+        .get_queue_job(first_id)
+        .unwrap()
+        .expect("original job");
+    assert_eq!(original.status, "done");
+    let log_path = original.log_path.clone().expect("original log path");
+    let log = fs::read_to_string(&log_path).expect("read job log");
+    assert!(
+        log.contains("Would run /plan for: ship $(touch e2e-retry-pwned) && echo 'ok' | cat"),
+        "log was: {log}"
+    );
+    assert!(!repo.join("e2e-retry-pwned").exists());
+    assert!(!store.list_runs_with_summaries(20).unwrap().is_empty());
+
+    let retry_out = isolated_cmd(dir.path())
+        .args(["queue", "retry", &first_id.to_string()])
+        .current_dir(&repo)
+        .output()
+        .expect("retry");
+    assert!(
+        retry_out.status.success(),
+        "retry stderr: {}",
+        String::from_utf8_lossy(&retry_out.stderr)
+    );
+    let retry_stdout = String::from_utf8_lossy(&retry_out.stdout);
+    let retry_id = retry_stdout
+        .trim()
+        .parse::<i64>()
+        .expect("bare numeric retry id");
+    assert!(retry_id > first_id);
+    assert!(!retry_stdout.contains("flow v"));
+
+    let retried = store.get_queue_job(retry_id).unwrap().expect("retry job");
+    assert_eq!(retried.status, "pending");
+    assert_eq!(retried.retried_from_job_id, Some(first_id));
+    assert_eq!(retried.repo_path, original.repo_path);
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(&retried.args_json).unwrap(),
+        raw_args
+    );
+    let unchanged = store.get_queue_job(first_id).unwrap().unwrap();
+    assert_eq!(unchanged.status, "done");
+    assert_eq!(unchanged.log_path, Some(log_path));
+    assert_eq!(unchanged.retried_from_job_id, None);
+
+    let queue_json = json_from_command(
+        isolated_cmd(dir.path())
+            .args(["queue", "--json"])
+            .env("CLICOLOR_FORCE", "1")
+            .current_dir(&repo),
+    );
+    assert_eq!(queue_json["schema_version"], 1);
+    let jobs = queue_json["jobs"].as_array().unwrap();
+    assert_eq!(jobs.len(), 2);
+    let retried_json = jobs.iter().find(|j| j["id"] == retry_id).unwrap();
+    assert_eq!(retried_json["retried_from_job_id"], first_id);
+    assert_eq!(retried_json["status"], "pending");
+    for key in [
+        "id",
+        "status",
+        "repo_path",
+        "args_json",
+        "log_path",
+        "run_id",
+        "retried_from_job_id",
+        "created_at",
+        "started_at",
+        "finished_at",
+        "last_error",
+    ] {
+        assert!(retried_json.get(key).is_some(), "missing field {key}");
+    }
+
+    let list_json = json_from_command(
+        isolated_cmd(dir.path())
+            .args(["queue", "list", "--json", "--status", "pending"])
+            .env("CLICOLOR_FORCE", "1")
+            .current_dir(&repo),
+    );
+    assert_eq!(list_json["schema_version"], 1);
+    let pending_jobs = list_json["jobs"].as_array().unwrap();
+    assert_eq!(pending_jobs.len(), 1);
+    assert_eq!(pending_jobs[0]["id"], retry_id);
+
+    let history_json = json_from_command(
+        isolated_cmd(dir.path())
+            .args(["history", "--json"])
+            .env("CLICOLOR_FORCE", "1")
+            .current_dir(&repo),
+    );
+    assert_eq!(history_json["schema_version"], 1);
+    let runs = history_json["runs"].as_array().unwrap();
+    assert!(!runs.is_empty());
+    for key in ["id", "project", "status", "mode", "timings", "usage"] {
+        assert!(runs[0].get(key).is_some(), "missing history field {key}");
+    }
+    for key in [
+        "pack_ms",
+        "llm_ttft_ms",
+        "llm_total_ms",
+        "tools_ms",
+        "verify_ms",
+        "git_ms",
+        "human_wait_ms",
+    ] {
+        assert!(
+            runs[0]["timings"].get(key).is_some(),
+            "missing timings.{key}"
+        );
+    }
+    for key in [
+        "prompt_tokens",
+        "cached_tokens",
+        "completion_tokens",
+        "reasoning_tokens",
+    ] {
+        assert!(runs[0]["usage"].get(key).is_some(), "missing usage.{key}");
+    }
+
+    let config_json = json_from_command(
+        isolated_cmd(dir.path())
+            .args(["config", "show", "--json"])
+            .env("CLICOLOR_FORCE", "1")
+            .current_dir(&repo),
+    );
+    assert_eq!(config_json["schema_version"], 1);
+    for key in [
+        "providers",
+        "profiles",
+        "workflows",
+        "active_workflow_name",
+        "active_profile_name",
+        "project_name",
+        "available_names",
+    ] {
+        assert!(config_json.get(key).is_some(), "missing config field {key}");
+    }
+    assert_eq!(config_json["active_profile_name"], "local-fast");
+    let names = &config_json["available_names"];
+    assert_eq!(names["profiles"], serde_json::json!(["agy", "local-fast"]));
+    assert_eq!(
+        names["workflows"],
+        serde_json::json!(["agy", "hybrid", "local"])
+    );
+}
