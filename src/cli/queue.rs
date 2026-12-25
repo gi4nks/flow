@@ -339,6 +339,26 @@ pub fn run_queue_with_options(
     quiet: bool,
     job_timeout_secs: u64,
 ) -> Result<(), FlowError> {
+    run_queue_with_options_slots(
+        global_path,
+        cwd,
+        watch,
+        stop_on_fail,
+        quiet,
+        job_timeout_secs,
+        1,
+    )
+}
+
+pub fn run_queue_with_options_slots(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+    job_timeout_secs: u64,
+    slots: usize,
+) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
     if !quiet {
         println!(
@@ -351,7 +371,7 @@ pub fn run_queue_with_options(
     let store = RunStore::open(&db_path)?;
     let exe = std::env::current_exe()
         .map_err(|e| FlowError::Runner(format!("failed to resolve current executable: {e}")))?;
-    run_queue_with_exe_options(
+    run_queue_with_exe_slots(
         &store,
         &state_dir,
         &exe,
@@ -359,6 +379,7 @@ pub fn run_queue_with_options(
         stop_on_fail,
         quiet,
         job_timeout_secs,
+        slots,
     )
 }
 
@@ -371,6 +392,32 @@ pub fn run_queue_with_exe_options(
     quiet: bool,
     job_timeout_secs: u64,
 ) -> Result<(), FlowError> {
+    run_queue_with_exe_slots(
+        store,
+        state_dir,
+        exe,
+        watch,
+        stop_on_fail,
+        quiet,
+        job_timeout_secs,
+        1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_queue_with_exe_slots(
+    store: &RunStore,
+    state_dir: &Path,
+    exe: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+    job_timeout_secs: u64,
+    slots: usize,
+) -> Result<(), FlowError> {
+    if slots == 0 {
+        return Err(FlowError::Usage("slots must be at least 1".into()));
+    }
     let _lock = QueueLock::try_acquire(&state_dir.join("queue.lock"))?;
     let recovered = store.mark_running_queue_interrupted()?;
     if recovered > 0 && !quiet {
@@ -382,6 +429,40 @@ pub fn run_queue_with_exe_options(
     let logs_dir = state_dir.join("queue-logs");
     fs::create_dir_all(&logs_dir)?;
 
+    if slots == 1 {
+        return run_queue_sequential(
+            store,
+            &logs_dir,
+            exe,
+            watch,
+            stop_on_fail,
+            quiet,
+            job_timeout_secs,
+        );
+    }
+    run_queue_parallel(
+        store,
+        &logs_dir,
+        exe,
+        watch,
+        stop_on_fail,
+        quiet,
+        job_timeout_secs,
+        slots,
+    )
+}
+
+/// Strict FIFO sequential coordinator: keeps the snapshot + `mark_queue_job_running`
+/// path in `execute_job` so single-slot output and ordering are unchanged.
+fn run_queue_sequential(
+    store: &RunStore,
+    logs_dir: &Path,
+    exe: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+    job_timeout_secs: u64,
+) -> Result<(), FlowError> {
     let mut failed_repos: HashSet<String> = HashSet::new();
     let mut poll_interval = WATCH_POLL_INITIAL;
     loop {
@@ -403,7 +484,7 @@ pub fn run_queue_with_exe_options(
             break;
         };
 
-        let _ok = execute_job(store, &logs_dir, exe, &job, quiet, job_timeout_secs)?;
+        let _ok = execute_job(store, logs_dir, exe, &job, quiet, job_timeout_secs)?;
         // An explicit stop/cancel is not a failure and must not trip --stop-on-fail.
         if stop_on_fail
             && store
@@ -416,6 +497,162 @@ pub fn run_queue_with_exe_options(
     }
 
     Ok(())
+}
+
+#[derive(Default)]
+struct SlotState {
+    in_flight_repos: HashSet<String>,
+    failed_repos: HashSet<String>,
+}
+
+impl SlotState {
+    fn excluded_repos(&self) -> HashSet<String> {
+        let mut excluded = self.failed_repos.clone();
+        excluded.extend(self.in_flight_repos.iter().cloned());
+        excluded
+    }
+}
+
+async fn sleep_with_shutdown_async(duration: Duration) {
+    let mut remaining = duration;
+    while !shutdown_requested() && !remaining.is_zero() {
+        let step = remaining.min(POLL_STEP);
+        tokio::time::sleep(step).await;
+        remaining = remaining.saturating_sub(step);
+    }
+}
+
+async fn await_slot_task(
+    handle: tokio::task::JoinHandle<Result<bool, FlowError>>,
+) -> Result<(), FlowError> {
+    match handle.await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(FlowError::Runner(format!("queue task panicked: {e}"))),
+    }
+}
+
+async fn drain_finished_slot_tasks(
+    handles: &mut Vec<tokio::task::JoinHandle<Result<bool, FlowError>>>,
+) -> Result<(), FlowError> {
+    let mut active = Vec::with_capacity(handles.len());
+    for handle in handles.drain(..) {
+        if handle.is_finished() {
+            await_slot_task(handle).await?;
+        } else {
+            active.push(handle);
+        }
+    }
+    *handles = active;
+    Ok(())
+}
+
+/// Bounded parallel coordinator on a current-thread tokio runtime. Claims are
+/// atomic and exclude both failed repos (`--stop-on-fail`) and repos currently
+/// in flight (per-repo exclusivity).
+#[allow(clippy::too_many_arguments)]
+fn run_queue_parallel(
+    store: &RunStore,
+    logs_dir: &Path,
+    exe: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+    job_timeout_secs: u64,
+    slots: usize,
+) -> Result<(), FlowError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| FlowError::Runner(format!("failed to build queue runtime: {e}")))?;
+    runtime.block_on(async {
+        let state = Arc::new(Mutex::new(SlotState::default()));
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(slots));
+        let mut handles: Vec<tokio::task::JoinHandle<Result<bool, FlowError>>> = Vec::new();
+        let mut poll_interval = WATCH_POLL_INITIAL;
+
+        loop {
+            if shutdown_requested() {
+                break;
+            }
+            drain_finished_slot_tasks(&mut handles).await?;
+
+            let Ok(permit) = semaphore.clone().try_acquire_owned() else {
+                sleep_with_shutdown_async(POLL_STEP).await;
+                continue;
+            };
+
+            let excluded = state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .excluded_repos();
+            let Some(job) = store.claim_next_pending_job(&excluded)? else {
+                drop(permit);
+                drain_finished_slot_tasks(&mut handles).await?;
+                if watch {
+                    let wait = if handles.is_empty() {
+                        poll_interval
+                    } else {
+                        POLL_STEP
+                    };
+                    sleep_with_shutdown_async(wait).await;
+                    if shutdown_requested() {
+                        break;
+                    }
+                    if handles.is_empty() && poll_interval < WATCH_POLL_MAX {
+                        poll_interval = (poll_interval * 2).min(WATCH_POLL_MAX);
+                    }
+                    continue;
+                }
+                if handles.is_empty() {
+                    break;
+                }
+                sleep_with_shutdown_async(POLL_STEP).await;
+                continue;
+            };
+
+            poll_interval = WATCH_POLL_INITIAL;
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight_repos
+                .insert(job.repo_path.clone());
+
+            let worker_store = store.clone();
+            let worker_state = state.clone();
+            let logs_dir = logs_dir.to_path_buf();
+            let exe = exe.to_path_buf();
+            handles.push(tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let job_id = job.id;
+                let repo_path = job.repo_path.clone();
+                let outcome = execute_claimed_job(
+                    &worker_store,
+                    &logs_dir,
+                    &exe,
+                    &job,
+                    quiet,
+                    job_timeout_secs,
+                );
+                let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
+                st.in_flight_repos.remove(&repo_path);
+                if stop_on_fail
+                    && worker_store
+                        .get_queue_job(job_id)
+                        .is_ok_and(|j| j.is_some_and(|j| j.status == "failed"))
+                {
+                    st.failed_repos.insert(repo_path);
+                }
+                outcome
+            }));
+        }
+
+        // Claiming is shutdown-gated; wait for all in-flight jobs to finish teardown.
+        for handle in handles {
+            await_slot_task(handle).await?;
+        }
+        Ok(())
+    })
 }
 
 fn next_eligible_pending_job(
@@ -681,6 +918,28 @@ fn wait_for_child(
     }
 }
 
+/// Serializes whole stdout/stderr chunk writes across concurrent slot workers.
+static OUTPUT_CHUNK_LOCK: Mutex<()> = Mutex::new(());
+
+struct SyncChunkWriter<W: Write>(W);
+
+impl<W: Write> Write for SyncChunkWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _guard = OUTPUT_CHUNK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _guard = OUTPUT_CHUNK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.flush()
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        let _guard = OUTPUT_CHUNK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        self.0.write_all(buf).and_then(|()| self.0.flush())
+    }
+}
+
 pub fn execute_job(
     store: &RunStore,
     logs_dir: &Path,
@@ -689,10 +948,64 @@ pub fn execute_job(
     quiet: bool,
     job_timeout_secs: u64,
 ) -> Result<bool, FlowError> {
+    execute_job_inner(
+        store,
+        logs_dir,
+        exe,
+        job,
+        quiet,
+        job_timeout_secs,
+        false,
+        false,
+    )
+}
+
+/// Execute a job already atomically claimed by the slots coordinator, adopting
+/// its `log_path` without re-claiming the pending row.
+pub fn execute_claimed_job(
+    store: &RunStore,
+    logs_dir: &Path,
+    exe: &Path,
+    job: &QueueJob,
+    quiet: bool,
+    job_timeout_secs: u64,
+) -> Result<bool, FlowError> {
+    execute_job_inner(
+        store,
+        logs_dir,
+        exe,
+        job,
+        quiet,
+        job_timeout_secs,
+        true,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_job_inner(
+    store: &RunStore,
+    logs_dir: &Path,
+    exe: &Path,
+    job: &QueueJob,
+    quiet: bool,
+    job_timeout_secs: u64,
+    pre_claimed: bool,
+    sync_output: bool,
+) -> Result<bool, FlowError> {
     let log_path = logs_dir.join(format!("{}.log", job.id));
     let log_file = File::create(&log_path)?;
 
-    if !store.mark_queue_job_running(job.id, &log_path.display().to_string())? {
+    if pre_claimed {
+        if !store.attach_queue_job_log(job.id, &log_path.display().to_string())? {
+            let err = "claimed job is no longer running (cancelled?)";
+            store.record_queue_job_stale_error(job.id, err)?;
+            if !quiet {
+                write_stdout_line(&format!("[queue #{}] failed: {err}", job.id))?;
+            }
+            return Ok(false);
+        }
+    } else if !store.mark_queue_job_running(job.id, &log_path.display().to_string())? {
         let err = "job is no longer pending (cancelled?)";
         store.record_queue_job_stale_error(job.id, err)?;
         if !quiet {
@@ -770,10 +1083,26 @@ pub fn execute_job(
                 let stderr_log = shared_log.clone();
 
                 let stdout_thread = std::thread::spawn(move || {
-                    tee_stream(child_stdout, &mut io::stdout(), &stdout_log)
+                    if sync_output {
+                        tee_stream(
+                            child_stdout,
+                            &mut SyncChunkWriter(io::stdout()),
+                            &stdout_log,
+                        )
+                    } else {
+                        tee_stream(child_stdout, &mut io::stdout(), &stdout_log)
+                    }
                 });
                 let stderr_thread = std::thread::spawn(move || {
-                    tee_stream(child_stderr, &mut io::stderr(), &stderr_log)
+                    if sync_output {
+                        tee_stream(
+                            child_stderr,
+                            &mut SyncChunkWriter(io::stderr()),
+                            &stderr_log,
+                        )
+                    } else {
+                        tee_stream(child_stderr, &mut io::stderr(), &stderr_log)
+                    }
                 });
 
                 let status_result = wait_for_child(&mut child, store, job.id, job_timeout_secs);
@@ -1594,5 +1923,208 @@ mod tests {
             String::from_utf8(strip_ansi(summary.as_bytes())).unwrap(),
             "Summary: pending=1 running=0 failed=0 interrupted=0 done=3 cancelled=0"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claimed_job_adopts_log_and_respects_cancellation() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let logs_dir = dir.path().join("queue-logs");
+        fs::create_dir_all(&logs_dir).unwrap();
+
+        let first = enqueue_in_store(
+            &store,
+            &repo,
+            &["-c".into(), "echo claimed-$FLOW_QUEUE_JOB_ID".into()],
+        )
+        .unwrap();
+        let claimed = store
+            .claim_next_pending_job(&HashSet::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, first);
+        assert_eq!(claimed.status, "running");
+        assert!(claimed.started_at.is_some());
+        assert!(claimed.log_path.is_none());
+
+        assert!(
+            execute_claimed_job(&store, &logs_dir, Path::new("/bin/sh"), &claimed, true, 0,)
+                .unwrap()
+        );
+        let done = store.get_queue_job(first).unwrap().unwrap();
+        assert_eq!(done.status, "done");
+        let expected_log = logs_dir.join(format!("{first}.log"));
+        assert_eq!(
+            done.log_path.as_deref(),
+            Some(expected_log.to_str().unwrap())
+        );
+        assert!(fs::read_to_string(expected_log)
+            .unwrap()
+            .contains(&format!("claimed-{first}")));
+
+        let second = enqueue_in_store(&store, &repo, &["-c".into(), "echo late".into()]).unwrap();
+        let claimed_second = store
+            .claim_next_pending_job(&HashSet::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_second.id, second);
+        assert!(store.cancel_running_execution(second).unwrap());
+        assert!(!execute_claimed_job(
+            &store,
+            &logs_dir,
+            Path::new("/bin/sh"),
+            &claimed_second,
+            true,
+            0,
+        )
+        .unwrap());
+        assert_eq!(
+            store.get_queue_job(second).unwrap().unwrap().status,
+            "cancelled"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_queue_with_exe_slots_two_repos_overlap() {
+        let (dir, store) = open_test_store();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let start_a = dir.path().join("start-a");
+        let start_b = dir.path().join("start-b");
+        let done_a = dir.path().join("done-a");
+        let done_b = dir.path().join("done-b");
+
+        let script_a = format!(
+            "echo a > '{}'; i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; echo done > '{}'",
+            start_a.display(),
+            start_b.display(),
+            done_a.display()
+        );
+        let script_b = format!(
+            "echo b > '{}'; i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; echo done > '{}'",
+            start_b.display(),
+            start_a.display(),
+            done_b.display()
+        );
+        let id_a = enqueue_in_store(&store, &repo_a, &["-c".into(), script_a]).unwrap();
+        let id_b = enqueue_in_store(&store, &repo_b, &["-c".into(), script_b]).unwrap();
+
+        run_queue_with_exe_slots(
+            &store,
+            dir.path(),
+            Path::new("/bin/sh"),
+            false,
+            false,
+            true,
+            0,
+            2,
+        )
+        .unwrap();
+
+        for id in [id_a, id_b] {
+            let job = store.get_queue_job(id).unwrap().unwrap();
+            assert_eq!(job.status, "done", "unexpected error: {:?}", job.last_error);
+        }
+        assert!(done_a.exists());
+        assert!(done_b.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_queue_with_exe_slots_never_overlaps_same_repo() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let start_first = dir.path().join("start-first");
+        let start_second = dir.path().join("start-second");
+        let done_first = dir.path().join("done-first");
+        let done_second = dir.path().join("done-second");
+
+        let script_first = format!(
+            "echo first > '{}'; i=0; while [ $i -lt 10 ]; do [ -f '{}' ] && exit 9; sleep 0.05; i=$((i+1)); done; echo done > '{}'",
+            start_first.display(),
+            start_second.display(),
+            done_first.display()
+        );
+        let script_second = format!(
+            "echo second > '{}'; i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; echo done > '{}'",
+            start_second.display(),
+            done_first.display(),
+            done_second.display()
+        );
+        let first = enqueue_in_store(&store, &repo, &["-c".into(), script_first]).unwrap();
+        let second = enqueue_in_store(&store, &repo, &["-c".into(), script_second]).unwrap();
+
+        run_queue_with_exe_slots(
+            &store,
+            dir.path(),
+            Path::new("/bin/sh"),
+            false,
+            false,
+            true,
+            0,
+            2,
+        )
+        .unwrap();
+
+        assert_eq!(store.get_queue_job(first).unwrap().unwrap().status, "done");
+        assert_eq!(store.get_queue_job(second).unwrap().unwrap().status, "done");
+        assert!(done_first.exists());
+        assert!(done_second.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_queue_with_exe_slots_one_slot_preserves_sequential_stop_on_fail() {
+        let (dir, store) = open_test_store();
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let order = dir.path().join("order");
+
+        let j1 = enqueue_in_store(
+            &store,
+            &repo_a,
+            &[
+                "-c".into(),
+                format!("echo one >> '{}'; exit 3", order.display()),
+            ],
+        )
+        .unwrap();
+        let j2 = enqueue_in_store(
+            &store,
+            &repo_a,
+            &["-c".into(), format!("echo two >> '{}'", order.display())],
+        )
+        .unwrap();
+        let j3 = enqueue_in_store(
+            &store,
+            &repo_b,
+            &["-c".into(), format!("echo three >> '{}'", order.display())],
+        )
+        .unwrap();
+
+        run_queue_with_exe_slots(
+            &store,
+            dir.path(),
+            Path::new("/bin/sh"),
+            false,
+            true,
+            true,
+            0,
+            1,
+        )
+        .unwrap();
+
+        assert_eq!(store.get_queue_job(j1).unwrap().unwrap().status, "failed");
+        assert_eq!(store.get_queue_job(j2).unwrap().unwrap().status, "pending");
+        assert_eq!(store.get_queue_job(j3).unwrap().unwrap().status, "done");
+        assert_eq!(fs::read_to_string(order).unwrap(), "one\nthree\n");
     }
 }
