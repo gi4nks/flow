@@ -10,8 +10,8 @@ use crate::integrations::git::{
     is_git_repo_async, merge_workflow_branch, run_git_async,
 };
 use crate::integrations::version::{
-    apply_version_bump, detect_current_version, propose_bump_from_commits,
-    recent_commits_since_last_tag, resolve_bump_level_interactively, BumpRequest,
+    apply_version_bump, collect_change_evidence, detect_current_version,
+    propose_bump_from_evidence, resolve_bump_level_interactively, BumpRequest,
 };
 use crate::runners::tools::run_cmd_bounded_raw;
 use crate::ui::color;
@@ -324,9 +324,9 @@ pub async fn execute_complete_pipeline_with_cache(
                             let Some(cur) = detect_current_version(&repo) else {
                                 return Ok::<_, FlowError>(None);
                             };
-                            let commits = recent_commits_since_last_tag(&repo);
-                            let proposal =
-                                propose_bump_from_commits(&commits, goal_owned.as_deref());
+                            let mut evidence = collect_change_evidence(&repo);
+                            evidence.goal = goal_owned.clone();
+                            let proposal = propose_bump_from_evidence(&evidence);
                             let Some(level) =
                                 resolve_bump_level_interactively(&cur, &proposal, yes)?
                             else {
