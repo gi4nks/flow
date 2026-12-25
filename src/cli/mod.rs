@@ -9,6 +9,8 @@ pub mod loop_cmd;
 pub mod queue;
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use crate::config::{
     effective_max_turns_per_step, expand_tilde, max_prompt_tokens_for_phase, provider_for_phase,
@@ -100,6 +102,10 @@ pub async fn execute_workflow_with_bump(
         let _ = s.set_run_params(id, &run_params);
     }
 
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_handler =
+        spawn_cancellation_handler(store.clone(), run_id.clone(), Arc::clone(&cancel_flag));
+
     let usage_totals = std::sync::Arc::new(std::sync::Mutex::new(TokenUsage::default()));
     ctx_opts.usage_totals = Some(std::sync::Arc::clone(&usage_totals));
     ctx_opts.run_id = run_id.clone();
@@ -109,32 +115,87 @@ pub async fn execute_workflow_with_bump(
 
     let res = run_workflow_with_router(opts, ctx_opts, &router).await;
 
-    if let (Some(s), Some(id)) = (store.as_ref(), run_id.as_deref()) {
-        let final_status = match &res {
-            Ok(_) => "completed",
-            Err(FlowError::Stalled) => "stalled",
-            Err(err) => {
-                let seq = s
-                    .list_events_since(id, 0)
-                    .map(|v| v.last().map(|e| e.seq + 1).unwrap_or(1))
-                    .unwrap_or(1);
-                let payload = serde_json::json!({ "error": err.to_string() }).to_string();
-                let _ = s.append_event(id, seq, "run_failed", &payload);
-                "failed"
-            }
-        };
-        let _ = s.update_run_status(id, final_status);
-        if let Ok(summary) = s.phase_summary(id) {
-            if !summary.is_empty() {
-                println!(
-                    "{}",
-                    crate::ui::color::dim(&format!("Run summary: {summary}"))
-                );
+    if !cancel_flag.load(Ordering::SeqCst) {
+        if let (Some(s), Some(id)) = (store.as_ref(), run_id.as_deref()) {
+            let final_status = match &res {
+                Ok(_) => "completed",
+                Err(FlowError::Stalled) => "stalled",
+                Err(err) => {
+                    let seq = s
+                        .list_events_since(id, 0)
+                        .map(|v| v.last().map(|e| e.seq + 1).unwrap_or(1))
+                        .unwrap_or(1);
+                    let payload = serde_json::json!({ "error": err.to_string() }).to_string();
+                    let _ = s.append_event(id, seq, "run_failed", &payload);
+                    "failed"
+                }
+            };
+            let _ = s.update_run_status(id, final_status);
+            if let Ok(summary) = s.phase_summary(id) {
+                if !summary.is_empty() {
+                    println!(
+                        "{}",
+                        crate::ui::color::dim(&format!("Run summary: {summary}"))
+                    );
+                }
             }
         }
     }
+    if let Some(handler) = cancel_handler {
+        handler.abort();
+    }
 
     res.map(|_| ())
+}
+
+/// Listen for SIGINT/SIGTERM while a workflow is running. SQLite updates happen
+/// inside the async task (never in a POSIX signal handler), then the process
+/// exits with code 143 so the queue worker sees a clean cancellation.
+fn spawn_cancellation_handler(
+    store: Option<RunStore>,
+    run_id: Option<String>,
+    flag: Arc<AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let job_id = std::env::var(queue::FLOW_QUEUE_JOB_ID_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok());
+    if run_id.is_none() && job_id.is_none() {
+        return None;
+    }
+    let store = store?;
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+
+    Some(handle.spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let (Ok(mut sigint), Ok(mut sigterm)) = (
+                signal(SignalKind::interrupt()),
+                signal(SignalKind::terminate()),
+            ) else {
+                return;
+            };
+            tokio::select! {
+                _ = sigint.recv() => {}
+                _ = sigterm.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+        }
+
+        flag.store(true, Ordering::SeqCst);
+        if let Some(id) = run_id.as_deref() {
+            let _ = store.update_run_status_if_running(id, "cancelled");
+        }
+        if let Some(job_id) = job_id {
+            let _ = store.finish_queue_job_if_running(job_id, "cancelled", None);
+        }
+        std::process::exit(143);
+    }))
 }
 
 pub fn context_options_from(cfg: &ResolvedConfig) -> ContextOptions {
