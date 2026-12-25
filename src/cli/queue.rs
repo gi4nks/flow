@@ -144,9 +144,48 @@ pub fn enqueue_in_store(store: &RunStore, cwd: &Path, args: &[String]) -> Result
             repo_dir.display()
         )));
     }
-    let args_json = serde_json::to_string(args)
+    let args = with_auto_bump(args);
+    let args_json = serde_json::to_string(&args)
         .map_err(|e| FlowError::Usage(format!("failed to serialize args: {e}")))?;
     store.enqueue_job(&repo_dir.display().to_string(), &args_json)
+}
+
+/// Append `--bump auto` to workflow arguments unless a bump flag is already
+/// present. Non-workflow subcommands are left untouched.
+pub fn with_auto_bump(args: &[String]) -> Vec<String> {
+    const NON_WORKFLOW_SUBCOMMANDS: &[&str] = &[
+        "analyze",
+        "config",
+        "queue",
+        "complete",
+        "history",
+        "context",
+        "doctor",
+        "setup",
+        "init",
+        "craft",
+        "archive",
+        "benchmark",
+        "help",
+        "loop",
+    ];
+
+    let mut out = args.to_vec();
+    if args
+        .first()
+        .is_some_and(|first| NON_WORKFLOW_SUBCOMMANDS.contains(&first.as_str()))
+    {
+        return out;
+    }
+    if args
+        .iter()
+        .any(|arg| arg == "--bump" || arg.starts_with("--bump="))
+    {
+        return out;
+    }
+    out.push("--bump".to_string());
+    out.push("auto".to_string());
+    out
 }
 
 /// Re-enqueue a finished queue job with the same repository and raw arguments
@@ -1386,6 +1425,104 @@ mod tests {
             args
         );
         assert_eq!(job.status, "pending");
+    }
+
+    #[test]
+    fn enqueue_in_store_injects_auto_bump_and_preserves_explicit_bump() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let args = vec!["--complete".to_string(), "ship it".to_string()];
+        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+        let job = store.get_queue_job(id).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&job.args_json).unwrap(),
+            with_auto_bump(&args)
+        );
+        assert_eq!(goal_from_args(&with_auto_bump(&args)), "ship it");
+
+        let explicit = vec![
+            "--dry-run".to_string(),
+            "--bump".to_string(),
+            "minor".to_string(),
+            "ship it".to_string(),
+        ];
+        let explicit_id = enqueue_in_store(&store, &repo, &explicit).unwrap();
+        let explicit_job = store.get_queue_job(explicit_id).unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&explicit_job.args_json).unwrap(),
+            explicit
+        );
+    }
+
+    #[test]
+    fn with_auto_bump_appends_only_for_workflow_invocations() {
+        let s = |items: &[&str]| items.iter().map(|v| v.to_string()).collect::<Vec<String>>();
+
+        assert_eq!(
+            with_auto_bump(&s(&["--complete", "ship it"])),
+            s(&["--complete", "ship it", "--bump", "auto"])
+        );
+        assert_eq!(
+            with_auto_bump(&s(&["--dry-run", "ship it"])),
+            s(&["--dry-run", "ship it", "--bump", "auto"])
+        );
+        assert_eq!(with_auto_bump(&[]), s(&["--bump", "auto"]));
+
+        for with_flag in [
+            vec!["--bump", "patch", "ship it"],
+            vec!["--bump=major", "ship it"],
+            vec!["--bump=skip"],
+            vec!["--bump"],
+        ] {
+            assert_eq!(with_auto_bump(&s(&with_flag)), s(&with_flag));
+        }
+
+        for subcommand in [
+            "analyze",
+            "config",
+            "queue",
+            "complete",
+            "history",
+            "context",
+            "doctor",
+            "setup",
+            "init",
+            "craft",
+            "archive",
+            "benchmark",
+            "help",
+            "loop",
+        ] {
+            let args = s(&[subcommand, "--dry-run"]);
+            assert_eq!(
+                with_auto_bump(&args),
+                args,
+                "unexpected injection for {subcommand}"
+            );
+        }
+    }
+
+    #[test]
+    fn goal_from_args_strips_injected_auto_bump() {
+        let args: Vec<String> = [
+            "--complete",
+            "--dry-run",
+            "ship the feature",
+            "--bump",
+            "auto",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(goal_from_args(&args), "ship the feature");
+
+        let eq_args: Vec<String> = ["--bump=auto", "ship it"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(goal_from_args(&eq_args), "ship it");
     }
 
     #[test]
