@@ -92,6 +92,14 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [1.3.9] (2026-12-25)
+
+* 393eb19 chore(flow): complete remaining changes
+* 780c6b9 feat(flow): T3 — Add focused regression tests in `tests/engine_test.rs` with a configurable mock runner whose first PLAN call writes source-file mutations plus a `PLAN.md` with zero unchecked tasks (or no `PLAN.md`) and whose second call writes a valid `PLAN.md` with unchecked tasks; assert the retry occurs, the strict no-edit instruction appears in the retry prompt, accidental mutations are reverted when the run started clean, pre-existing user dirty work is NOT reverted (and no cleanup/retry happens on a dirty start), and a persistent zero-task PLAN fails closed with the revert note.
+* 695e3b0 feat(flow): T2 — Harden `run_plan_phase` in `src/engine/mod.rs`: record `started_clean = !has_dirty_code_changes_async(&opts.repo_dir).await?` before the first PLAN invocation; treat `!plan_path.is_file()`, `plan_io::read_plan(plan_path).count_remaining() == 0`, or (`started_clean && has_dirty_code_changes_async(&opts.repo_dir).await?`) as a PLAN failure; on failure when `started_clean`, call the revert helper, remove transient `PLAN.md`/`PROGRESS.md`, emit a concise warning, and retry PLAN ONCE with the exact appended instruction `IMPORTANT: PLAN phase may ONLY create PLAN.md in the repository root. Do NOT edit, create, or delete any other file and do NOT run mutating commands. Write 2-5 unchecked tasks (`- [ ] **T1**: ...
+* 1acd598 feat(flow): T1 — Add a small async helper `revert_plan_working_tree_async` (or equivalent) in `src/integrations/git.rs` that, when called solely for a clean-start run, runs `git checkout -- .` and `git clean -fd` via `run_git_async`, returning `Result<(), FlowError>` on failure and safely no-oping when `repo_dir` is not a git repo; keep existing git helpers untouched.
+
+
 ## [1.3.8] (2026-12-24)
 
 * c013c35 chore(flow): complete remaining changes
