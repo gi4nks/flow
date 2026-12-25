@@ -222,6 +222,38 @@ pub fn cancel_in_store(store: &RunStore, id: i64) -> Result<(), FlowError> {
     }
 }
 
+/// Stop a running queue job by signalling its process group and reconciling
+/// runs + queue status to `cancelled` if the child did not update them.
+pub fn stop(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<(), FlowError> {
+    let resolved = load_resolved_config(global_path, cwd)?;
+    println!(
+        "{}",
+        color::banner(&format_startup_header("queue", &resolved.project_name))
+    );
+    let db_path = expand_tilde(&resolved.global.state.db_path);
+    let store = RunStore::open(&db_path)?;
+    stop_in_store(&store, id)?;
+    write_stdout_line(&format!("Stopped queue job {id}."))?;
+    Ok(())
+}
+
+pub fn stop_in_store(store: &RunStore, id: i64) -> Result<(), FlowError> {
+    let job = store
+        .get_queue_job(id)?
+        .ok_or_else(|| FlowError::Usage(format!("queue job {id} not found")))?;
+    if job.status != "running" {
+        return Err(FlowError::Usage(format!(
+            "queue job {id} cannot be stopped (status: {})",
+            job.status
+        )));
+    }
+    if let Some((pid, pgid)) = store.get_queue_job_process(id)? {
+        stop_process_group(pid, pgid);
+    }
+    store.cancel_running_execution(id)?;
+    Ok(())
+}
+
 pub fn remove(
     global_path: Option<&Path>,
     cwd: &Path,
@@ -444,6 +476,42 @@ fn short_command(cmd: &str) -> String {
 }
 
 const CANCEL_SIGTERM_GRACE: Duration = Duration::from_secs(2);
+const STOP_SIGTERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Send SIGTERM to the recorded process group, wait a bounded grace while
+/// polling for it to exit, then escalate to SIGKILL. Stale or mismatched
+/// pid/pgid values are ignored so an unrelated process group is never signalled.
+#[cfg(unix)]
+fn stop_process_group(pid: i32, pgid: i32) {
+    if pid <= 0 || pid != pgid || !process_group_alive(pgid) {
+        return;
+    }
+    unsafe {
+        libc::kill(-pgid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + STOP_SIGTERM_GRACE;
+    while process_group_alive(pgid) && Instant::now() < deadline {
+        std::thread::sleep(POLL_STEP);
+    }
+    if process_group_alive(pgid) {
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+        let deadline = Instant::now() + POLL_STEP * 2;
+        while process_group_alive(pgid) && Instant::now() < deadline {
+            std::thread::sleep(POLL_STEP);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_group_alive(pgid: i32) -> bool {
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn stop_process_group(_pid: i32, _pgid: i32) {}
 
 enum ChildOutcome {
     Done,
@@ -679,6 +747,16 @@ pub fn execute_job(
     };
 
     match result {
+        // A terminal `cancelled` written by the child or `queue stop` must not be
+        // overwritten by the worker's later done/failed outcome.
+        ChildOutcome::Done | ChildOutcome::Failed(_)
+            if store.is_queue_job_cancelled(job.id).unwrap_or(false) =>
+        {
+            if !quiet {
+                write_stdout_line(&format!("[queue #{}] cancelled", job.id))?;
+            }
+            Ok(false)
+        }
         ChildOutcome::Done => {
             store.finish_queue_job(job.id, "done", None)?;
             if !quiet {

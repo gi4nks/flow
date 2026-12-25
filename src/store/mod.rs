@@ -1032,10 +1032,11 @@ impl RunStore {
             .query_row(
                 "SELECT run_id FROM queue WHERE id = ?1 AND status = 'running'",
                 params![id],
-                |row| row.get(0),
+                |row| row.get::<_, Option<String>>(0),
             )
             .optional()
-            .map_err(map_sql)?;
+            .map_err(map_sql)?
+            .flatten();
         let changed = tx
             .execute(
                 "UPDATE queue SET status = 'cancelled', finished_at = ?1

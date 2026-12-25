@@ -243,6 +243,11 @@ pub enum QueueAction {
         /// Job ID to cancel
         id: i64,
     },
+    /// Stop a running queued job by ID
+    Stop {
+        /// Job ID to stop
+        id: i64,
+    },
     /// Remove a queued job by ID
     Remove {
         /// Job ID to remove
@@ -358,6 +363,7 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             Some(QueueAction::Cancel { id }) => {
                 cli::queue::cancel(global_path.as_deref(), &cwd, id)
             }
+            Some(QueueAction::Stop { id }) => cli::queue::stop(global_path.as_deref(), &cwd, id),
             Some(QueueAction::Remove {
                 id,
                 force,
