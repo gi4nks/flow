@@ -230,6 +230,62 @@ async fn split_system_user_prompt_places_injected_sections_in_system_prefix() {
 }
 
 #[test]
+fn craft_synthesize_rules_precede_dynamic_blocks_and_split_into_system_user() {
+    let tpl = load_prompt_from("craft_synthesize", None).unwrap();
+
+    let pos_rules = tpl.find("Strict output rules:").unwrap();
+    let pos_idea = tpl.find("Original idea:").unwrap();
+    let pos_questions = tpl.find("Context and questions:").unwrap();
+    let pos_answers = tpl.find("User answers:").unwrap();
+    assert!(
+        pos_rules < pos_idea && pos_idea < pos_questions && pos_questions < pos_answers,
+        "craft_synthesize: expected Strict output rules < Original idea < Context and questions < User answers"
+    );
+
+    let tool_rule =
+        "Do NOT make tool calls unless a single targeted verification is strictly necessary";
+    for rule in [
+        "All context needed is already provided",
+        tool_rule,
+        "never re-read files already read in phase 1",
+        "200–600 characters",
+    ] {
+        assert!(tpl.contains(rule), "craft_synthesize: missing {rule:?}");
+    }
+    assert!(tpl.find(tool_rule).unwrap() < pos_rules);
+
+    let idea = "Add CSV export to RecipesClient";
+    let questions = "Questions (3 to 5):\n1A) Export button in toolbar (recommended)";
+    let answers = "1A, 2B";
+    let prompt = tpl
+        .replace("$IDEA", idea)
+        .replace("$QUESTIONS", questions)
+        .replace("$ANSWERS", answers);
+    assert!(!prompt.contains('$'));
+
+    let (sys, user) = split_system_user_prompt(&prompt);
+    let sys = sys.expect("craft_synthesize: expected static system prefix");
+    assert!(
+        sys.contains("Strict output rules:"),
+        "rules missing from sys"
+    );
+    assert!(sys.contains(tool_rule), "tool-waste rule missing from sys");
+    assert!(
+        sys.contains("200–600 characters"),
+        "length target missing from sys"
+    );
+    for block in ["Original idea:", "Context and questions:", "User answers:"] {
+        assert!(!sys.contains(block), "{block} leaked into sys");
+    }
+    assert!(!sys.contains(idea), "dynamic idea leaked into sys");
+    assert!(user.starts_with("Original idea:\n"));
+    assert_eq!(
+        user,
+        format!("Original idea:\n{idea}\n\nContext and questions:\n{questions}\n\nUser answers:\n{answers}\n")
+    );
+}
+
+#[test]
 fn prompt_contracts_enforce_chunking_context_first_and_output_formats() {
     let analyze = template("analyze");
     let craft = template("craft_questions");
