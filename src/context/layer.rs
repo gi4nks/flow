@@ -1,6 +1,7 @@
 use crate::config::ContextConfig;
 use crate::error::FlowError;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 type FlowResult<T> = std::result::Result<T, FlowError>;
 
@@ -389,4 +390,210 @@ pub fn build_context_sync_prompt(
         cfg.file,
         current.trim()
     )
+}
+
+/// Deterministic, bounded listing of git-tracked files, capped to `limit` lines.
+/// Returns `None` outside a git repo, on timeout, or when no tracked files remain.
+pub async fn repo_file_map(repo_dir: &Path, limit: usize) -> Option<String> {
+    let mut child = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["ls-files"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    let stdout_fut = crate::runners::tools::drain_limited(child.stdout.take(), 256 * 1024);
+    let wait_fut = child.wait();
+    let (stdout, status) = tokio::time::timeout(Duration::from_secs(15), async {
+        (stdout_fut.await, wait_fut.await)
+    })
+    .await
+    .ok()?;
+    if !status.ok()?.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&stdout);
+    let files: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && *l != "PLAN.md" && *l != "PROGRESS.md")
+        .collect();
+    if files.is_empty() {
+        return None;
+    }
+    // Deterministic alphabetical order (no goal-based ranking) so prompts keep
+    // a stable prefix for KV cache reuse across runs.
+    let total = files.len();
+    let mut sorted: Vec<&str> = files;
+    sorted.sort_unstable();
+    let shown: Vec<&str> = sorted.iter().copied().take(limit).collect();
+    let mut text = shown.join("\n");
+    if total > limit {
+        text.push_str(&format!("\n... ({} more files)", total - limit));
+    }
+    Some(text)
+}
+
+/// Renders a prompt template with the bounded Context Layer injected into the
+/// static prefix, keeping the dynamic value at the tail for prefix-cache reuse.
+///
+/// `$@` marks the dynamic value position (typically on the last line, e.g.
+/// `Requirement:\n$@`). `## Context Layer`, `## Repository Files`, and an
+/// optional `extra_prefix` (e.g. `## Historical Context`) are appended to the
+/// static prefix before the dynamic suffix. When `$@` is absent, a
+/// `Requirement:\n<dynamic_value>` suffix is appended instead.
+pub async fn render_prompt_with_context(
+    repo_dir: &Path,
+    cfg: &ContextConfig,
+    template: &str,
+    extra_prefix: Option<&str>,
+    dynamic_value: &str,
+) -> String {
+    let (static_prefix, dynamic_suffix) = match template.split_once("$@") {
+        Some((head, tail)) => {
+            let head = head.trim_end();
+            // Keep a trailing label line (e.g. `Requirement:`) adjacent to the
+            // dynamic value so injected context stays in the static prefix.
+            let (prefix, label) = match head.rsplit_once("\n\n") {
+                Some((prefix, label))
+                    if !label.contains('\n') && label.trim_end().ends_with(':') =>
+                {
+                    (prefix, format!("{}\n", label.trim_end()))
+                }
+                _ => (head, String::new()),
+            };
+            (
+                prefix.trim_end().to_string(),
+                Some(format!("{label}$@{tail}").replace("$@", dynamic_value)),
+            )
+        }
+        None => (template.trim_end().to_string(), None),
+    };
+
+    let mut prompt = static_prefix;
+    if let Some(ctx_layer) = load_context_index(repo_dir, cfg) {
+        prompt.push_str(&format!("\n\n## Context Layer\n{ctx_layer}"));
+    }
+    if let Some(file_map) = repo_file_map(repo_dir, 120).await {
+        prompt.push_str(&format!("\n\n## Repository Files\n{file_map}"));
+    }
+    if let Some(extra) = extra_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        prompt.push_str(&format!("\n\n{extra}"));
+    }
+    match dynamic_suffix {
+        Some(suffix) => prompt.push_str(&format!(
+            "\n\n{}",
+            suffix.trim_start_matches('\n').trim_end()
+        )),
+        None => prompt.push_str(&format!("\n\nRequirement:\n{dynamic_value}")),
+    }
+    prompt
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_git_repo(repo_dir: &Path) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["init", "-q"])
+            .status()
+            .expect("run git init");
+        assert!(status.success());
+    }
+
+    fn stage_files(repo_dir: &Path) {
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo_dir)
+            .args(["add", "-A"])
+            .status()
+            .expect("run git add");
+        assert!(status.success());
+    }
+
+    #[tokio::test]
+    async fn repo_file_map_is_deterministic_bounded_and_graceful() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(repo_file_map(dir.path(), 10).await, None);
+
+        init_git_repo(dir.path());
+        std::fs::write(dir.path().join("PLAN.md"), "plan").unwrap();
+        std::fs::write(dir.path().join("PROGRESS.md"), "progress").unwrap();
+        for name in ["src/c.rs", "src/a.rs", "src/b.rs"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "content").unwrap();
+        }
+        stage_files(dir.path());
+
+        assert_eq!(
+            repo_file_map(dir.path(), 2).await,
+            Some("src/a.rs\nsrc/b.rs\n... (1 more files)".to_string())
+        );
+        assert_eq!(
+            repo_file_map(dir.path(), 10).await,
+            Some("src/a.rs\nsrc/b.rs\nsrc/c.rs".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn render_prompt_with_context_injects_context_before_dynamic_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let cfg = ContextConfig::default();
+        std::fs::write(repo.join("CONTEXT.md"), "# Repo Context\nKeep it lean.").unwrap();
+        std::fs::create_dir_all(repo.join("docs/adr")).unwrap();
+        std::fs::write(
+            repo.join("docs/adr/001-example.md"),
+            "# ADR 001: Example\n\nAccepted.",
+        )
+        .unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), "pub fn go() {}").unwrap();
+        init_git_repo(repo);
+        stage_files(repo);
+
+        let template = "Static instructions.\n\nRequirement:\n$@";
+        let prompt = render_prompt_with_context(
+            repo,
+            &cfg,
+            template,
+            Some("## Historical Context\nPast notes"),
+            "Build feature X",
+        )
+        .await;
+
+        assert!(!prompt.contains("$@"));
+        assert!(prompt.starts_with("Static instructions."));
+        let pos_ctx = prompt.find("## Context Layer").unwrap();
+        let pos_files = prompt.find("## Repository Files").unwrap();
+        let pos_extra = prompt.find("## Historical Context\nPast notes").unwrap();
+        let pos_req = prompt.find("Requirement:\nBuild feature X").unwrap();
+        assert!(pos_ctx < pos_files);
+        assert!(pos_files < pos_extra);
+        assert!(pos_extra < pos_req);
+        assert!(prompt[pos_ctx..pos_files].contains("Keep it lean."));
+        assert!(prompt[pos_ctx..pos_files].contains("001-example.md"));
+        assert!(prompt[pos_files..pos_extra].contains("src/lib.rs"));
+        assert!(prompt.ends_with("Requirement:\nBuild feature X"));
+    }
+
+    #[tokio::test]
+    async fn render_prompt_with_context_falls_back_when_placeholder_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = render_prompt_with_context(
+            dir.path(),
+            &ContextConfig::default(),
+            "Static instructions.",
+            None,
+            "Goal Y",
+        )
+        .await;
+        assert_eq!(prompt, "Static instructions.\n\nRequirement:\nGoal Y");
+    }
 }
