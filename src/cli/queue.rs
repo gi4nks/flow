@@ -512,6 +512,22 @@ impl SlotState {
     }
 }
 
+/// Ensures an in-flight repository slot is always released, even on panic.
+struct InFlightRepoGuard {
+    state: Arc<Mutex<SlotState>>,
+    repo_path: String,
+}
+
+impl Drop for InFlightRepoGuard {
+    fn drop(&mut self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .in_flight_repos
+            .remove(&self.repo_path);
+    }
+}
+
 async fn sleep_with_shutdown_async(duration: Duration) {
     let mut remaining = duration;
     while !shutdown_requested() && !remaining.is_zero() {
@@ -533,17 +549,22 @@ async fn await_slot_task(
 
 async fn drain_finished_slot_tasks(
     handles: &mut Vec<tokio::task::JoinHandle<Result<bool, FlowError>>>,
-) -> Result<(), FlowError> {
+    first_error: &mut Option<FlowError>,
+) {
     let mut active = Vec::with_capacity(handles.len());
     for handle in handles.drain(..) {
         if handle.is_finished() {
-            await_slot_task(handle).await?;
+            if let Err(err) = await_slot_task(handle).await {
+                eprintln!("[queue] slot task failed: {err}");
+                if first_error.is_none() {
+                    *first_error = Some(err);
+                }
+            }
         } else {
             active.push(handle);
         }
     }
     *handles = active;
-    Ok(())
 }
 
 /// Bounded parallel coordinator on a current-thread tokio runtime. Claims are
@@ -568,6 +589,7 @@ fn run_queue_parallel(
         let state = Arc::new(Mutex::new(SlotState::default()));
         let semaphore = Arc::new(tokio::sync::Semaphore::new(slots));
         let mut handles: Vec<tokio::task::JoinHandle<Result<bool, FlowError>>> = Vec::new();
+        let mut first_error: Option<FlowError> = None;
         let mut poll_interval = WATCH_POLL_INITIAL;
 
         loop {
@@ -575,7 +597,7 @@ fn run_queue_parallel(
                 break;
             }
             let had_in_flight = !handles.is_empty();
-            drain_finished_slot_tasks(&mut handles).await?;
+            drain_finished_slot_tasks(&mut handles, &mut first_error).await;
 
             let Ok(permit) = semaphore.clone().try_acquire_owned() else {
                 sleep_with_shutdown_async(POLL_STEP).await;
@@ -588,7 +610,7 @@ fn run_queue_parallel(
                 .excluded_repos();
             let Some(job) = store.claim_next_pending_job(&excluded)? else {
                 drop(permit);
-                drain_finished_slot_tasks(&mut handles).await?;
+                drain_finished_slot_tasks(&mut handles, &mut first_error).await;
                 if watch {
                     let wait = if handles.is_empty() {
                         poll_interval
@@ -631,6 +653,10 @@ fn run_queue_parallel(
                 let _permit = permit;
                 let job_id = job.id;
                 let repo_path = job.repo_path.clone();
+                let _repo_guard = InFlightRepoGuard {
+                    state: worker_state.clone(),
+                    repo_path: repo_path.clone(),
+                };
                 let outcome = execute_claimed_job(
                     &worker_store,
                     &logs_dir,
@@ -639,14 +665,16 @@ fn run_queue_parallel(
                     quiet,
                     job_timeout_secs,
                 );
-                let mut st = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                st.in_flight_repos.remove(&repo_path);
                 if stop_on_fail
                     && worker_store
                         .get_queue_job(job_id)
                         .is_ok_and(|j| j.is_some_and(|j| j.status == "failed"))
                 {
-                    st.failed_repos.insert(repo_path);
+                    worker_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .failed_repos
+                        .insert(repo_path);
                 }
                 outcome
             }));
@@ -654,9 +682,17 @@ fn run_queue_parallel(
 
         // Claiming is shutdown-gated; wait for all in-flight jobs to finish teardown.
         for handle in handles {
-            await_slot_task(handle).await?;
+            if let Err(err) = await_slot_task(handle).await {
+                eprintln!("[queue] slot task failed: {err}");
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
-        Ok(())
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     })
 }
 
@@ -2232,5 +2268,58 @@ mod tests {
         assert_eq!(store.get_queue_job(j2).unwrap().unwrap().status, "pending");
         assert_eq!(store.get_queue_job(j3).unwrap().unwrap().status, "done");
         assert_eq!(fs::read_to_string(order).unwrap(), "one\nthree\n");
+    }
+
+    #[test]
+    fn in_flight_repo_guard_releases_repo_on_panic() {
+        let state = Arc::new(Mutex::new(SlotState::default()));
+        state
+            .lock()
+            .unwrap()
+            .in_flight_repos
+            .insert("/tmp/repo-x".into());
+
+        let state_clone = state.clone();
+        let res = std::panic::catch_unwind(move || {
+            let _guard = InFlightRepoGuard {
+                state: state_clone,
+                repo_path: "/tmp/repo-x".into(),
+            };
+            panic!("simulated slot panic");
+        });
+        assert!(res.is_err());
+        assert!(!state
+            .lock()
+            .unwrap()
+            .in_flight_repos
+            .contains("/tmp/repo-x"));
+    }
+
+    #[test]
+    fn drain_finished_slot_tasks_preserves_running_tasks_on_error() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let failed = tokio::spawn(async { Err(FlowError::Runner("boom".into())) });
+            let pending = tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Ok(true)
+            });
+            // Let the failing task complete before draining.
+            while !failed.is_finished() {
+                tokio::task::yield_now().await;
+            }
+            let mut handles = vec![failed, pending];
+            let mut first_error = None;
+            drain_finished_slot_tasks(&mut handles, &mut first_error).await;
+
+            assert!(first_error.is_some());
+            assert_eq!(handles.len(), 1, "running task must remain tracked");
+            for h in handles {
+                assert!(await_slot_task(h).await.is_ok());
+            }
+        });
     }
 }
