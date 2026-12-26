@@ -173,13 +173,28 @@ pub async fn run_with_options(
         .to_string(),
     );
     let timeout_sec = timeout_sec_for_phase(&resolved, PhaseKind::Plan);
+    let thinking = {
+        let raw = resolved.active_profile.step_thinking.trim();
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw.to_string())
+        }
+    };
     let output_text = if graph {
-        let raw =
-            run_readonly_prompt_silent_with_turns(&router, cwd, prompt, timeout_sec, max_turns)
-                .await?;
+        let raw = run_readonly_prompt_silent_with_turns(
+            &router,
+            cwd,
+            prompt,
+            timeout_sec,
+            max_turns,
+            thinking,
+        )
+        .await?;
         build_graph_plan(&raw)?
     } else {
-        run_readonly_prompt_with_turns(&router, cwd, prompt, timeout_sec, max_turns).await?
+        run_readonly_prompt_with_turns(&router, cwd, prompt, timeout_sec, max_turns, thinking)
+            .await?
     };
 
     emit(format!(

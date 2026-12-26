@@ -257,7 +257,7 @@ pub async fn run_readonly_prompt(
     prompt: String,
     timeout_sec: u64,
 ) -> Result<String, FlowError> {
-    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, true, None).await
+    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, true, None, None).await
 }
 
 pub async fn run_readonly_prompt_with_turns(
@@ -266,8 +266,18 @@ pub async fn run_readonly_prompt_with_turns(
     prompt: String,
     timeout_sec: u64,
     max_turns: Option<usize>,
+    thinking: Option<String>,
 ) -> Result<String, FlowError> {
-    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, true, max_turns).await
+    run_readonly_prompt_with_render(
+        router,
+        repo_dir,
+        prompt,
+        timeout_sec,
+        true,
+        max_turns,
+        thinking,
+    )
+    .await
 }
 
 /// Same read-only `PhaseRequest`, but suppresses stdout event rendering so a
@@ -278,7 +288,7 @@ pub async fn run_readonly_prompt_silent(
     prompt: String,
     timeout_sec: u64,
 ) -> Result<String, FlowError> {
-    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, false, None).await
+    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, false, None, None).await
 }
 
 pub async fn run_readonly_prompt_silent_with_turns(
@@ -287,8 +297,18 @@ pub async fn run_readonly_prompt_silent_with_turns(
     prompt: String,
     timeout_sec: u64,
     max_turns: Option<usize>,
+    thinking: Option<String>,
 ) -> Result<String, FlowError> {
-    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, false, max_turns).await
+    run_readonly_prompt_with_render(
+        router,
+        repo_dir,
+        prompt,
+        timeout_sec,
+        false,
+        max_turns,
+        thinking,
+    )
+    .await
 }
 
 async fn run_readonly_prompt_with_render(
@@ -298,6 +318,7 @@ async fn run_readonly_prompt_with_render(
     timeout_sec: u64,
     render: bool,
     max_turns: Option<usize>,
+    thinking: Option<String>,
 ) -> Result<String, FlowError> {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     let render_handle = if render {
@@ -318,7 +339,7 @@ async fn run_readonly_prompt_with_render(
                 disable_extensions: true,
                 disable_mcp: true,
                 tool_access: ToolAccess::ReadOnly,
-                thinking: Some("low".to_string()),
+                thinking,
                 timeout_sec,
                 max_turns,
             },
