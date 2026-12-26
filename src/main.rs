@@ -157,7 +157,7 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Show token-throughput statistics over recent phases (read-only)
+    /// Show model-centric run and token-throughput statistics (read-only)
     Stats {
         /// Look back this many days (must be > 0)
         #[arg(
