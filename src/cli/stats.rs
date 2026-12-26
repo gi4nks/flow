@@ -7,11 +7,10 @@ use serde::{Deserialize, Serialize};
 use crate::config::{expand_tilde, load_resolved_config, Config, ResolvedConfig};
 use crate::error::FlowError;
 use crate::store::{
-    read_stats_phases_since, StatsPhaseRow, StatsPhaseUsageRow, StatsRunRow, StatsSnapshot,
+    read_stats_snapshot_since, StatsPhaseRow, StatsPhaseUsageRow, StatsRunRow, StatsSnapshot,
 };
 use crate::ui::color;
 
-use super::json_output::print_json;
 use super::write_stdout_line;
 
 pub const STATS_JSON_SCHEMA_VERSION: u32 = 1;
@@ -277,10 +276,16 @@ pub fn render_human(report: &StatsJsonOutput) -> String {
 pub fn run(global_path: Option<&Path>, cwd: &Path, days: i64, json: bool) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
     let db_path = expand_tilde(&resolved.global.state.db_path);
-    let phases = read_stats_phases_since(&db_path, days)?;
-    let report = build_report(&phases, days, Utc::now().to_rfc3339());
+    let snapshot = read_stats_snapshot_since(&db_path, days)?;
+    let report = build_model_report(
+        &snapshot,
+        &resolved,
+        &resolved.active_profile_name,
+        days,
+        Utc::now().to_rfc3339(),
+    );
     if json {
-        return print_json(&report);
+        return write_stdout_line(&render_model_json(&report)?);
     }
     eprintln!(
         "{}",
@@ -289,7 +294,7 @@ pub fn run(global_path: Option<&Path>, cwd: &Path, days: i64, json: bool) -> Res
             report.schema_version
         ))
     );
-    for line in render_human(&report).lines() {
+    for line in render_model_human(&report).lines() {
         write_stdout_line(line)?;
     }
     Ok(())
