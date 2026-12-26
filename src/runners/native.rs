@@ -624,6 +624,7 @@ const DYNAMIC_SECTION_MARKERS: &[&str] = &[
     "\nRequirement:",
     "\nUser request:",
     "\nUser idea:",
+    "\nOriginal idea:",
 ];
 
 /// Splits a prompt into an optional static `system` prefix and a dynamic `user` suffix.
@@ -1777,6 +1778,30 @@ mod native_runner_test {
         let (sys, user) = split_system_user_prompt(prompt);
         assert_eq!(sys, Some("Static rules here."));
         assert_eq!(user, "User idea: a small CLI.");
+
+        let prompt =
+            "Static rules here.\nOriginal idea:\n$IDEA\n\nContext and questions:\n$QUESTIONS";
+        let (sys, user) = split_system_user_prompt(prompt);
+        assert_eq!(sys, Some("Static rules here."));
+        assert_eq!(
+            user,
+            "Original idea:\n$IDEA\n\nContext and questions:\n$QUESTIONS"
+        );
+
+        // Craft's real prompt keeps static rules in the system prefix and all
+        // dynamic blocks in the user suffix for prefix/KV cache reuse.
+        let craft = include_str!("../../prompts/craft_synthesize.md");
+        let (sys, user) = split_system_user_prompt(craft);
+        let sys = sys.expect("craft prompt must have a static system prefix");
+        assert!(sys.contains("Strict output rules:"));
+        assert!(sys.contains("200–600 characters"));
+        assert!(sys.contains("never re-read files already read in phase 1"));
+        assert!(user.starts_with("Original idea:\n$IDEA"));
+        assert!(user.contains("Context and questions:\n$QUESTIONS"));
+        assert!(user.contains("User answers:\n$ANSWERS"));
+        assert!(
+            craft.find("Strict output rules:").unwrap() < craft.find("Original idea:").unwrap()
+        );
     }
 
     #[test]

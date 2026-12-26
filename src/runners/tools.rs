@@ -583,31 +583,11 @@ where
                     buf.extend_from_slice(&chunk[..n.min(remaining)]);
                 }
             }
-            // SIGCHLD from spawned test processes can interrupt reads (Tokio's
-            // signal handlers do not set SA_RESTART). Retry instead of dropping
-            // the pipe early, which would send SIGPIPE/BrokenPipe to the child.
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                let _ = std::io::Write::write_all(
-                    &mut std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/opencode/drain_errors.log")
-                        .unwrap(),
-                    format!("EINTR\n").as_bytes(),
-                );
-                continue;
-            }
-            Err(e) => {
-                let _ = std::io::Write::write_all(
-                    &mut std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open("/tmp/opencode/drain_errors.log")
-                        .unwrap(),
-                    format!("ERR kind={:?} raw={:?} msg={}\n", e.kind(), e.raw_os_error(), e).as_bytes(),
-                );
-                break;
-            }
+            // EINTR from signal delivery while spawned test processes run must
+            // not close the read end early: dropping the pipe causes
+            // SIGPIPE/BrokenPipe in the child (e.g. `make check` -> libtest).
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
     buf
