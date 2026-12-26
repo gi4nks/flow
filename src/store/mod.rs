@@ -348,6 +348,31 @@ impl RunStore {
         Ok(out)
     }
 
+    pub fn latest_run_for_repo(&self, repo_path: &str) -> Result<Option<RunRecord>, FlowError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, project, repo_path, goal, mode, status, created_at, updated_at
+                 FROM runs WHERE repo_path = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            )
+            .map_err(map_sql)?;
+        let mut rows = stmt.query(params![repo_path]).map_err(map_sql)?;
+        if let Some(row) = rows.next().map_err(map_sql)? {
+            Ok(Some(RunRecord {
+                id: row.get(0).map_err(map_sql)?,
+                project: row.get(1).map_err(map_sql)?,
+                repo_path: row.get(2).map_err(map_sql)?,
+                goal: row.get(3).map_err(map_sql)?,
+                mode: row.get(4).map_err(map_sql)?,
+                status: row.get(5).map_err(map_sql)?,
+                created_at: row.get(6).map_err(map_sql)?,
+                updated_at: row.get(7).map_err(map_sql)?,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub fn record_phase_start(
         &self,
         run_id: &str,
