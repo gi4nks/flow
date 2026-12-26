@@ -1257,7 +1257,7 @@ async fn run_complete_phase(
                             &err_msg,
                             ctx_opts.project_config.verify.error_profile.as_deref(),
                         );
-                        let repair_prompt = build_repair_prompt(&compact, &opts.repo_dir);
+                        let repair_prompt = build_repair_prompt(&compact, &opts.repo_dir)?;
                         let llm_started = Instant::now();
                         let repair_stats = invoke_phase(
                             complete_runner,
@@ -1399,36 +1399,35 @@ fn extract_repair_file_refs(diagnostic: &str) -> Vec<String> {
 /// Builds the auto-repair prompt for a failed verify gate, pre-loading compact
 /// snippets of the files referenced in the diagnostics via the shared packer so
 /// the model does not waste turns rediscovering them.
-fn build_repair_prompt(diagnostic: &str, repo_dir: &Path) -> String {
-    let base = format!(
-        "The repository verify gate failed during `flow complete`.\n\
-         Fix ONLY the root cause of the failure below with surgical edits, do NOT alter unrelated files, and stop once fixed.\n\n\
-         Error output:\n```\n{diagnostic}\n```\n"
-    );
+fn build_repair_prompt(diagnostic: &str, repo_dir: &Path) -> Result<String, FlowError> {
+    let base = prompts::load_prompt("repair")?;
     let refs = extract_repair_file_refs(diagnostic);
-    if refs.is_empty() {
-        return base;
-    }
-    let task = PlanTask {
-        done: false,
-        id: None,
-        title: "repair".to_string(),
-        files: refs,
-        verify: None,
-        raw_line: "Repair the failing verify gate using the referenced file snippets below."
-            .to_string(),
+    let mut prompt = if refs.is_empty() {
+        base.trim_end().to_string()
+    } else {
+        let task = PlanTask {
+            done: false,
+            id: None,
+            title: "repair".to_string(),
+            files: refs,
+            verify: None,
+            raw_line: "Repair the failing verify gate using the referenced file snippets below."
+                .to_string(),
+        };
+        let req = PackRequest {
+            base_prompt: &base,
+            repo_dir,
+            task: Some(&task),
+            progress_tail_lines: 0,
+            max_prompt_tokens: 32_000,
+            max_files_per_step: 6,
+            max_chars_per_file: Some(2_000),
+            extra_context: None,
+        };
+        pack_context(&req).prompt
     };
-    let req = PackRequest {
-        base_prompt: &base,
-        repo_dir,
-        task: Some(&task),
-        progress_tail_lines: 0,
-        max_prompt_tokens: 32_000,
-        max_files_per_step: 6,
-        max_chars_per_file: Some(2_000),
-        extra_context: None,
-    };
-    pack_context(&req).prompt
+    prompt.push_str(&format!("\n\n## Error Output\n```\n{diagnostic}\n```\n"));
+    Ok(prompt)
 }
 
 fn record_phase_repair(ctx_opts: &ContextOptions, phase_id: Option<i64>) {

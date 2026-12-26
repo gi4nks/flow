@@ -7,6 +7,7 @@ const EMBEDDED_PLAN: &str = include_str!("../prompts/plan.md");
 const EMBEDDED_STEP: &str = include_str!("../prompts/step.md");
 const EMBEDDED_HANDOFF: &str = include_str!("../prompts/handoff.md");
 const EMBEDDED_COMPLETE: &str = include_str!("../prompts/complete.md");
+const EMBEDDED_REPAIR: &str = include_str!("../prompts/repair.md");
 const EMBEDDED_ANALYZE: &str = include_str!("../prompts/analyze.md");
 const EMBEDDED_ANALYZE_GRAPH: &str = include_str!("../prompts/analyze_graph.md");
 const EMBEDDED_CRAFT_QUESTIONS: &str = include_str!("../prompts/craft_questions.md");
@@ -26,6 +27,7 @@ pub fn load_prompt_from(name: &str, override_dir: Option<&Path>) -> Result<Strin
         "step" => Ok(EMBEDDED_STEP.to_string()),
         "handoff" => Ok(EMBEDDED_HANDOFF.to_string()),
         "complete" => Ok(EMBEDDED_COMPLETE.to_string()),
+        "repair" => Ok(EMBEDDED_REPAIR.to_string()),
         "analyze" => Ok(EMBEDDED_ANALYZE.to_string()),
         "analyze_graph" => Ok(EMBEDDED_ANALYZE_GRAPH.to_string()),
         "craft_questions" => Ok(EMBEDDED_CRAFT_QUESTIONS.to_string()),
@@ -59,6 +61,7 @@ mod tests {
             "step",
             "handoff",
             "complete",
+            "repair",
             "analyze",
             "analyze_graph",
             "craft_questions",
