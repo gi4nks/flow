@@ -101,6 +101,17 @@ mod tests {
     }
 
     #[test]
+    fn embedded_step_contains_guidance_rules() {
+        for rule in [
+            "requesting chunks of at least 400 lines",
+            "Keep edits strictly within the Active Task scope; do not modify unrelated files or weaken existing tests to make Verify pass.",
+            "If `Previous attempt ...` feedback is present below, address that exact failure first.",
+        ] {
+            assert!(EMBEDDED_STEP.contains(rule), "missing step rule: {rule}");
+        }
+    }
+
+    #[test]
     fn embedded_plan_contains_guidance_rules() {
         for rule in [
             "request chunks of at least 400 lines",
