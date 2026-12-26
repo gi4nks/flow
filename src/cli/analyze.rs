@@ -12,7 +12,7 @@ use crate::prompts::load_prompt;
 use crate::runners::PhaseKind;
 use crate::ui::{color, format_duration, format_phase_banner, format_startup_header_with_details};
 
-use super::run_readonly_prompt;
+use super::{run_readonly_prompt, run_readonly_prompt_silent};
 
 /// Extract the single graph-plan JSON document from an analysis response.
 /// Prefers a fenced ```json block and falls back to a bare JSON object.
@@ -34,9 +34,11 @@ pub fn extract_graph_json(text: &str) -> Result<String, FlowError> {
         }
     }
 
-    Err(FlowError::Usage(
-        "no graph plan JSON block found in analysis output; expected one fenced ```json block with schema_version 1 and nodes".into(),
-    ))
+    let snippet = text.trim();
+    let snippet: String = snippet.chars().take(240).collect();
+    Err(FlowError::Usage(format!(
+        "no graph plan JSON block found in analysis output; expected one fenced ```json block with schema_version 1 and nodes (raw report: {snippet})"
+    )))
 }
 
 fn fenced_json_block(text: &str) -> Option<&str> {
@@ -100,14 +102,26 @@ pub fn build_graph_plan(text: &str) -> Result<String, FlowError> {
         .map_err(|e| FlowError::Usage(format!("failed to serialize graph plan: {e}")))
 }
 
-pub async fn run(
-    global_path: Option<&Path>,
-    cwd: &Path,
-    query: String,
-    out: Option<PathBuf>,
-    profile: Option<String>,
-) -> Result<(), FlowError> {
-    run_with_options(global_path, cwd, query, out, profile, false).await
+fn topological_order_summary(plan_json: &str) -> String {
+    let Ok(plan) = serde_json::from_str::<Value>(plan_json) else {
+        return String::new();
+    };
+    plan["nodes"]
+        .as_array()
+        .map(|nodes| {
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(idx, node)| {
+                    node.get("label")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("#{idx}"))
+                })
+                .collect::<Vec<_>>()
+                .join(" -> ")
+        })
+        .unwrap_or_default()
 }
 
 pub async fn run_with_options(
@@ -124,61 +138,69 @@ pub async fn run_with_options(
     let template = load_prompt(if graph { "analyze_graph" } else { "analyze" })?;
     let prompt = template.replace("$@", &query);
 
+    // Graph mode keeps stdout strictly machine-readable (pure JSON), so banners,
+    // status lines and the topological order summary go to stderr instead.
+    let emit = |line: String| {
+        if graph {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    };
+
     let started = std::time::Instant::now();
     let title = if graph { "ANALYZE GRAPH" } else { "ANALYZE" };
-    println!(
-        "{}",
+    emit(
         color::banner(&format_startup_header_with_details(
             &resolved.active_profile_name,
             &resolved.project_name,
-            Some(&startup_details(&resolved, PhaseKind::Plan))
+            Some(&startup_details(&resolved, PhaseKind::Plan)),
         ))
+        .to_string(),
     );
-    println!(
-        "{}",
+    emit(
         color::banner(&format_phase_banner(
             title,
             Some(&format!(
                 "read-only{} | profile: {}",
                 if graph { " | graph plan" } else { "" },
                 resolved.active_profile_name
-            ))
+            )),
         ))
+        .to_string(),
     );
-    let output_text = run_readonly_prompt(
-        &router,
-        cwd,
-        prompt,
-        timeout_sec_for_phase(&resolved, PhaseKind::Plan),
-    )
-    .await?;
+    let timeout_sec = timeout_sec_for_phase(&resolved, PhaseKind::Plan);
     let output_text = if graph {
-        build_graph_plan(&output_text)?
+        let raw = run_readonly_prompt_silent(&router, cwd, prompt, timeout_sec).await?;
+        build_graph_plan(&raw)?
     } else {
-        output_text
+        run_readonly_prompt(&router, cwd, prompt, timeout_sec).await?
     };
 
-    println!(
+    emit(format!(
         "\n{}",
         color::dim(&format!(
             "✓ {title} finished in {}",
             format_duration(started.elapsed())
         ))
-    );
-
+    ));
     if graph {
-        println!("\n{output_text}");
+        emit(format!(
+            "Topological order: {}",
+            topological_order_summary(&output_text)
+        ));
+        println!("{output_text}");
     }
 
     if let Some(path) = out {
         std::fs::write(&path, &output_text)?;
-        println!(
-            "{}",
+        emit(
             color::ok(&format!(
                 "✓ Saved {} to {}",
                 if graph { "graph plan" } else { "analysis" },
                 path.display()
             ))
+            .to_string(),
         );
     }
 
@@ -262,6 +284,21 @@ mod tests {
         );
         assert_eq!(nodes[1]["after"], json!(["lib"]));
         crate::cli::queue::parse_graph_plan(&plan_str, &[]).expect("output is a valid graph plan");
+    }
+
+    #[test]
+    fn topological_order_summary_lists_labels_in_plan_order() {
+        let raw = json!({
+            "schema_version": 1,
+            "nodes": [
+                {"label": "lib", "repo": ".", "args": ["history"]},
+                {"repo": ".", "args": ["history"]},
+                {"label": "app", "repo": ".", "args": ["history"], "after": ["lib"]}
+            ]
+        })
+        .to_string();
+        assert_eq!(topological_order_summary(&raw), "lib -> #1 -> app");
+        assert_eq!(topological_order_summary("not json"), "");
     }
 
     #[test]

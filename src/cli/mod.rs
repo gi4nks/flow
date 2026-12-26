@@ -257,8 +257,34 @@ pub async fn run_readonly_prompt(
     prompt: String,
     timeout_sec: u64,
 ) -> Result<String, FlowError> {
+    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, true).await
+}
+
+/// Same read-only `PhaseRequest`, but suppresses stdout event rendering so a
+/// caller can emit machine-readable output on stdout.
+pub async fn run_readonly_prompt_silent(
+    router: &PhaseRouter,
+    repo_dir: &Path,
+    prompt: String,
+    timeout_sec: u64,
+) -> Result<String, FlowError> {
+    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, false).await
+}
+
+async fn run_readonly_prompt_with_render(
+    router: &PhaseRouter,
+    repo_dir: &Path,
+    prompt: String,
+    timeout_sec: u64,
+    render: bool,
+) -> Result<String, FlowError> {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
-    let render_handle = spawn_console_renderer(rx);
+    let render_handle = if render {
+        Some(spawn_console_renderer(rx))
+    } else {
+        drop(rx);
+        None
+    };
     let result = router
         .for_phase(PhaseKind::Plan)
         .run(
@@ -278,7 +304,9 @@ pub async fn run_readonly_prompt(
             tx,
         )
         .await?;
-    let _ = render_handle.await;
+    if let Some(handle) = render_handle {
+        let _ = handle.await;
+    }
     Ok(result.output_text)
 }
 
