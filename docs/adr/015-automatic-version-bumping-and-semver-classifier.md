@@ -33,8 +33,10 @@ schema version bumps, removed CLI flags, or deleted config keys.
    `--name-status`, and `--unified=0` over that same range.
    `propose_bump_from_evidence` evaluates deterministic signals in strict
    precedence order (highest wins):
-   - **major**: `BREAKING CHANGE` footer, `!:` conventional subject, or
-     "breaking change" in the first goal line; in diff lines, a changed
+   - **major**: a conventional breaking footer line starting (case-insensitive,
+     no leading whitespace/quotes/bullets) with `breaking change:` or
+     `breaking-change:`, or an explicit `!:` conventional subject (in commits
+     or the goal first line) — never prose mentions of the phrase; in diff lines, a changed
      `SCHEMA_VERSION` / `PRAGMA user_version`, destructive migration
      (`DROP TABLE`, `DROP COLUMN`, `RENAME COLUMN`), removed public CLI
      subcommand/flag, or removed/renamed documented config key.
