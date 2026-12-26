@@ -878,3 +878,71 @@ fn store_enqueue_retry_job_records_source_and_migrates_v4_idempotently() {
         .expect("user_version");
     assert_eq!(version, SCHEMA_VERSION);
 }
+
+#[test]
+fn store_latest_run_for_repo_returns_newest_matching_run() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("latest.db");
+    let store = RunStore::open(&db_path).expect("open");
+
+    let older = store
+        .create_run("a", "/repo/a", Some("older"), "plan", "completed")
+        .expect("older");
+    let other = store
+        .create_run("b", "/repo/b", Some("other"), "plan", "completed")
+        .expect("other");
+    let newer = store
+        .create_run("a", "/repo/a", Some("newer"), "full", "running")
+        .expect("newer");
+    drop(store);
+
+    // Pin timestamps so the ordering is deterministic.
+    let conn = Connection::open(&db_path).expect("open db");
+    conn.execute(
+        "UPDATE runs SET created_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+        [older.id.as_str()],
+    )
+    .expect("pin older");
+    conn.execute(
+        "UPDATE runs SET created_at = '2026-01-02T00:00:00Z' WHERE id = ?1",
+        [other.id.as_str()],
+    )
+    .expect("pin other");
+    conn.execute(
+        "UPDATE runs SET created_at = '2026-01-03T00:00:00Z' WHERE id = ?1",
+        [newer.id.as_str()],
+    )
+    .expect("pin newer");
+    drop(conn);
+
+    let store = RunStore::open(&db_path).expect("reopen");
+    let latest_a = store
+        .latest_run_for_repo("/repo/a")
+        .expect("latest a")
+        .expect("exists");
+    assert_eq!(latest_a.id, newer.id);
+    assert_eq!(latest_a.goal.as_deref(), Some("newer"));
+    let latest_b = store
+        .latest_run_for_repo("/repo/b")
+        .expect("latest b")
+        .expect("exists");
+    assert_eq!(latest_b.id, other.id);
+    assert_eq!(
+        store.latest_run_for_repo("/repo/c").expect("latest c"),
+        None
+    );
+
+    // Equal created_at falls back to rowid DESC (later insert wins).
+    let conn = Connection::open(&db_path).expect("open db again");
+    conn.execute(
+        "UPDATE runs SET created_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+        [newer.id.as_str()],
+    )
+    .expect("tie timestamps");
+    drop(conn);
+    let tie_latest = store
+        .latest_run_for_repo("/repo/a")
+        .expect("tie latest a")
+        .expect("exists");
+    assert_eq!(tie_latest.id, newer.id);
+}

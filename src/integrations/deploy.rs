@@ -2,7 +2,10 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use crate::config::{CompleteConfig, ProjectConfig};
+use crate::cli::queue::FLOW_QUEUE_JOB_ID_ENV;
+use crate::config::{
+    default_global_config_path, expand_tilde, load_resolved_config, CompleteConfig, ProjectConfig,
+};
 use crate::engine::plan::archive_plan_to_spec;
 use crate::error::FlowError;
 use crate::integrations::git::{
@@ -14,7 +17,67 @@ use crate::integrations::version::{
     propose_bump_from_evidence, resolve_bump_level_interactively, BumpRequest,
 };
 use crate::runners::tools::run_cmd_bounded_raw;
+use crate::store::RunStore;
 use crate::ui::color;
+
+fn resolve_spec_run_id(store: &RunStore, repo_dir: &Path) -> Result<Option<String>, FlowError> {
+    if let Ok(raw) = std::env::var(FLOW_QUEUE_JOB_ID_ENV) {
+        if let Ok(job_id) = raw.trim().parse::<i64>() {
+            if let Some(job) = store.get_queue_job(job_id)? {
+                if let Some(run_id) = job.run_id {
+                    if store.get_run(&run_id)?.is_some() {
+                        return Ok(Some(run_id));
+                    }
+                }
+            }
+        }
+    }
+
+    let repo = repo_dir.display().to_string();
+    if let Some(run) = store.latest_run_for_repo(&repo)? {
+        return Ok(Some(run.id));
+    }
+    if let Ok(canon) = repo_dir.canonicalize() {
+        let canon_str = canon.display().to_string();
+        if canon_str != repo {
+            if let Some(run) = store.latest_run_for_repo(&canon_str)? {
+                return Ok(Some(run.id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn record_spec_artifact(
+    store: &RunStore,
+    repo_dir: &Path,
+    spec_path: &Path,
+) -> Result<(), FlowError> {
+    let Some(run_id) = resolve_spec_run_id(store, repo_dir)? else {
+        return Ok(());
+    };
+    let rel = spec_path
+        .strip_prefix(repo_dir)
+        .unwrap_or(spec_path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let already_recorded = store
+        .list_artifacts(&run_id)?
+        .iter()
+        .any(|a| a.kind == "spec" && a.url_or_path == rel);
+    if already_recorded {
+        return Ok(());
+    }
+    store.add_artifact(&run_id, "spec", &rel, None)
+}
+
+fn record_archived_spec_artifact(repo_dir: &Path, spec_path: &Path) -> Result<(), FlowError> {
+    let global_path = default_global_config_path();
+    let resolved = load_resolved_config(global_path.as_deref(), repo_dir)?;
+    let db_path = expand_tilde(&resolved.global.state.db_path);
+    let store = RunStore::open(&db_path)?;
+    record_spec_artifact(&store, repo_dir, spec_path)
+}
 
 pub async fn run_verify_gate(repo_dir: &Path, gate_cmd: &str) -> Result<(), FlowError> {
     let (status, stdout, stderr) = run_cmd_bounded_raw(repo_dir, gate_cmd).await?;
@@ -221,12 +284,22 @@ pub async fn execute_complete_pipeline_with_cache(
                     color::tool("> [archive] archiving spec to docs/specs/")
                 );
                 let repo = repo_dir.to_path_buf();
-                let archived =
-                    tokio::task::spawn_blocking(move || archive_plan_to_spec(&repo, false))
-                        .await
-                        .map_err(|e| {
-                            FlowError::Runner(format!("archive task join error: {e}"))
-                        })??;
+                let archived = tokio::task::spawn_blocking(move || {
+                    let archived = archive_plan_to_spec(&repo, false);
+                    if let Ok(Some(ref spec_path)) = archived {
+                        if let Err(err) = record_archived_spec_artifact(&repo, spec_path) {
+                            eprintln!(
+                                "{}",
+                                color::dim(&format!(
+                                    "warning: could not record spec artifact: {err}"
+                                ))
+                            );
+                        }
+                    }
+                    archived
+                })
+                .await
+                .map_err(|e| FlowError::Runner(format!("archive task join error: {e}")))??;
                 if let Some(spec_path) = archived {
                     let rel = spec_path
                         .strip_prefix(repo_dir)
