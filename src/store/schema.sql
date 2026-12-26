@@ -82,6 +82,8 @@ CREATE TABLE IF NOT EXISTS queue (
     pid INTEGER,
     pgid INTEGER,
     retried_from_job_id INTEGER,
+    label TEXT,
+    depends_on_json TEXT,
     FOREIGN KEY(run_id) REFERENCES runs(id)
 );
 

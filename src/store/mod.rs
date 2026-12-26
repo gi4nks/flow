@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -11,10 +11,11 @@ use uuid::Uuid;
 use crate::error::FlowError;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 6;
 
 const QUEUE_COLUMNS: &str = "id, repo_path, args_json, status, log_path, run_id,
-        created_at, started_at, finished_at, last_error, retried_from_job_id";
+        created_at, started_at, finished_at, last_error, retried_from_job_id,
+        label, depends_on_json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunRecord {
@@ -73,6 +74,33 @@ pub struct QueueJob {
     pub finished_at: Option<String>,
     pub last_error: Option<String>,
     pub retried_from_job_id: Option<i64>,
+    pub label: Option<String>,
+    pub depends_on_json: Option<String>,
+}
+
+/// One node of an atomic graph submission. `after` entries refer either to
+/// `label`s of nodes in the same submission or to existing numeric job IDs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphJobNode {
+    pub label: Option<String>,
+    pub repo_path: String,
+    pub args_json: String,
+    pub after: Vec<String>,
+}
+
+/// Parse the JSON array of dependency job IDs stored in `queue.depends_on_json`.
+pub fn parse_depends_on_ids(depends_on_json: Option<&str>) -> Result<Vec<i64>, FlowError> {
+    let Some(raw) = depends_on_json else {
+        return Ok(Vec::new());
+    };
+    let ids: Vec<i64> = serde_json::from_str(raw)
+        .map_err(|e| FlowError::Usage(format!("invalid depends_on_json '{raw}': {e}")))?;
+    if ids.iter().any(|id| *id <= 0) {
+        return Err(FlowError::Usage(format!(
+            "invalid depends_on_json '{raw}': dependency ids must be positive"
+        )));
+    }
+    Ok(ids)
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -257,6 +285,20 @@ impl RunStore {
                         [],
                     )
                     .map_err(map_sql)?;
+                }
+            }
+            if current_version < 6 {
+                let mut stmt = conn.prepare("PRAGMA table_info(queue)").map_err(map_sql)?;
+                let columns = stmt
+                    .query_map([], |row| row.get::<_, String>(1))
+                    .map_err(map_sql)?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+                    .map_err(map_sql)?;
+                for (col, decl) in [("label", "TEXT"), ("depends_on_json", "TEXT")] {
+                    if !columns.iter().any(|c| c == col) {
+                        conn.execute(&format!("ALTER TABLE queue ADD COLUMN {col} {decl}"), [])
+                            .map_err(map_sql)?;
+                    }
                 }
             }
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)
@@ -912,7 +954,19 @@ impl RunStore {
     }
 
     pub fn enqueue_job(&self, repo_path: &str, args_json: &str) -> Result<i64, FlowError> {
-        self.insert_pending_job(None, repo_path, args_json)
+        self.insert_pending_job(None, repo_path, args_json, None, None)
+    }
+
+    /// Enqueue a job with an optional unique active `label` and a JSON array of
+    /// dependency job IDs in `depends_on_json`.
+    pub fn enqueue_job_with_deps(
+        &self,
+        repo_path: &str,
+        args_json: &str,
+        label: Option<&str>,
+        depends_on_json: Option<&str>,
+    ) -> Result<i64, FlowError> {
+        self.insert_pending_job(None, repo_path, args_json, label, depends_on_json)
     }
 
     pub fn enqueue_retry_job(
@@ -921,7 +975,26 @@ impl RunStore {
         repo_path: &str,
         args_json: &str,
     ) -> Result<i64, FlowError> {
-        self.insert_pending_job(Some(retried_from_job_id), repo_path, args_json)
+        self.enqueue_retry_job_with_deps(retried_from_job_id, repo_path, args_json, None, None)
+    }
+
+    /// Enqueue a retry preserving its dependency array and, when still unique,
+    /// its original label.
+    pub fn enqueue_retry_job_with_deps(
+        &self,
+        retried_from_job_id: i64,
+        repo_path: &str,
+        args_json: &str,
+        label: Option<&str>,
+        depends_on_json: Option<&str>,
+    ) -> Result<i64, FlowError> {
+        self.insert_pending_job(
+            Some(retried_from_job_id),
+            repo_path,
+            args_json,
+            label,
+            depends_on_json,
+        )
     }
 
     fn insert_pending_job(
@@ -929,16 +1002,215 @@ impl RunStore {
         retried_from_job_id: Option<i64>,
         repo_path: &str,
         args_json: &str,
+        label: Option<&str>,
+        depends_on_json: Option<&str>,
     ) -> Result<i64, FlowError> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "INSERT INTO queue (repo_path, args_json, status, created_at, retried_from_job_id)
-             VALUES (?1, ?2, 'pending', ?3, ?4)",
-            params![repo_path, args_json, now, retried_from_job_id],
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql)?;
+        if let Some(label) = label {
+            let exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM queue
+                     WHERE label = ?1 AND status IN ('pending', 'running')",
+                    params![label],
+                    |row| row.get(0),
+                )
+                .map_err(map_sql)?;
+            if exists > 0 {
+                return Err(FlowError::Usage(format!(
+                    "active queue job with label '{label}' already exists"
+                )));
+            }
+        }
+        tx.execute(
+            "INSERT INTO queue (repo_path, args_json, status, created_at, retried_from_job_id,
+                                label, depends_on_json)
+             VALUES (?1, ?2, 'pending', ?3, ?4, ?5, ?6)",
+            params![
+                repo_path,
+                args_json,
+                now,
+                retried_from_job_id,
+                label,
+                depends_on_json
+            ],
         )
         .map_err(map_sql)?;
-        Ok(conn.last_insert_rowid())
+        let id = tx.last_insert_rowid();
+        tx.commit().map_err(map_sql)?;
+        Ok(id)
+    }
+
+    /// Labels currently owned by pending or running queue jobs.
+    pub fn active_job_labels(&self) -> Result<HashSet<String>, FlowError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT label FROM queue
+                 WHERE label IS NOT NULL AND status IN ('pending', 'running')",
+            )
+            .map_err(map_sql)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(map_sql)?;
+        let mut out = HashSet::new();
+        for r in rows {
+            out.insert(r.map_err(map_sql)?);
+        }
+        Ok(out)
+    }
+
+    /// Atomically submit every graph node in one `BEGIN IMMEDIATE` transaction,
+    /// resolving `after` labels (both intra-graph and existing job labels) to IDs.
+    /// Returns `(label, id)` pairs for labeled nodes in submission order.
+    pub fn submit_graph_jobs(
+        &self,
+        nodes: &[GraphJobNode],
+    ) -> Result<Vec<(String, i64)>, FlowError> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(map_sql)?;
+        let now = Utc::now().to_rfc3339();
+
+        let mut labels = BTreeMap::new();
+        for (idx, node) in nodes.iter().enumerate() {
+            if let Some(label) = &node.label {
+                if label.trim().is_empty() {
+                    return Err(FlowError::Usage("graph node label cannot be empty".into()));
+                }
+                if label.parse::<i64>().is_ok() {
+                    return Err(FlowError::Usage(format!(
+                        "graph node label '{label}' cannot be numeric"
+                    )));
+                }
+                if labels.insert(label.clone(), idx).is_some() {
+                    return Err(FlowError::Usage(format!(
+                        "duplicate graph node label '{label}'"
+                    )));
+                }
+            }
+        }
+        let active_labels: HashSet<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT label FROM queue
+                     WHERE label IS NOT NULL AND status IN ('pending', 'running')",
+                )
+                .map_err(map_sql)?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(map_sql)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(map_sql)?;
+            rows.into_iter().collect()
+        };
+        for label in labels.keys() {
+            if active_labels.contains(label) {
+                return Err(FlowError::Usage(format!(
+                    "active queue job with label '{label}' already exists"
+                )));
+            }
+        }
+
+        let max_id: i64 = tx
+            .query_row("SELECT COALESCE(MAX(id), 0) FROM queue", [], |row| {
+                row.get(0)
+            })
+            .map_err(map_sql)?;
+        let first_new_id = max_id + 1;
+        let mut resolved: Vec<Vec<i64>> = Vec::with_capacity(nodes.len());
+        for (idx, node) in nodes.iter().enumerate() {
+            let own_id = first_new_id + idx as i64;
+            let mut deps = Vec::new();
+            for entry in &node.after {
+                let dep_id = if let Some(&target_idx) = labels.get(entry) {
+                    first_new_id + target_idx as i64
+                } else {
+                    entry.parse::<i64>().map_err(|_| {
+                        FlowError::Usage(format!(
+                            "unknown dependency '{entry}' in graph node '{}'",
+                            node.label.as_deref().unwrap_or(&own_id.to_string())
+                        ))
+                    })?
+                };
+                if dep_id <= 0 {
+                    return Err(FlowError::Usage(format!(
+                        "invalid dependency id {dep_id} in graph node"
+                    )));
+                }
+                if dep_id == own_id {
+                    return Err(FlowError::Usage(format!(
+                        "graph node '{}' cannot depend on itself",
+                        node.label.as_deref().unwrap_or(&own_id.to_string())
+                    )));
+                }
+                if dep_id < first_new_id {
+                    let status: Option<String> = tx
+                        .query_row(
+                            "SELECT status FROM queue WHERE id = ?1",
+                            params![dep_id],
+                            |row| row.get(0),
+                        )
+                        .optional()
+                        .map_err(map_sql)?;
+                    match status.as_deref() {
+                        None => {
+                            return Err(FlowError::Usage(format!(
+                                "dependency job #{dep_id} not found"
+                            )));
+                        }
+                        Some(s @ ("failed" | "cancelled" | "interrupted")) => {
+                            return Err(FlowError::Usage(format!(
+                                "dependency job #{dep_id} did not complete ({s})"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+                if !deps.contains(&dep_id) {
+                    deps.push(dep_id);
+                }
+            }
+            deps.sort_unstable();
+            resolved.push(deps);
+        }
+
+        detect_graph_cycles(nodes, &resolved, first_new_id)?;
+
+        let mut mapping = Vec::new();
+        for (idx, node) in nodes.iter().enumerate() {
+            let id = first_new_id + idx as i64;
+            let depends_on_json = if resolved[idx].is_empty() {
+                None
+            } else {
+                Some(serde_json::to_string(&resolved[idx]).map_err(|e| {
+                    FlowError::Usage(format!("failed to serialize dependencies: {e}"))
+                })?)
+            };
+            tx.execute(
+                "INSERT INTO queue (id, repo_path, args_json, status, created_at,
+                                    label, depends_on_json)
+                 VALUES (?1, ?2, ?3, 'pending', ?4, ?5, ?6)",
+                params![
+                    id,
+                    node.repo_path,
+                    node.args_json,
+                    now,
+                    node.label,
+                    depends_on_json
+                ],
+            )
+            .map_err(map_sql)?;
+            if let Some(label) = &node.label {
+                mapping.push((label.clone(), id));
+            }
+        }
+        tx.commit().map_err(map_sql)?;
+        Ok(mapping)
     }
 
     pub fn list_queue_jobs(&self, limit: usize) -> Result<Vec<QueueJob>, FlowError> {
@@ -994,7 +1266,9 @@ impl RunStore {
         }
     }
 
-    /// Atomically claim the lowest-id pending job outside `exclude_repos` and mark it running.
+    /// Atomically claim the lowest-id eligible pending job outside `exclude_repos`
+    /// and mark it running. Dependency checks and failure propagation happen in
+    /// the same `BEGIN IMMEDIATE` transaction.
     pub fn claim_next_pending_job(
         &self,
         exclude_repos: &HashSet<String>,
@@ -1004,34 +1278,53 @@ impl RunStore {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_sql)?;
-        let (sql, excluded) = pending_job_query(exclude_repos);
-        let candidate = {
+        propagate_failed_dependencies(&tx, &now)?;
+        let (sql, excluded) = pending_candidates_query(exclude_repos);
+        let candidates = {
             let mut stmt = tx.prepare(&sql).map_err(map_sql)?;
-            let mut rows = stmt
-                .query(rusqlite::params_from_iter(excluded))
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(excluded), row_to_queue_job)
                 .map_err(map_sql)?;
-            match rows.next().map_err(map_sql)? {
-                Some(row) => Some(row_to_queue_job(row).map_err(map_sql)?),
-                None => None,
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(map_sql)?
+        };
+        for mut job in candidates {
+            let deps = parse_depends_on_ids(job.depends_on_json.as_deref())?;
+            let mut eligible = true;
+            for dep_id in deps {
+                let status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM queue WHERE id = ?1",
+                        params![dep_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sql)?;
+                if !matches!(status.as_deref(), Some("done")) {
+                    eligible = false;
+                    break;
+                }
             }
-        };
-        let Some(mut job) = candidate else {
-            return Ok(None);
-        };
-        let changed = tx
-            .execute(
-                "UPDATE queue SET status = 'running', started_at = ?1
-                 WHERE id = ?2 AND status = 'pending'",
-                params![now, job.id],
-            )
-            .map_err(map_sql)?;
-        if changed == 0 {
-            return Ok(None);
+            if !eligible {
+                continue;
+            }
+            let changed = tx
+                .execute(
+                    "UPDATE queue SET status = 'running', started_at = ?1
+                     WHERE id = ?2 AND status = 'pending'",
+                    params![now, job.id],
+                )
+                .map_err(map_sql)?;
+            if changed == 0 {
+                continue;
+            }
+            job.status = "running".to_string();
+            job.started_at = Some(now);
+            tx.commit().map_err(map_sql)?;
+            return Ok(Some(job));
         }
-        job.status = "running".to_string();
-        job.started_at = Some(now);
         tx.commit().map_err(map_sql)?;
-        Ok(Some(job))
+        Ok(None)
     }
 
     /// Attach a log path to an already-claimed running job that has no log yet.
@@ -1284,6 +1577,142 @@ fn pending_job_query(exclude_repos: &HashSet<String>) -> (String, Vec<String>) {
     )
 }
 
+fn pending_candidates_query(exclude_repos: &HashSet<String>) -> (String, Vec<String>) {
+    let mut excluded: Vec<String> = exclude_repos.iter().cloned().collect();
+    if excluded.is_empty() {
+        return (
+            format!("SELECT {QUEUE_COLUMNS} FROM queue WHERE status = 'pending' ORDER BY id ASC"),
+            Vec::new(),
+        );
+    }
+    excluded.sort();
+    let placeholders = (0..excluded.len())
+        .map(|_| "?")
+        .collect::<Vec<_>>()
+        .join(",");
+    (
+        format!(
+            "SELECT {QUEUE_COLUMNS} FROM queue WHERE status = 'pending'
+             AND repo_path NOT IN ({placeholders}) ORDER BY id ASC"
+        ),
+        excluded,
+    )
+}
+
+/// Fail pending jobs with a terminal non-`done` (or missing) dependency and
+/// repeat until a fixed point so transitive descendants are failed too.
+fn propagate_failed_dependencies(
+    tx: &rusqlite::Transaction<'_>,
+    now: &str,
+) -> Result<usize, FlowError> {
+    let mut total = 0;
+    loop {
+        let candidates = {
+            let mut stmt = tx
+                .prepare(&format!(
+                    "SELECT {QUEUE_COLUMNS} FROM queue WHERE status = 'pending' ORDER BY id ASC"
+                ))
+                .map_err(map_sql)?;
+            let rows = stmt.query_map([], row_to_queue_job).map_err(map_sql)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(map_sql)?
+        };
+        let mut changed = 0;
+        for job in candidates {
+            for dep_id in parse_depends_on_ids(job.depends_on_json.as_deref())? {
+                let status: Option<String> = tx
+                    .query_row(
+                        "SELECT status FROM queue WHERE id = ?1",
+                        params![dep_id],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(map_sql)?;
+                match status.as_deref() {
+                    Some("done" | "pending" | "running") => continue,
+                    other => {
+                        let status_label = other.unwrap_or("missing");
+                        let reason =
+                            format!("dependency #{dep_id} did not complete ({status_label})");
+                        changed += tx
+                            .execute(
+                                "UPDATE queue SET status = 'failed', finished_at = ?1,
+                                 last_error = ?2 WHERE id = ?3 AND status = 'pending'",
+                                params![now, reason, job.id],
+                            )
+                            .map_err(map_sql)?;
+                        break;
+                    }
+                }
+            }
+        }
+        total += changed;
+        if changed == 0 {
+            return Ok(total);
+        }
+    }
+}
+
+/// Reject cycles in a graph submission. Existing jobs (`id < first_new_id`) are
+/// leaves; only intra-submission edges can close a cycle.
+fn detect_graph_cycles(
+    nodes: &[GraphJobNode],
+    resolved: &[Vec<i64>],
+    first_new_id: i64,
+) -> Result<(), FlowError> {
+    let mut deps_by_id = BTreeMap::new();
+    let mut names = BTreeMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        let id = first_new_id + idx as i64;
+        deps_by_id.insert(id, resolved[idx].clone());
+        names.insert(id, node.label.clone().unwrap_or_else(|| format!("#{id}")));
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Visiting,
+        Done,
+    }
+    fn visit(
+        id: i64,
+        deps_by_id: &BTreeMap<i64, Vec<i64>>,
+        names: &BTreeMap<i64, String>,
+        states: &mut BTreeMap<i64, State>,
+        path: &mut Vec<String>,
+    ) -> Result<(), FlowError> {
+        match states.get(&id) {
+            Some(State::Done) => return Ok(()),
+            Some(State::Visiting) => {
+                let start = path.iter().position(|n| n == &names[&id]).unwrap_or(0);
+                let mut cycle = path[start..].to_vec();
+                cycle.push(names[&id].clone());
+                return Err(FlowError::Usage(format!(
+                    "dependency cycle detected: {}",
+                    cycle.join(" -> ")
+                )));
+            }
+            None => {}
+        }
+        states.insert(id, State::Visiting);
+        path.push(names[&id].clone());
+        if let Some(deps) = deps_by_id.get(&id) {
+            for &dep in deps {
+                if deps_by_id.contains_key(&dep) {
+                    visit(dep, deps_by_id, names, states, path)?;
+                }
+            }
+        }
+        path.pop();
+        states.insert(id, State::Done);
+        Ok(())
+    }
+    let mut states = BTreeMap::new();
+    let mut path = Vec::new();
+    for id in deps_by_id.keys().copied() {
+        visit(id, &deps_by_id, &names, &mut states, &mut path)?;
+    }
+    Ok(())
+}
+
 fn row_to_queue_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueJob> {
     Ok(QueueJob {
         id: row.get(0)?,
@@ -1297,6 +1726,8 @@ fn row_to_queue_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueJob> {
         finished_at: row.get(8)?,
         last_error: row.get(9)?,
         retried_from_job_id: row.get(10)?,
+        label: row.get(11)?,
+        depends_on_json: row.get(12)?,
     })
 }
 

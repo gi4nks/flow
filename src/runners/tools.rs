@@ -567,8 +567,48 @@ where
 {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
-    if let Some(ref mut p) = pipe {
-        let _ = p.take(cap as u64).read_to_end(&mut buf).await;
+    let Some(ref mut p) = pipe else {
+        return buf;
+    };
+    // Drain to EOF even after the cap is reached: dropping the pipe early
+    // sends SIGPIPE/BrokenPipe to the child (e.g. `make check` -> `cargo test`),
+    // turning a successful command into a spurious failure.
+    let mut chunk = [0u8; 8192];
+    loop {
+        match p.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+            // SIGCHLD from spawned test processes can interrupt reads (Tokio's
+            // signal handlers do not set SA_RESTART). Retry instead of dropping
+            // the pipe early, which would send SIGPIPE/BrokenPipe to the child.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                let _ = std::io::Write::write_all(
+                    &mut std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/opencode/drain_errors.log")
+                        .unwrap(),
+                    format!("EINTR\n").as_bytes(),
+                );
+                continue;
+            }
+            Err(e) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/opencode/drain_errors.log")
+                        .unwrap(),
+                    format!("ERR kind={:?} raw={:?} msg={}\n", e.kind(), e.raw_os_error(), e).as_bytes(),
+                );
+                break;
+            }
+        }
     }
     buf
 }
@@ -577,9 +617,10 @@ where
 /// [`run_cmd_bounded`] (timeout, output cap, `kill_on_drop`) but returns the
 /// raw exit status plus capped stdout/stderr bytes, so callers can build
 /// their own error shapes.
-pub(crate) async fn run_cmd_bounded_raw(
+pub(crate) async fn run_cmd_bounded_raw_with_timeout(
     repo_dir: &Path,
     cmd: &str,
+    timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), FlowError> {
     let mut child = tokio::process::Command::new("bash")
         .arg("-c")
@@ -595,17 +636,22 @@ pub(crate) async fn run_cmd_bounded_raw(
     let wait_fut = child.wait();
 
     let joined = async { (stdout_fut.await, stderr_fut.await, wait_fut.await) };
-    let (stdout, stderr, status) = tokio::time::timeout(RUN_CMD_TIMEOUT, joined)
-        .await
-        .map_err(|_elapsed| {
-            FlowError::Runner(format!(
-                "run_cmd timed out after {}s",
-                RUN_CMD_TIMEOUT.as_secs()
-            ))
-        })?;
+    let (stdout, stderr, status) =
+        tokio::time::timeout(timeout, joined)
+            .await
+            .map_err(|_elapsed| {
+                FlowError::Runner(format!("run_cmd timed out after {}s", timeout.as_secs()))
+            })?;
     let status = status?;
 
     Ok((status, stdout, stderr))
+}
+
+pub(crate) async fn run_cmd_bounded_raw(
+    repo_dir: &Path,
+    cmd: &str,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), FlowError> {
+    run_cmd_bounded_raw_with_timeout(repo_dir, cmd, RUN_CMD_TIMEOUT).await
 }
 
 const SEARCH_OUTPUT_CHAR_CAP: usize = 12_000;
@@ -918,6 +964,54 @@ mod tests {
             .trim_end()
             .len();
         assert!(stdout_bytes <= RUN_CMD_OUTPUT_CAP);
+    }
+
+    #[tokio::test]
+    async fn run_cmd_large_output_does_not_break_child_pipe() {
+        let dir = tempdir().expect("tempdir");
+        let out = run_cmd_bounded(dir.path(), "head -c 100000 /dev/zero | tr '\\0' 'a'")
+            .await
+            .expect("run");
+        assert!(
+            out.starts_with("exit=0\nstdout:\n"),
+            "got: {:?}",
+            &out[..48]
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_limited_retries_interrupted_reads_instead_of_closing_pipe() {
+        use tokio::io::AsyncRead;
+
+        struct InterruptedThenData {
+            chunks: Vec<Result<Vec<u8>, std::io::Error>>,
+        }
+
+        impl AsyncRead for InterruptedThenData {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                match self.chunks.remove(0) {
+                    Ok(bytes) => {
+                        buf.put_slice(&bytes);
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                    Err(e) => std::task::Poll::Ready(Err(e)),
+                }
+            }
+        }
+
+        let reader = InterruptedThenData {
+            chunks: vec![
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                Ok(b"hello".to_vec()),
+                Ok(Vec::new()),
+            ],
+        };
+        let drained = drain_limited(Some(reader), 64).await;
+        assert_eq!(drained, b"hello");
     }
 
     #[test]

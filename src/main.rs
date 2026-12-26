@@ -181,6 +181,9 @@ pub enum Commands {
         /// Override profile name (e.g. local-fast, agy)
         #[arg(long)]
         profile: Option<String>,
+        /// Emit a cross-repo graph plan JSON file instead of a Markdown report
+        #[arg(long)]
+        graph: bool,
     },
     /// Refine a vague idea via 1-shot Q&A into a precise flow goal
     Craft {
@@ -203,6 +206,15 @@ pub enum Commands {
     },
     /// Enqueue a flow command into the persistent FIFO queue
     Enqueue {
+        /// Optional unique label among active jobs
+        #[arg(long)]
+        label: Option<String>,
+        /// Comma-separated dependency job IDs or known labels
+        #[arg(long)]
+        after: Option<String>,
+        /// Atomically submit all nodes from a graph plan JSON file
+        #[arg(long, value_name = "PLAN", conflicts_with_all = ["label", "after", "args"])]
+        graph: Option<std::path::PathBuf>,
         /// Raw arguments to pass to `flow` (use `--` before flags)
         #[arg(
             trailing_var_arg = true,
@@ -297,6 +309,14 @@ pub enum QueueAction {
         /// Job ID to stop
         id: i64,
     },
+    /// Atomically submit a graph plan JSON file
+    Graph {
+        /// Path to the graph plan JSON file
+        plan: std::path::PathBuf,
+        /// Print the label -> id mapping as JSON (no banner)
+        #[arg(long)]
+        json: bool,
+    },
     /// Re-enqueue a finished queued job by ID
     Retry {
         /// Job ID to retry
@@ -369,8 +389,22 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
         Some(Commands::Benchmark { action }) => {
             cli::benchmark::run(global_path.as_deref(), &cwd, action)
         }
-        Some(Commands::Enqueue { args }) => {
-            cli::queue::enqueue(global_path.as_deref(), &cwd, &args)?;
+        Some(Commands::Enqueue {
+            label,
+            after,
+            graph,
+            args,
+        }) => {
+            if let Some(plan) = graph {
+                cli::queue::submit_graph_plan(global_path.as_deref(), &cwd, &plan, &[], false)?;
+            } else {
+                cli::queue::enqueue_with_options(
+                    global_path.as_deref(),
+                    &cwd,
+                    &args,
+                    &cli::queue::EnqueueOptions { label, after },
+                )?;
+            }
             Ok(())
         }
         Some(Commands::Queue {
@@ -427,6 +461,10 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
                 cli::queue::cancel(global_path.as_deref(), &cwd, id)
             }
             Some(QueueAction::Stop { id }) => cli::queue::stop(global_path.as_deref(), &cwd, id),
+            Some(QueueAction::Graph { plan, json }) => {
+                cli::queue::submit_graph_plan(global_path.as_deref(), &cwd, &plan, &[], json)?;
+                Ok(())
+            }
             Some(QueueAction::Retry { id }) => {
                 cli::queue::retry(global_path.as_deref(), &cwd, id)?;
                 Ok(())
@@ -441,7 +479,11 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             query,
             out,
             profile,
-        }) => cli::analyze::run(global_path.as_deref(), &cwd, query, out, profile).await,
+            graph,
+        }) => {
+            cli::analyze::run_with_options(global_path.as_deref(), &cwd, query, out, profile, graph)
+                .await
+        }
         Some(Commands::Craft { idea, profile }) => {
             cli::craft::run(global_path.as_deref(), cwd, idea, profile).await
         }
@@ -612,7 +654,7 @@ mod tests {
         ])
         .unwrap();
         match enq.command {
-            Some(Commands::Enqueue { args }) => {
+            Some(Commands::Enqueue { args, .. }) => {
                 assert_eq!(
                     args,
                     vec![
@@ -630,7 +672,7 @@ mod tests {
 
         let enq_help = Cli::try_parse_from(["flow", "enqueue", "--", "--help"]).unwrap();
         match enq_help.command {
-            Some(Commands::Enqueue { args }) => assert_eq!(args, vec!["--help"]),
+            Some(Commands::Enqueue { args, .. }) => assert_eq!(args, vec!["--help"]),
             other => panic!("expected Enqueue, got {other:?}"),
         }
 
@@ -702,6 +744,87 @@ mod tests {
             q_run_timeout.command,
             Some(Commands::Queue {
                 action: Some(QueueAction::Run { job_timeout: 5, .. }),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_parses_enqueue_dependency_flags_and_graph_submission() {
+        let enq = Cli::try_parse_from([
+            "flow",
+            "enqueue",
+            "--label",
+            "ship",
+            "--after",
+            "1,base",
+            "--",
+            "--resume",
+            "ship feature",
+        ])
+        .unwrap();
+        match enq.command {
+            Some(Commands::Enqueue {
+                label,
+                after,
+                graph,
+                args,
+            }) => {
+                assert_eq!(label.as_deref(), Some("ship"));
+                assert_eq!(after.as_deref(), Some("1,base"));
+                assert!(graph.is_none());
+                assert_eq!(args, vec!["--resume", "ship feature"]);
+            }
+            other => panic!("expected Enqueue, got {other:?}"),
+        }
+
+        let enq_graph = Cli::try_parse_from(["flow", "enqueue", "--graph", "plan.json"]).unwrap();
+        match enq_graph.command {
+            Some(Commands::Enqueue {
+                label,
+                after,
+                graph,
+                args,
+            }) => {
+                assert!(label.is_none());
+                assert!(after.is_none());
+                assert_eq!(graph.as_deref(), Some(std::path::Path::new("plan.json")));
+                assert!(args.is_empty());
+            }
+            other => panic!("expected Enqueue, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["flow", "enqueue", "--graph", "plan.json", "--label", "x"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["flow", "enqueue", "--label", "x", "--graph", "plan.json"])
+                .is_err()
+        );
+
+        let q_graph =
+            Cli::try_parse_from(["flow", "queue", "graph", "plan.json", "--json"]).unwrap();
+        assert!(matches!(
+            q_graph.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Graph { json: true, .. }),
+                ..
+            })
+        ));
+        match q_graph.command {
+            Some(Commands::Queue {
+                action: Some(QueueAction::Graph { plan, .. }),
+                ..
+            }) => assert_eq!(plan, std::path::PathBuf::from("plan.json")),
+            other => panic!("expected QueueAction::Graph, got {other:?}"),
+        }
+
+        let q_graph_default = Cli::try_parse_from(["flow", "queue", "graph", "plan.json"]).unwrap();
+        assert!(matches!(
+            q_graph_default.command,
+            Some(Commands::Queue {
+                action: Some(QueueAction::Graph { json: false, .. }),
                 ..
             })
         ));
@@ -802,6 +925,51 @@ mod tests {
                 message.contains("--days must be > 0"),
                 "unexpected error for --days {invalid}: {message}"
             );
+        }
+    }
+
+    #[test]
+    fn cli_parses_analyze_graph() {
+        let default = Cli::try_parse_from(["flow", "analyze", "map repo dependencies"]).unwrap();
+        match default.command {
+            Some(Commands::Analyze {
+                query,
+                out,
+                profile,
+                graph,
+            }) => {
+                assert_eq!(query, "map repo dependencies");
+                assert!(out.is_none());
+                assert!(profile.is_none());
+                assert!(!graph);
+            }
+            other => panic!("expected Analyze, got {other:?}"),
+        }
+
+        let with_graph = Cli::try_parse_from([
+            "flow",
+            "analyze",
+            "plan cross-repo rollout",
+            "--graph",
+            "--out",
+            "graph.json",
+            "--profile",
+            "agy",
+        ])
+        .unwrap();
+        match with_graph.command {
+            Some(Commands::Analyze {
+                query,
+                out,
+                profile,
+                graph,
+            }) => {
+                assert_eq!(query, "plan cross-repo rollout");
+                assert_eq!(out.as_deref(), Some(std::path::Path::new("graph.json")));
+                assert_eq!(profile.as_deref(), Some("agy"));
+                assert!(graph);
+            }
+            other => panic!("expected Analyze, got {other:?}"),
         }
     }
 }

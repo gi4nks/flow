@@ -16,7 +16,7 @@ use crate::integrations::version::{
     apply_version_bump, collect_change_evidence, detect_current_version,
     propose_bump_from_evidence, resolve_bump_level_interactively, BumpRequest,
 };
-use crate::runners::tools::run_cmd_bounded_raw;
+use crate::runners::tools::{run_cmd_bounded_raw, run_cmd_bounded_raw_with_timeout};
 use crate::store::RunStore;
 use crate::ui::color;
 
@@ -80,7 +80,9 @@ fn record_archived_spec_artifact(repo_dir: &Path, spec_path: &Path) -> Result<()
 }
 
 pub async fn run_verify_gate(repo_dir: &Path, gate_cmd: &str) -> Result<(), FlowError> {
-    let (status, stdout, stderr) = run_cmd_bounded_raw(repo_dir, gate_cmd).await?;
+    let (status, stdout, stderr) =
+        run_cmd_bounded_raw_with_timeout(repo_dir, gate_cmd, std::time::Duration::from_secs(600))
+            .await?;
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         let stdout = String::from_utf8_lossy(&stdout);

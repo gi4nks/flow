@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -8,10 +8,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::config::{expand_tilde, load_resolved_config};
 use crate::error::FlowError;
-use crate::store::{QueueJob, RunStore};
+use crate::store::{parse_depends_on_ids, GraphJobNode, QueueJob, RunStore};
 use crate::ui::{color, format_startup_header};
 
 use super::write_stdout_line;
@@ -117,7 +119,21 @@ pub fn state_dir_for_db(db_path: &Path) -> PathBuf {
         .to_path_buf()
 }
 
-pub fn enqueue(global_path: Option<&Path>, cwd: &Path, args: &[String]) -> Result<i64, FlowError> {
+/// Optional dependency metadata for `flow enqueue`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnqueueOptions {
+    /// Optional unique label among active (`pending`/`running`) jobs.
+    pub label: Option<String>,
+    /// Comma-separated positive job IDs or already-known labels.
+    pub after: Option<String>,
+}
+
+pub fn enqueue_with_options(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    args: &[String],
+    options: &EnqueueOptions,
+) -> Result<i64, FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
     eprintln!(
         "{}",
@@ -125,29 +141,149 @@ pub fn enqueue(global_path: Option<&Path>, cwd: &Path, args: &[String]) -> Resul
     );
     let db_path = expand_tilde(&resolved.global.state.db_path);
     let store = RunStore::open(&db_path)?;
-    let id = enqueue_in_store(&store, cwd, args)?;
+    let id = enqueue_in_store_with_options(&store, cwd, args, options)?;
     write_stdout_line(&id.to_string())?;
     Ok(id)
 }
 
-pub fn enqueue_in_store(store: &RunStore, cwd: &Path, args: &[String]) -> Result<i64, FlowError> {
+pub fn enqueue_in_store_with_options(
+    store: &RunStore,
+    cwd: &Path,
+    args: &[String],
+    options: &EnqueueOptions,
+) -> Result<i64, FlowError> {
     if args.is_empty() {
         return Err(FlowError::Usage(
             "no flow arguments provided; usage: flow enqueue -- <flow args...>".into(),
         ));
     }
-    let repo_dir = fs::canonicalize(cwd)
+    let repo_dir = canonicalize_existing_dir(cwd)
         .map_err(|e| FlowError::Usage(format!("invalid repo path '{}': {e}", cwd.display())))?;
-    if !repo_dir.is_dir() {
-        return Err(FlowError::Usage(format!(
-            "repo path is not a directory: {}",
-            repo_dir.display()
-        )));
+    let label = normalize_job_label(options.label.as_deref())?;
+    if let Some(label) = &label {
+        if store.active_job_labels()?.contains(label) {
+            return Err(FlowError::Usage(format!(
+                "active queue job with label '{label}' already exists"
+            )));
+        }
     }
+    let deps = resolve_after_dependencies(store, options.after.as_deref(), label.as_deref())?;
+    let depends_on_json = if deps.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::to_string(&deps)
+                .map_err(|e| FlowError::Usage(format!("failed to serialize dependencies: {e}")))?,
+        )
+    };
     let args = with_auto_bump(args);
     let args_json = serde_json::to_string(&args)
         .map_err(|e| FlowError::Usage(format!("failed to serialize args: {e}")))?;
-    store.enqueue_job(&repo_dir.display().to_string(), &args_json)
+    store.enqueue_job_with_deps(
+        &repo_dir.display().to_string(),
+        &args_json,
+        label.as_deref(),
+        depends_on_json.as_deref(),
+    )
+}
+
+fn canonicalize_existing_dir(path: &Path) -> io::Result<PathBuf> {
+    let dir = fs::canonicalize(path)?;
+    if !dir.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is not a directory",
+        ));
+    }
+    Ok(dir)
+}
+
+/// Validate a `--label` value: non-empty, non-numeric, trimmed.
+fn normalize_job_label(raw: Option<&str>) -> Result<Option<String>, FlowError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let label = raw.trim();
+    if label.is_empty() {
+        return Err(FlowError::Usage("queue job label cannot be empty".into()));
+    }
+    if label.parse::<i64>().is_ok() {
+        return Err(FlowError::Usage(format!(
+            "queue job label '{label}' cannot be numeric"
+        )));
+    }
+    Ok(Some(label.to_string()))
+}
+
+/// Split a comma-separated `--after` specification into non-empty entries.
+fn parse_after_entries(raw: Option<&str>) -> Result<Vec<String>, FlowError> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut entries = Vec::new();
+    for part in raw.split(',') {
+        let item = part.trim();
+        if item.is_empty() {
+            return Err(FlowError::Usage(
+                "invalid empty entry in --after; expected comma-separated job IDs or labels".into(),
+            ));
+        }
+        entries.push(item.to_string());
+    }
+    Ok(entries)
+}
+
+/// Resolve a known label to the highest-ID job that owns it.
+fn label_to_job_id(store: &RunStore, label: &str) -> Result<Option<i64>, FlowError> {
+    Ok(store
+        .list_queue_jobs(usize::MAX)?
+        .into_iter()
+        .find(|job| job.label.as_deref() == Some(label))
+        .map(|job| job.id))
+}
+
+/// Validate dependency IDs and labels, rejecting unknown IDs, self-reference,
+/// and terminal non-`done` dependencies. Returns sorted, deduplicated IDs.
+fn resolve_after_dependencies(
+    store: &RunStore,
+    after_raw: Option<&str>,
+    own_label: Option<&str>,
+) -> Result<Vec<i64>, FlowError> {
+    let entries = parse_after_entries(after_raw)?;
+    let mut deps = BTreeSet::new();
+    for entry in &entries {
+        if own_label == Some(entry.as_str()) {
+            return Err(FlowError::Usage("queue job cannot depend on itself".into()));
+        }
+        let dep_id = match entry.parse::<i64>() {
+            Ok(id) => {
+                if id <= 0 {
+                    return Err(FlowError::Usage(format!(
+                        "invalid dependency id {id} in --after; expected a positive integer or known label"
+                    )));
+                }
+                id
+            }
+            Err(_) => label_to_job_id(store, entry)?.ok_or_else(|| {
+                FlowError::Usage(format!("unknown dependency label '{entry}' in --after"))
+            })?,
+        };
+        let status = match store.get_queue_job(dep_id)? {
+            Some(job) => job.status,
+            None => {
+                return Err(FlowError::Usage(format!(
+                    "dependency job #{dep_id} not found"
+                )));
+            }
+        };
+        if matches!(status.as_str(), "failed" | "cancelled" | "interrupted") {
+            return Err(FlowError::Usage(format!(
+                "dependency job #{dep_id} did not complete ({status})"
+            )));
+        }
+        deps.insert(dep_id);
+    }
+    Ok(deps.into_iter().collect())
 }
 
 /// Append `--bump auto` to workflow arguments unless a bump flag is already
@@ -188,6 +324,374 @@ pub fn with_auto_bump(args: &[String]) -> Vec<String> {
     out
 }
 
+/// JSON envelope printed by `submit_graph_plan` when `--json` is requested.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GraphSubmitJsonOutput {
+    pub schema_version: u32,
+    pub mapping: BTreeMap<String, i64>,
+}
+
+/// Parse and strictly validate a graph plan JSON document into store nodes.
+///
+/// Accepted schema: `{schema_version: 1, nodes: [{label?, repo, args: string[],
+/// after?: (string|number)[]}]}`. Validation is pure: no database access and no
+/// side effects. `allowed_roots` bounds canonicalized repo directories; when
+/// empty, only existence/directory checks are performed here.
+pub fn parse_graph_plan(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<Vec<GraphJobNode>, FlowError> {
+    parse_graph_plan_with_known_labels(raw, allowed_roots, &HashSet::new())
+}
+
+/// Variant of `parse_graph_plan` that also accepts `after` references to
+/// already-known labels from the queue store.
+pub fn parse_graph_plan_with_known_labels(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+    known_labels: &HashSet<String>,
+) -> Result<Vec<GraphJobNode>, FlowError> {
+    let root: Value = serde_json::from_str(raw)
+        .map_err(|e| FlowError::Usage(format!("invalid graph plan json: {e}")))?;
+    let obj = expect_object(&root, "graph plan")?;
+    check_keys(
+        obj,
+        &["schema_version", "nodes"],
+        &["schema_version", "nodes"],
+        "graph plan",
+    )?;
+    match obj.get("schema_version") {
+        Some(Value::Number(n)) if n.as_u64() == Some(1) => {}
+        Some(other) => {
+            return Err(FlowError::Usage(format!(
+                "unsupported graph plan schema_version {other}; expected 1"
+            )));
+        }
+        None => {
+            return Err(FlowError::Usage(
+                "graph plan missing schema_version (expected 1)".into(),
+            ));
+        }
+    }
+    let nodes_value = obj
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| FlowError::Usage("graph plan 'nodes' must be an array".into()))?;
+    if nodes_value.is_empty() {
+        return Err(FlowError::Usage(
+            "graph plan must contain at least one node".into(),
+        ));
+    }
+
+    let canonical_roots = allowed_roots
+        .iter()
+        .map(|root| canonicalize_existing_dir(root))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|e| FlowError::Usage(format!("invalid allowed root: {e}")))?;
+
+    let mut labels = HashMap::new();
+    let mut nodes = Vec::with_capacity(nodes_value.len());
+    for (idx, value) in nodes_value.iter().enumerate() {
+        let ctx = format!("graph node #{idx}");
+        let node_obj = expect_object(value, &ctx)?;
+        check_keys(
+            node_obj,
+            &["label", "repo", "args", "after"],
+            &["repo", "args"],
+            &ctx,
+        )?;
+
+        let label = match node_obj.get("label") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(
+                normalize_job_label(Some(s))?
+                    .ok_or_else(|| FlowError::Usage(format!("{ctx}: label cannot be empty")))?,
+            ),
+            Some(other) => {
+                return Err(FlowError::Usage(format!(
+                    "{ctx}: label must be a string (got {other})"
+                )));
+            }
+        };
+        let node_ctx = label
+            .as_deref()
+            .map(|l| format!("graph node '{l}'"))
+            .unwrap_or(ctx);
+        if let Some(label) = &label {
+            if labels.insert(label.clone(), idx).is_some() {
+                return Err(FlowError::Usage(format!(
+                    "duplicate graph node label '{label}'"
+                )));
+            }
+        }
+
+        let repo_raw = node_obj
+            .get("repo")
+            .and_then(Value::as_str)
+            .ok_or_else(|| FlowError::Usage(format!("{node_ctx}: repo must be a string")))?;
+        let repo_dir = canonicalize_existing_dir(Path::new(repo_raw))
+            .map_err(|e| FlowError::Usage(format!("{node_ctx}: invalid repo '{repo_raw}': {e}")))?;
+        if !canonical_roots.is_empty() && !canonical_roots.iter().any(|r| repo_dir.starts_with(r)) {
+            return Err(FlowError::Usage(format!(
+                "{node_ctx}: repo '{repo_raw}' is outside allowed roots"
+            )));
+        }
+
+        let args_array = node_obj
+            .get("args")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                FlowError::Usage(format!("{node_ctx}: args must be an array of strings"))
+            })?;
+        if args_array.is_empty() {
+            return Err(FlowError::Usage(format!(
+                "{node_ctx}: args cannot be empty"
+            )));
+        }
+        let mut args = Vec::with_capacity(args_array.len());
+        for arg in args_array {
+            let text = arg.as_str().ok_or_else(|| {
+                FlowError::Usage(format!("{node_ctx}: args must contain only strings"))
+            })?;
+            args.push(text.to_string());
+        }
+        let args_json = serde_json::to_string(&with_auto_bump(&args))
+            .map_err(|e| FlowError::Usage(format!("{node_ctx}: failed to serialize args: {e}")))?;
+
+        let after = match node_obj.get("after") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                let mut after = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::String(s) => {
+                            let text = s.trim();
+                            if text.is_empty() {
+                                return Err(FlowError::Usage(format!(
+                                    "{node_ctx}: after cannot contain an empty reference"
+                                )));
+                            }
+                            after.push(text.to_string());
+                        }
+                        Value::Number(n) => {
+                            let id = n.as_i64().ok_or_else(|| {
+                                FlowError::Usage(format!(
+                                    "{node_ctx}: after numeric references must be positive integers"
+                                ))
+                            })?;
+                            if id <= 0 {
+                                return Err(FlowError::Usage(format!(
+                                    "{node_ctx}: after numeric references must be positive integers"
+                                )));
+                            }
+                            after.push(id.to_string());
+                        }
+                        other => {
+                            return Err(FlowError::Usage(format!(
+                                "{node_ctx}: after entries must be strings or positive integers (got {other})"
+                            )));
+                        }
+                    }
+                }
+                after
+            }
+            Some(other) => {
+                return Err(FlowError::Usage(format!(
+                    "{node_ctx}: after must be an array (got {other})"
+                )));
+            }
+        };
+
+        nodes.push(GraphJobNode {
+            label,
+            repo_path: repo_dir.display().to_string(),
+            args_json,
+            after,
+        });
+    }
+
+    validate_graph_dependencies(&nodes, &labels, known_labels)?;
+    Ok(nodes)
+}
+
+fn expect_object<'a>(
+    value: &'a Value,
+    ctx: &str,
+) -> Result<&'a serde_json::Map<String, Value>, FlowError> {
+    value
+        .as_object()
+        .ok_or_else(|| FlowError::Usage(format!("{ctx} must be a JSON object")))
+}
+
+fn check_keys(
+    obj: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+    required: &[&str],
+    ctx: &str,
+) -> Result<(), FlowError> {
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(FlowError::Usage(format!("{ctx}: unknown field '{key}'")));
+        }
+    }
+    for key in required {
+        if !obj.contains_key(*key) {
+            return Err(FlowError::Usage(format!("{ctx}: missing field '{key}'")));
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic topological validation of intra-graph `after` references.
+/// Returns the submission order of node indices; rejects unknown labels,
+/// self-references, and cycles.
+pub fn validate_graph_dependencies(
+    nodes: &[GraphJobNode],
+    labels: &HashMap<String, usize>,
+    known_labels: &HashSet<String>,
+) -> Result<Vec<usize>, FlowError> {
+    let mut edges = BTreeSet::new();
+    let mut indegree = vec![0usize; nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        let ctx = node
+            .label
+            .as_deref()
+            .map(|l| format!("graph node '{l}'"))
+            .unwrap_or_else(|| format!("graph node #{idx}"));
+        for entry in &node.after {
+            if let Some(&target) = labels.get(entry) {
+                if target == idx {
+                    return Err(FlowError::Usage(format!("{ctx} cannot depend on itself")));
+                }
+                if edges.insert((target, idx)) {
+                    indegree[idx] += 1;
+                }
+            } else if !entry.parse::<i64>().is_ok_and(|id| id > 0) && !known_labels.contains(entry)
+            {
+                return Err(FlowError::Usage(format!(
+                    "unknown dependency '{entry}' in {ctx}"
+                )));
+            }
+        }
+    }
+
+    let mut adjacency: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (target, dependent) in edges {
+        adjacency[target].push(dependent);
+    }
+    let mut ready: BTreeSet<usize> = (0..nodes.len()).filter(|&idx| indegree[idx] == 0).collect();
+    let mut order = Vec::with_capacity(nodes.len());
+    while let Some(idx) = ready.pop_first() {
+        order.push(idx);
+        for &dependent in &adjacency[idx] {
+            indegree[dependent] -= 1;
+            if indegree[dependent] == 0 {
+                ready.insert(dependent);
+            }
+        }
+    }
+    if order.len() != nodes.len() {
+        let remaining = nodes
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| indegree[*idx] > 0)
+            .map(|(idx, node)| node.label.clone().unwrap_or_else(|| format!("#{idx}")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(FlowError::Usage(format!(
+            "dependency cycle detected in graph plan involving: {remaining}"
+        )));
+    }
+    Ok(order)
+}
+
+/// Resolve `after` entries that name existing (non-graph) job labels to their
+/// numeric job IDs, leaving intra-graph labels and numeric IDs untouched.
+fn resolve_graph_external_labels(
+    store: &RunStore,
+    nodes: &[GraphJobNode],
+) -> Result<Vec<GraphJobNode>, FlowError> {
+    let in_graph: HashSet<&str> = nodes.iter().filter_map(|n| n.label.as_deref()).collect();
+    let mut resolved = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let ctx = node
+            .label
+            .as_deref()
+            .map(|l| format!("graph node '{l}'"))
+            .unwrap_or_else(|| "graph node".to_string());
+        let mut after = Vec::with_capacity(node.after.len());
+        for entry in &node.after {
+            if in_graph.contains(entry.as_str()) || entry.parse::<i64>().is_ok_and(|id| id > 0) {
+                after.push(entry.clone());
+            } else {
+                let id = label_to_job_id(store, entry)?.ok_or_else(|| {
+                    FlowError::Usage(format!("unknown dependency '{entry}' in {ctx}"))
+                })?;
+                after.push(id.to_string());
+            }
+        }
+        resolved.push(GraphJobNode {
+            label: node.label.clone(),
+            repo_path: node.repo_path.clone(),
+            args_json: node.args_json.clone(),
+            after,
+        });
+    }
+    Ok(resolved)
+}
+
+/// Atomically submit every node of a graph plan in one transaction, printing
+/// either `label -> id` lines or a JSON envelope. Returns `(label, id)` pairs
+/// in submission order.
+pub fn submit_graph_plan(
+    global_path: Option<&Path>,
+    cwd: &Path,
+    plan_path: &Path,
+    allowed_roots: &[PathBuf],
+    json: bool,
+) -> Result<Vec<(String, i64)>, FlowError> {
+    let resolved = load_resolved_config(global_path, cwd)?;
+    if !json {
+        eprintln!(
+            "{}",
+            color::banner(&format_startup_header("queue", &resolved.project_name))
+        );
+    }
+    let raw = fs::read_to_string(plan_path).map_err(|e| {
+        FlowError::Usage(format!(
+            "failed to read graph plan '{}': {e}",
+            plan_path.display()
+        ))
+    })?;
+    let roots = if allowed_roots.is_empty() {
+        vec![canonicalize_existing_dir(cwd)
+            .map_err(|e| FlowError::Usage(format!("invalid cwd '{}': {e}", cwd.display())))?]
+    } else {
+        allowed_roots.to_vec()
+    };
+    let db_path = expand_tilde(&resolved.global.state.db_path);
+    let store = RunStore::open(&db_path)?;
+    let known_labels: HashSet<String> = store
+        .list_queue_jobs(usize::MAX)?
+        .into_iter()
+        .filter_map(|job| job.label)
+        .collect();
+    let nodes = parse_graph_plan_with_known_labels(&raw, &roots, &known_labels)?;
+    let nodes = resolve_graph_external_labels(&store, &nodes)?;
+    let mapping = store.submit_graph_jobs(&nodes)?;
+    if json {
+        super::json_output::print_json(&GraphSubmitJsonOutput {
+            schema_version: super::json_output::JSON_SCHEMA_VERSION,
+            mapping: mapping.iter().cloned().collect(),
+        })?;
+    } else {
+        for (label, id) in &mapping {
+            write_stdout_line(&format!("{label} -> {id}"))?;
+        }
+    }
+    Ok(mapping)
+}
+
 /// Re-enqueue a finished queue job with the same repository and raw arguments
 /// (no shell interpolation), printing only the new numeric job id to stdout.
 pub fn retry(global_path: Option<&Path>, cwd: &Path, id: i64) -> Result<i64, FlowError> {
@@ -213,7 +717,15 @@ pub fn retry_in_store(store: &RunStore, id: i64) -> Result<i64, FlowError> {
             job.status
         )));
     }
-    store.enqueue_retry_job(id, &job.repo_path, &job.args_json)
+    let active_labels = store.active_job_labels()?;
+    let label = job.label.filter(|label| !active_labels.contains(label));
+    store.enqueue_retry_job_with_deps(
+        id,
+        &job.repo_path,
+        &job.args_json,
+        label.as_deref(),
+        job.depends_on_json.as_deref(),
+    )
 }
 
 pub fn list(
@@ -451,8 +963,9 @@ pub fn run_queue_with_exe_options(
     )
 }
 
-/// Strict FIFO sequential coordinator: keeps the snapshot + `mark_queue_job_running`
-/// path in `execute_job` so single-slot output and ordering are unchanged.
+/// Strict FIFO sequential coordinator using the atomic `claim_next_pending_job`
+/// and `execute_claimed_job` path so dependency checks and failure propagation
+/// happen in the same `BEGIN IMMEDIATE` transaction.
 fn run_queue_sequential(
     store: &RunStore,
     logs_dir: &Path,
@@ -468,7 +981,7 @@ fn run_queue_sequential(
         if shutdown_requested() {
             break;
         }
-        let maybe_job = next_eligible_pending_job(store, &failed_repos)?;
+        let maybe_job = store.claim_next_pending_job(&failed_repos)?;
         let Some(job) = maybe_job else {
             if watch {
                 sleep_with_shutdown(poll_interval);
@@ -483,7 +996,7 @@ fn run_queue_sequential(
             break;
         };
 
-        let _ok = execute_job(store, logs_dir, exe, &job, quiet, job_timeout_secs)?;
+        let _ok = execute_claimed_job(store, logs_dir, exe, &job, quiet, job_timeout_secs)?;
         // An explicit stop/cancel is not a failure and must not trip --stop-on-fail.
         if stop_on_fail
             && store
@@ -694,16 +1207,6 @@ fn run_queue_parallel(
             None => Ok(()),
         }
     })
-}
-
-fn next_eligible_pending_job(
-    store: &RunStore,
-    failed_repos: &HashSet<String>,
-) -> Result<Option<QueueJob>, FlowError> {
-    if failed_repos.is_empty() {
-        return store.next_pending_job();
-    }
-    store.next_pending_job_excluding_repos(failed_repos)
 }
 
 /// Remove ANSI CSI/OSC/escape sequences while passing all other bytes (including
@@ -1408,6 +1911,20 @@ pub fn format_queue_job(job: &QueueJob) -> String {
     if let Some(log_path) = &job.log_path {
         parts.push(format!("log={log_path}"));
     }
+    if let Some(label) = &job.label {
+        parts.push(format!("label={label}"));
+    }
+    if let Some(depends_on_json) = &job.depends_on_json {
+        let deps = parse_depends_on_ids(Some(depends_on_json))
+            .unwrap_or_default()
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if !deps.is_empty() {
+            parts.push(format!("after={deps}"));
+        }
+    }
     parts.push(format!("created={}", job.created_at));
     if let Some(started) = &job.started_at {
         parts.push(format!("started={started}"));
@@ -1432,12 +1949,20 @@ mod tests {
         (dir, store)
     }
 
+    fn enqueue_in_store_default(
+        store: &RunStore,
+        cwd: &Path,
+        args: &[String],
+    ) -> Result<i64, FlowError> {
+        enqueue_in_store_with_options(store, cwd, args, &EnqueueOptions::default())
+    }
+
     #[test]
     fn enqueue_rejects_empty_args_and_invalid_repo() {
         let (dir, store) = open_test_store();
-        assert!(enqueue_in_store(&store, dir.path(), &[]).is_err());
+        assert!(enqueue_in_store_default(&store, dir.path(), &[]).is_err());
         let missing = dir.path().join("does-not-exist");
-        assert!(enqueue_in_store(&store, &missing, &["history".into()]).is_err());
+        assert!(enqueue_in_store_default(&store, &missing, &["history".into()]).is_err());
     }
 
     #[test]
@@ -1450,7 +1975,7 @@ mod tests {
             "--dry-run".to_string(),
             "goal".to_string(),
         ];
-        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+        let id = enqueue_in_store_default(&store, &repo, &args).unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
         assert_eq!(
             job.repo_path,
@@ -1470,7 +1995,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
 
         let args = vec!["--complete".to_string(), "ship it".to_string()];
-        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+        let id = enqueue_in_store_default(&store, &repo, &args).unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&job.args_json).unwrap(),
@@ -1484,7 +2009,7 @@ mod tests {
             "minor".to_string(),
             "ship it".to_string(),
         ];
-        let explicit_id = enqueue_in_store(&store, &repo, &explicit).unwrap();
+        let explicit_id = enqueue_in_store_default(&store, &repo, &explicit).unwrap();
         let explicit_job = store.get_queue_job(explicit_id).unwrap().unwrap();
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&explicit_job.args_json).unwrap(),
@@ -1564,7 +2089,7 @@ mod tests {
     #[test]
     fn cancel_handles_pending_missing_and_non_pending() {
         let (dir, store) = open_test_store();
-        let id = enqueue_in_store(&store, dir.path(), &["history".into()]).unwrap();
+        let id = enqueue_in_store_default(&store, dir.path(), &["history".into()]).unwrap();
         cancel_in_store(&store, id).unwrap();
         assert_eq!(
             store.get_queue_job(id).unwrap().unwrap().status,
@@ -1584,7 +2109,7 @@ mod tests {
             "--dry-run".to_string(),
             "$(id)".to_string(),
         ];
-        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+        let id = enqueue_in_store_default(&store, &repo, &args).unwrap();
 
         assert!(retry_in_store(&store, 9999).is_err());
         assert!(retry_in_store(&store, id).is_err());
@@ -1623,25 +2148,26 @@ mod tests {
         fs::create_dir_all(&repo_a).unwrap();
         fs::create_dir_all(&repo_b).unwrap();
 
-        let stale = enqueue_in_store(&store, &repo_a, &["-c".into(), "exit 0".into()]).unwrap();
+        let stale =
+            enqueue_in_store_default(&store, &repo_a, &["-c".into(), "exit 0".into()]).unwrap();
         assert!(store.mark_queue_job_running(stale, "old.log").unwrap());
 
         // Job 1 (repo A): fails
-        let j1 = enqueue_in_store(
+        let j1 = enqueue_in_store_default(
             &store,
             &repo_a,
             &["-c".into(), "echo fail-a $FLOW_QUEUE_JOB_ID; exit 3".into()],
         )
         .unwrap();
         // Job 2 (repo A): should be skipped due to --stop-on-fail scoped to repo A
-        let j2 = enqueue_in_store(
+        let j2 = enqueue_in_store_default(
             &store,
             &repo_a,
             &["-c".into(), "echo should-not-run".into()],
         )
         .unwrap();
         // Job 3 (repo B): should still run and succeed
-        let j3 = enqueue_in_store(
+        let j3 = enqueue_in_store_default(
             &store,
             &repo_b,
             &["-c".into(), "echo ok-b $FLOW_QUEUE_JOB_ID; pwd".into()],
@@ -1791,7 +2317,8 @@ mod tests {
         let raw_log = "\x1b[1;32mout\x1b[0m\n\x1b[1;31merr\x1b[0m\n";
 
         let (dir, store) = open_test_store();
-        let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+        let id =
+            enqueue_in_store_default(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
         run_queue_with_exe_options(
             &store,
             dir.path(),
@@ -1808,7 +2335,8 @@ mod tests {
         assert_eq!(fs::read_to_string(job.log_path.unwrap()).unwrap(), raw_log);
 
         let (dir, store) = open_test_store();
-        let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+        let id =
+            enqueue_in_store_default(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
         run_queue_with_exe_options(
             &store,
             dir.path(),
@@ -1886,7 +2414,8 @@ mod tests {
             let (dir, store) = open_test_store();
             let logs_dir = dir.path().join("queue-logs");
             fs::create_dir_all(&logs_dir).unwrap();
-            let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+            let id = enqueue_in_store_default(&store, dir.path(), &["-c".into(), script.into()])
+                .unwrap();
             let job = store.get_queue_job(id).unwrap().unwrap();
             assert!(execute_job(&store, &logs_dir, Path::new("/bin/sh"), &job, true, 0).unwrap());
             let job = store.get_queue_job(id).unwrap().unwrap();
@@ -1903,7 +2432,8 @@ mod tests {
             let logs_dir = dir.path().join("queue-logs");
             fs::create_dir_all(&logs_dir).unwrap();
             let id =
-                enqueue_in_store(&store, dir.path(), &["-c".into(), "sleep 30".into()]).unwrap();
+                enqueue_in_store_default(&store, dir.path(), &["-c".into(), "sleep 30".into()])
+                    .unwrap();
             let job = store.get_queue_job(id).unwrap().unwrap();
             let ok = execute_job(&store, &logs_dir, Path::new("/bin/sh"), &job, quiet, 1).unwrap();
             assert!(!ok);
@@ -1921,7 +2451,8 @@ mod tests {
             let logs_dir = dir.path().join("queue-logs");
             fs::create_dir_all(&logs_dir).unwrap();
             let id =
-                enqueue_in_store(&store, dir.path(), &["-c".into(), "sleep 30".into()]).unwrap();
+                enqueue_in_store_default(&store, dir.path(), &["-c".into(), "sleep 30".into()])
+                    .unwrap();
             let job = store.get_queue_job(id).unwrap().unwrap();
 
             let worker_store = store.clone();
@@ -1969,6 +2500,8 @@ mod tests {
             finished_at: Some("2026-01-01T00:00:02Z".into()),
             last_error: None,
             retried_from_job_id: None,
+            label: None,
+            depends_on_json: None,
         };
         let line = format_queue_job(&job);
         assert!(line.contains("#42"));
@@ -2045,6 +2578,8 @@ mod tests {
             finished_at: None,
             last_error: None,
             retried_from_job_id: None,
+            label: None,
+            depends_on_json: None,
         };
         let header = String::from_utf8(strip_ansi(queue_table_header().as_bytes())).unwrap();
         let row = String::from_utf8(strip_ansi(format_queue_job_compact(&job).as_bytes())).unwrap();
@@ -2076,7 +2611,7 @@ mod tests {
         let logs_dir = dir.path().join("queue-logs");
         fs::create_dir_all(&logs_dir).unwrap();
 
-        let first = enqueue_in_store(
+        let first = enqueue_in_store_default(
             &store,
             &repo,
             &["-c".into(), "echo claimed-$FLOW_QUEUE_JOB_ID".into()],
@@ -2106,7 +2641,8 @@ mod tests {
             .unwrap()
             .contains(&format!("claimed-{first}")));
 
-        let second = enqueue_in_store(&store, &repo, &["-c".into(), "echo late".into()]).unwrap();
+        let second =
+            enqueue_in_store_default(&store, &repo, &["-c".into(), "echo late".into()]).unwrap();
         let claimed_second = store
             .claim_next_pending_job(&HashSet::new())
             .unwrap()
@@ -2153,8 +2689,8 @@ mod tests {
             start_a.display(),
             done_b.display()
         );
-        let id_a = enqueue_in_store(&store, &repo_a, &["-c".into(), script_a]).unwrap();
-        let id_b = enqueue_in_store(&store, &repo_b, &["-c".into(), script_b]).unwrap();
+        let id_a = enqueue_in_store_default(&store, &repo_a, &["-c".into(), script_a]).unwrap();
+        let id_b = enqueue_in_store_default(&store, &repo_b, &["-c".into(), script_b]).unwrap();
 
         run_queue_with_exe_options(
             &store,
@@ -2199,8 +2735,9 @@ mod tests {
             done_first.display(),
             done_second.display()
         );
-        let first = enqueue_in_store(&store, &repo, &["-c".into(), script_first]).unwrap();
-        let second = enqueue_in_store(&store, &repo, &["-c".into(), script_second]).unwrap();
+        let first = enqueue_in_store_default(&store, &repo, &["-c".into(), script_first]).unwrap();
+        let second =
+            enqueue_in_store_default(&store, &repo, &["-c".into(), script_second]).unwrap();
 
         run_queue_with_exe_options(
             &store,
@@ -2230,7 +2767,7 @@ mod tests {
         fs::create_dir_all(&repo_b).unwrap();
         let order = dir.path().join("order");
 
-        let j1 = enqueue_in_store(
+        let j1 = enqueue_in_store_default(
             &store,
             &repo_a,
             &[
@@ -2239,13 +2776,13 @@ mod tests {
             ],
         )
         .unwrap();
-        let j2 = enqueue_in_store(
+        let j2 = enqueue_in_store_default(
             &store,
             &repo_a,
             &["-c".into(), format!("echo two >> '{}'", order.display())],
         )
         .unwrap();
-        let j3 = enqueue_in_store(
+        let j3 = enqueue_in_store_default(
             &store,
             &repo_b,
             &["-c".into(), format!("echo three >> '{}'", order.display())],
@@ -2321,5 +2858,433 @@ mod tests {
                 assert!(await_slot_task(h).await.is_ok());
             }
         });
+    }
+
+    fn opts(label: Option<&str>, after: Option<&str>) -> EnqueueOptions {
+        EnqueueOptions {
+            label: label.map(str::to_string),
+            after: after.map(str::to_string),
+        }
+    }
+
+    fn test_config_path(dir: &Path) -> PathBuf {
+        let config_path = dir.join("config.toml");
+        fs::write(
+            &config_path,
+            format!("[state]\ndb_path = \"{}\"\n", dir.join("runs.db").display()),
+        )
+        .unwrap();
+        config_path
+    }
+
+    #[test]
+    fn enqueue_options_stores_label_and_sorted_dependencies() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let j1 = enqueue_in_store_default(&store, &repo, &["history".into()]).unwrap();
+        let j2 = enqueue_in_store_default(&store, &repo, &["history".into()]).unwrap();
+
+        let id = enqueue_in_store_with_options(
+            &store,
+            &repo,
+            &["--dry-run".into(), "goal".into()],
+            &opts(Some("ship"), Some(&format!("{j2},{j1},{j2}"))),
+        )
+        .unwrap();
+        let job = store.get_queue_job(id).unwrap().unwrap();
+        assert_eq!(job.label.as_deref(), Some("ship"));
+        assert_eq!(
+            job.depends_on_json.as_deref(),
+            Some(format!("[{j1},{j2}]").as_str())
+        );
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&job.args_json).unwrap(),
+            vec!["--dry-run", "goal", "--bump", "auto"]
+        );
+    }
+
+    #[test]
+    fn enqueue_options_resolves_known_after_labels() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let base = enqueue_in_store_with_options(
+            &store,
+            &repo,
+            &["history".into()],
+            &opts(Some("base"), None),
+        )
+        .unwrap();
+        let id = enqueue_in_store_with_options(
+            &store,
+            &repo,
+            &["history".into()],
+            &opts(None, Some("base")),
+        )
+        .unwrap();
+        assert_eq!(
+            store
+                .get_queue_job(id)
+                .unwrap()
+                .unwrap()
+                .depends_on_json
+                .as_deref(),
+            Some(format!("[{base}]").as_str())
+        );
+    }
+
+    #[test]
+    fn enqueue_options_rejects_invalid_labels_and_dependencies() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let args = ["history".to_string()];
+
+        assert!(
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(Some("  "), None)).is_err()
+        );
+        assert!(
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(Some("42"), None)).is_err()
+        );
+        assert!(enqueue_in_store_with_options(
+            &store,
+            &repo,
+            &args,
+            &opts(Some("base"), Some("base"))
+        )
+        .is_err());
+        assert!(
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(None, Some("unknown")))
+                .is_err()
+        );
+        assert!(
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(None, Some("9999"))).is_err()
+        );
+        assert!(
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(None, Some("0"))).is_err()
+        );
+        assert!(
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(None, Some("-1"))).is_err()
+        );
+        assert!(
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(None, Some("1,,2"))).is_err()
+        );
+
+        let base =
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(Some("base"), None)).unwrap();
+        assert!(
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(Some("base"), None)).is_err()
+        );
+
+        let failed =
+            enqueue_in_store_with_options(&store, &repo, &args, &opts(None, None)).unwrap();
+        store.mark_queue_job_running(failed, "failed.log").unwrap();
+        store
+            .finish_queue_job(failed, "failed", Some("boom"))
+            .unwrap();
+        let err = enqueue_in_store_with_options(
+            &store,
+            &repo,
+            &args,
+            &opts(None, Some(&format!("{base},{failed}"))),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("did not complete (failed)"));
+
+        let cancelled = enqueue_in_store_default(&store, &repo, &args).unwrap();
+        store.cancel_queue_job(cancelled).unwrap();
+        assert!(enqueue_in_store_with_options(
+            &store,
+            &repo,
+            &args,
+            &opts(None, Some(&cancelled.to_string()))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn retry_preserves_dependencies_and_label_only_when_unique() {
+        let (dir, store) = open_test_store();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let dep = enqueue_in_store_default(&store, &repo, &["history".into()]).unwrap();
+        let failed = enqueue_in_store_with_options(
+            &store,
+            &repo,
+            &["--dry-run".into(), "goal".into()],
+            &opts(Some("build"), Some(&dep.to_string())),
+        )
+        .unwrap();
+        store.mark_queue_job_running(failed, "f.log").unwrap();
+        store
+            .finish_queue_job(failed, "failed", Some("boom"))
+            .unwrap();
+
+        let retry_id = retry_in_store(&store, failed).unwrap();
+        let retried = store.get_queue_job(retry_id).unwrap().unwrap();
+        assert_eq!(retried.retried_from_job_id, Some(failed));
+        assert_eq!(retried.label.as_deref(), Some("build"));
+        assert_eq!(
+            retried.depends_on_json.as_deref(),
+            Some(format!("[{dep}]").as_str())
+        );
+
+        assert!(store.delete_queue_job(retry_id).unwrap());
+        let _active = enqueue_in_store_with_options(
+            &store,
+            &repo,
+            &["history".into()],
+            &opts(Some("build"), None),
+        )
+        .unwrap();
+        let retry_again = retry_in_store(&store, failed).unwrap();
+        let retried_again = store.get_queue_job(retry_again).unwrap().unwrap();
+        assert_eq!(retried_again.label, None);
+        assert_eq!(
+            retried_again.depends_on_json.as_deref(),
+            Some(format!("[{dep}]").as_str())
+        );
+    }
+
+    #[test]
+    fn format_queue_job_renders_label_and_after() {
+        let job = QueueJob {
+            id: 9,
+            repo_path: "/tmp/demo".into(),
+            args_json: r#"["complete","--dry-run"]"#.into(),
+            status: "pending".into(),
+            log_path: None,
+            run_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            started_at: None,
+            finished_at: None,
+            last_error: None,
+            retried_from_job_id: None,
+            label: Some("build".into()),
+            depends_on_json: Some("[1,2]".into()),
+        };
+        let line = format_queue_job(&job);
+        assert!(line.contains("label=build"));
+        assert!(line.contains("after=1,2"));
+    }
+
+    #[test]
+    fn parse_graph_plan_validates_schema_repos_and_edges() {
+        let dir = TempDir::new().unwrap();
+        let repo_a = dir.path().join("a");
+        let repo_b = dir.path().join("b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let roots = [dir.path().to_path_buf()];
+
+        let raw = format!(
+            r#"{{
+              "schema_version": 1,
+              "nodes": [
+                {{"label": "first", "repo": "{}", "args": ["--dry-run", "ship a"], "after": [2]}},
+                {{"label": "second", "repo": "{}", "args": ["history"], "after": ["first"]}}
+              ]
+            }}"#,
+            repo_a.display(),
+            repo_b.display()
+        );
+        let nodes = parse_graph_plan(&raw, &roots).unwrap();
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].label.as_deref(), Some("first"));
+        assert_eq!(nodes[0].after, vec!["2"]);
+        assert_eq!(
+            serde_json::from_str::<Vec<String>>(&nodes[0].args_json).unwrap(),
+            vec!["--dry-run", "ship a", "--bump", "auto"]
+        );
+        assert_eq!(nodes[1].after, vec!["first"]);
+        assert_eq!(
+            nodes[0].repo_path,
+            fs::canonicalize(&repo_a).unwrap().display().to_string()
+        );
+
+        let bad = [
+            (r#"{"schema_version": 2, "nodes": []}"#, "schema_version"),
+            (
+                r#"{"schema_version": 1, "nodes": [], "extra": 1}"#,
+                "unknown field",
+            ),
+            (r#"{"schema_version": 1}"#, "missing field"),
+            (r#"{"schema_version": 1, "nodes": []}"#, "at least one node"),
+        ];
+        for (json, needle) in bad {
+            let err = parse_graph_plan(json, &roots).unwrap_err();
+            assert!(err.to_string().contains(needle), "{json} -> {err}");
+        }
+
+        let outside = TempDir::new().unwrap();
+        let node_template = |label: &str, after: &str, repo: &Path, args: &str| {
+            format!(
+                r#"{{"label": "{label}", "repo": "{}", "args": {args}, "after": {after}}}"#,
+                repo.display()
+            )
+        };
+        let plan = |nodes: &str| format!(r#"{{"schema_version": 1, "nodes": [{nodes}]}}"#);
+
+        let err = parse_graph_plan(
+            &plan(&node_template("a", "[]", outside.path(), r#"["history"]"#)),
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("outside allowed roots"));
+
+        let err = parse_graph_plan(
+            &plan(&node_template(
+                "a",
+                "[]",
+                &dir.path().join("missing"),
+                r#"["history"]"#,
+            )),
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid repo"));
+
+        for bad_args in [r#"[]"#, r#"["history", 3]"#] {
+            let err = parse_graph_plan(&plan(&node_template("a", "[]", &repo_a, bad_args)), &roots)
+                .unwrap_err();
+            assert!(err.to_string().contains("args"));
+        }
+
+        let err = parse_graph_plan(
+            &plan(&format!(
+                "{},{}",
+                node_template("a", "[]", &repo_a, r#"["history"]"#),
+                node_template("a", "[]", &repo_b, r#"["history"]"#)
+            )),
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate graph node label"));
+
+        let err = parse_graph_plan(
+            &plan(&node_template(
+                "a",
+                r#"["ghost"]"#,
+                &repo_a,
+                r#"["history"]"#,
+            )),
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown dependency"));
+
+        let cycle = plan(&format!(
+            "{},{}",
+            node_template("a", r#"["b"]"#, &repo_a, r#"["history"]"#),
+            node_template("b", r#"["a"]"#, &repo_b, r#"["history"]"#)
+        ));
+        let err = parse_graph_plan(&cycle, &roots).unwrap_err();
+        assert!(err.to_string().contains("dependency cycle"));
+        assert!(err.to_string().contains("a, b"));
+    }
+
+    #[test]
+    fn validate_graph_dependencies_returns_deterministic_topological_order() {
+        let nodes = vec![
+            GraphJobNode {
+                label: Some("z".into()),
+                repo_path: "/tmp/a".into(),
+                args_json: "[]".into(),
+                after: vec!["y".into()],
+            },
+            GraphJobNode {
+                label: Some("y".into()),
+                repo_path: "/tmp/a".into(),
+                args_json: "[]".into(),
+                after: vec!["x".into()],
+            },
+            GraphJobNode {
+                label: Some("x".into()),
+                repo_path: "/tmp/a".into(),
+                args_json: "[]".into(),
+                after: vec![],
+            },
+        ];
+        let labels = HashMap::from([
+            ("z".to_string(), 0usize),
+            ("y".to_string(), 1usize),
+            ("x".to_string(), 2usize),
+        ]);
+        assert_eq!(
+            validate_graph_dependencies(&nodes, &labels, &HashSet::new()).unwrap(),
+            vec![2, 1, 0]
+        );
+    }
+
+    #[test]
+    fn submit_graph_plan_submits_atomically_and_resolves_external_labels() {
+        let dir = TempDir::new().unwrap();
+        let config_path = test_config_path(dir.path());
+        let repo_a = dir.path().join("a");
+        let repo_b = dir.path().join("b");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        let store = RunStore::open(&dir.path().join("runs.db")).unwrap();
+        let external = enqueue_in_store_with_options(
+            &store,
+            &repo_a,
+            &["history".into()],
+            &opts(Some("base"), None),
+        )
+        .unwrap();
+
+        let plan_path = dir.path().join("plan.json");
+        fs::write(
+            &plan_path,
+            format!(
+                r#"{{"schema_version": 1, "nodes": [
+                  {{"label": "first", "repo": "{}", "args": ["history"], "after": ["base"]}},
+                  {{"label": "second", "repo": "{}", "args": ["--dry-run", "second"], "after": ["first"]}}
+                ]}}"#,
+                repo_a.display(),
+                repo_b.display()
+            ),
+        )
+        .unwrap();
+
+        let mapping = submit_graph_plan(
+            Some(&config_path),
+            dir.path(),
+            &plan_path,
+            &[dir.path().to_path_buf()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(mapping.len(), 2);
+        let first_id = mapping.iter().find(|(l, _)| l == "first").unwrap().1;
+        let second_id = mapping.iter().find(|(l, _)| l == "second").unwrap().1;
+        assert_eq!(
+            store
+                .get_queue_job(first_id)
+                .unwrap()
+                .unwrap()
+                .depends_on_json
+                .as_deref(),
+            Some(format!("[{external}]").as_str())
+        );
+        assert_eq!(
+            store
+                .get_queue_job(second_id)
+                .unwrap()
+                .unwrap()
+                .depends_on_json
+                .as_deref(),
+            Some(format!("[{first_id}]").as_str())
+        );
+
+        let envelope = GraphSubmitJsonOutput {
+            schema_version: super::super::json_output::JSON_SCHEMA_VERSION,
+            mapping: mapping.iter().cloned().collect(),
+        };
+        let json = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["mapping"]["first"], first_id);
+        assert_eq!(json["mapping"]["second"], second_id);
     }
 }

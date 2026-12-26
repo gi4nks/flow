@@ -21,6 +21,8 @@ pub struct QueueJobJson {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub last_error: Option<String>,
+    pub label: Option<String>,
+    pub depends_on_json: Option<String>,
 }
 
 impl From<&QueueJob> for QueueJobJson {
@@ -37,6 +39,8 @@ impl From<&QueueJob> for QueueJobJson {
             started_at: job.started_at.clone(),
             finished_at: job.finished_at.clone(),
             last_error: job.last_error.clone(),
+            label: job.label.clone(),
+            depends_on_json: job.depends_on_json.clone(),
         }
     }
 }
@@ -249,10 +253,14 @@ mod tests {
             finished_at: Some("2026-01-01T00:01:00Z".into()),
             last_error: None,
             retried_from_job_id: Some(3),
+            label: Some("api".into()),
+            depends_on_json: Some("[3]".into()),
         };
         let json_job = QueueJobJson::from(&job);
         assert_eq!(json_job.id, 7);
         assert_eq!(json_job.retried_from_job_id, Some(3));
         assert_eq!(json_job.args_json, "[\"--resume\"]");
+        assert_eq!(json_job.label.as_deref(), Some("api"));
+        assert_eq!(json_job.depends_on_json.as_deref(), Some("[3]"));
     }
 }

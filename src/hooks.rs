@@ -240,6 +240,10 @@ async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, cap: usize) -> String 
                     kept.extend_from_slice(&chunk[..take]);
                 }
             }
+            // Interrupted syscalls must not close the pipe early: dropping the
+            // read end sends SIGPIPE/BrokenPipe to the child (same failure mode
+            // as `drain_limited` in `src/runners/tools.rs`).
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
