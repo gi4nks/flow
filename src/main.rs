@@ -157,6 +157,20 @@ pub enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show token-throughput statistics over recent phases (read-only)
+    Stats {
+        /// Look back this many days (must be > 0)
+        #[arg(
+            long = "days",
+            default_value_t = 30,
+            allow_hyphen_values = true,
+            value_parser = parse_days
+        )]
+        days: i64,
+        /// Print stats as JSON instead of a human-readable table
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a strict read-only analysis of the current project
     Analyze {
         /// Analysis question or focus area
@@ -226,6 +240,16 @@ fn parse_slots(value: &str) -> Result<usize, String> {
         ));
     }
     Ok(slots)
+}
+
+fn parse_days(value: &str) -> Result<i64, String> {
+    let days: i64 = value
+        .parse()
+        .map_err(|_| format!("--days must be > 0 (got '{value}'); expected a positive integer"))?;
+    if days <= 0 {
+        return Err(format!("--days must be > 0 (got {days})"));
+    }
+    Ok(days)
 }
 
 #[derive(Debug, Subcommand)]
@@ -339,6 +363,9 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             run_doctor(&resolved).await
         }
         Some(Commands::History { json }) => cli::history::run(global_path.as_deref(), &cwd, json),
+        Some(Commands::Stats { days, json }) => {
+            cli::stats::run(global_path.as_deref(), &cwd, days, json)
+        }
         Some(Commands::Benchmark { action }) => {
             cli::benchmark::run(global_path.as_deref(), &cwd, action)
         }
@@ -736,5 +763,45 @@ mod tests {
                 action: Some(ConfigAction::Show { json: true, .. })
             })
         ));
+
+        let stats = Cli::try_parse_from(["flow", "stats", "--json"]).unwrap();
+        assert!(matches!(
+            stats.command,
+            Some(Commands::Stats {
+                days: 30,
+                json: true
+            })
+        ));
+    }
+
+    #[test]
+    fn cli_parses_stats_days_and_rejects_invalid_values() {
+        let default = Cli::try_parse_from(["flow", "stats"]).unwrap();
+        assert!(matches!(
+            default.command,
+            Some(Commands::Stats {
+                days: 30,
+                json: false
+            })
+        ));
+
+        let custom = Cli::try_parse_from(["flow", "stats", "--days", "7", "--json"]).unwrap();
+        assert!(matches!(
+            custom.command,
+            Some(Commands::Stats {
+                days: 7,
+                json: true
+            })
+        ));
+
+        for invalid in ["0", "-1", "-30", "abc", "1.5"] {
+            let err = Cli::try_parse_from(["flow", "stats", "--days", invalid])
+                .expect_err("--days must be a positive integer");
+            let message = err.to_string();
+            assert!(
+                message.contains("--days must be > 0"),
+                "unexpected error for --days {invalid}: {message}"
+            );
+        }
     }
 }
