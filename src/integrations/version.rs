@@ -573,20 +573,64 @@ fn dependency_key(dl: &DiffLine) -> Option<String> {
 }
 
 fn schema_version_value(line: &str) -> Option<String> {
-    let lower = line.to_lowercase();
-    if !lower.contains("schema_version") && !lower.contains("user_version") {
+    let trimmed = line.trim();
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("--")
+    {
         return None;
     }
-    let val = if let Some((_, rhs)) = line.split_once('=') {
-        rhs.trim().trim_end_matches(';').trim().to_string()
+    let (lhs, rhs) = trimmed.split_once('=')?;
+    let lhs = lhs.trim().to_uppercase();
+    let (ident, start) = if let Some(pos) = lhs.find("SCHEMA_VERSION") {
+        ("SCHEMA_VERSION", pos)
     } else {
-        line.split_whitespace()
-            .last()
-            .unwrap_or("")
-            .trim_end_matches(';')
-            .to_string()
+        let pos = lhs.find("USER_VERSION")?;
+        ("USER_VERSION", pos)
     };
-    (!val.is_empty()).then_some(val)
+    let before = lhs[..start].trim();
+    let after = lhs[start + ident.len()..].trim();
+    if !before.split_whitespace().all(|word| {
+        matches!(
+            word,
+            "PRAGMA"
+                | "PUB"
+                | "CONST"
+                | "STATIC"
+                | "LET"
+                | "EXPORT"
+                | "FINAL"
+                | "VAL"
+                | "VAR"
+                | "SET"
+        )
+    }) {
+        return None;
+    }
+    if let Some(ty) = after.strip_prefix(':') {
+        let ty = ty.trim();
+        if ty.is_empty() || !ty.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
+        }
+    } else if !after.is_empty() {
+        return None;
+    }
+    let val = rhs
+        .split("//")
+        .next()?
+        .split("/*")
+        .next()?
+        .split("--")
+        .next()?
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    if val.is_empty() || !val.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(val.to_string())
 }
 
 fn destructive_migration_signal(dl: &DiffLine) -> bool {
@@ -703,6 +747,9 @@ fn major_diff_reason(diff: &[DiffLine]) -> Option<String> {
     let mut old_schema: Vec<String> = Vec::new();
     let mut new_schema: Vec<String> = Vec::new();
     for dl in diff {
+        if !(is_migration_path(&dl.file.to_lowercase()) || is_application_source(&dl.file)) {
+            continue;
+        }
         if let Some(val) = schema_version_value(&dl.text) {
             match dl.kind {
                 DiffLineKind::Remove => old_schema.push(val),
@@ -1365,6 +1412,126 @@ mod tests {
             assert!(!p.ambiguous, "{file}");
             assert!(p.reason.contains(reason), "{file}: {}", p.reason);
         }
+    }
+
+    #[test]
+    fn schema_version_prose_in_docs_does_not_trigger_major() {
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "CONTRACTS.md",
+                vec![
+                    "-The current `SCHEMA_VERSION = 5` is documented here.",
+                    "+The current `SCHEMA_VERSION = 5` is documented here for clarity.",
+                ],
+            ),
+            (
+                "docs/specs/storage.md",
+                vec![
+                    "-When SCHEMA_VERSION = 5, legacy readers stay compatible.",
+                    "+When SCHEMA_VERSION = 5, legacy readers stay compatible (unchanged).",
+                ],
+            ),
+            (
+                "docs/adr/0001-storage.md",
+                vec![
+                    "-Example: SCHEMA_VERSION = 5 in the archived spec.",
+                    "+Example: SCHEMA_VERSION = 5 in the archived spec (historical).",
+                ],
+            ),
+        ];
+        for (file, lines) in cases {
+            let p = propose_bump_from_evidence(&ChangeEvidence {
+                changed_files: vec![file.to_string()],
+                diff_lines: diff_hunk(file, &lines),
+                ..Default::default()
+            });
+            assert_ne!(p.level, SemverLevel::Major, "{file}: {}", p.reason);
+            assert!(!p.reason.contains("SCHEMA_VERSION"), "{file}: {}", p.reason);
+        }
+    }
+
+    #[test]
+    fn schema_version_bump_in_code_or_sql_triggers_major() {
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "src/db.rs",
+                vec![
+                    "-pub const SCHEMA_VERSION: i64 = 5;",
+                    "+pub const SCHEMA_VERSION: i64 = 6;",
+                ],
+            ),
+            (
+                "schema.sql",
+                vec!["-PRAGMA user_version = 5;", "+PRAGMA user_version = 6;"],
+            ),
+        ];
+        for (file, lines) in cases {
+            let p = propose_bump_from_evidence(&ChangeEvidence {
+                changed_files: vec![file.to_string()],
+                diff_lines: diff_hunk(file, &lines),
+                ..Default::default()
+            });
+            assert_eq!(p.level, SemverLevel::Major, "{file}");
+            assert!(!p.ambiguous, "{file}");
+            assert!(p.reason.contains("SCHEMA_VERSION"), "{file}: {}", p.reason);
+        }
+    }
+
+    #[test]
+    fn schema_version_unchanged_or_non_numeric_does_not_trigger_major() {
+        let cases: Vec<(&str, Vec<&str>)> = vec![
+            (
+                "src/db.rs",
+                vec![
+                    "-pub const SCHEMA_VERSION: i64 = 5;",
+                    "+pub const SCHEMA_VERSION: i64 = 5; // still current",
+                ],
+            ),
+            (
+                "migrations/001.sql",
+                vec!["-PRAGMA user_version = 5;", "+PRAGMA user_version = 5;"],
+            ),
+            (
+                "src/db.rs",
+                vec![
+                    "-pub const SCHEMA_VERSION: i64 = FIVE;",
+                    "+pub const SCHEMA_VERSION: i64 = LATEST;",
+                ],
+            ),
+            (
+                "src/db.rs",
+                vec!["-// SCHEMA_VERSION = 5", "+// SCHEMA_VERSION = 6"],
+            ),
+            (
+                "schema.sql",
+                vec![
+                    "-PRAGMA user_version = current_version;",
+                    "+PRAGMA user_version = next_version;",
+                ],
+            ),
+        ];
+        for (file, lines) in cases {
+            let p = propose_bump_from_evidence(&ChangeEvidence {
+                changed_files: vec![file.to_string()],
+                diff_lines: diff_hunk(file, &lines),
+                ..Default::default()
+            });
+            assert_ne!(p.level, SemverLevel::Major, "{file}: {}", p.reason);
+            assert!(!p.reason.contains("SCHEMA_VERSION"), "{file}: {}", p.reason);
+        }
+        assert_eq!(
+            schema_version_value("pub const SCHEMA_VERSION: i64 = 5;"),
+            Some("5".to_string())
+        );
+        assert_eq!(
+            schema_version_value("PRAGMA user_version = 5;"),
+            Some("5".to_string())
+        );
+        assert_eq!(
+            schema_version_value("SCHEMA_VERSION = current version"),
+            None
+        );
+        assert_eq!(schema_version_value("// SCHEMA_VERSION = 5"), None);
     }
 
     #[test]
