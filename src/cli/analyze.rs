@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use crate::config::{
     apply_profile_override, load_resolved_config, startup_details, timeout_sec_for_phase,
 };
+use crate::context::layer::render_prompt_with_context;
 use crate::engine::router::PhaseRouter;
 use crate::error::FlowError;
 use crate::prompts::load_prompt;
@@ -136,7 +137,8 @@ pub async fn run_with_options(
     apply_profile_override(&mut resolved, profile)?;
     let router = PhaseRouter::from_config(&resolved)?;
     let template = load_prompt(if graph { "analyze_graph" } else { "analyze" })?;
-    let prompt = template.replace("$@", &query);
+    let prompt =
+        render_prompt_with_context(cwd, &resolved.project.context, &template, None, &query).await;
 
     // Graph mode keeps stdout strictly machine-readable (pure JSON), so banners,
     // status lines and the topological order summary go to stderr instead.

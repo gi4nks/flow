@@ -2,6 +2,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::config::{apply_profile_override, load_resolved_config, timeout_sec_for_phase};
+use crate::context::layer::render_prompt_with_context;
 use crate::engine::router::PhaseRouter;
 use crate::engine::{WorkflowMode, WorkflowOptions};
 use crate::error::FlowError;
@@ -33,7 +34,9 @@ pub async fn run(
             ))
         ))
     );
-    let q_prompt = load_prompt("craft_questions")?.replace("$@", &idea);
+    let q_template = load_prompt("craft_questions")?;
+    let q_prompt =
+        render_prompt_with_context(&cwd, &resolved.project.context, &q_template, None, &idea).await;
     let questions = run_readonly_prompt(&router, &cwd, q_prompt, timeout_sec).await?;
     println!(
         "\n{}",
