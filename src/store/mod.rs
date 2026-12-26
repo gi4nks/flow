@@ -131,6 +131,37 @@ pub struct StatsPhaseRow {
     pub llm_total_ms: i64,
 }
 
+/// Run-level read-only projection for model-centric `flow stats` analytics.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatsRunRow {
+    pub id: String,
+    pub status: String,
+    pub phase_runner: Option<String>,
+    pub queue_args_json: Option<String>,
+}
+
+/// Phase usage/timings projection with its parent run id for model-centric `flow stats`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatsPhaseUsageRow {
+    pub run_id: String,
+    pub name: String,
+    pub runner: String,
+    pub status: String,
+    pub prompt_tokens: i64,
+    pub cached_tokens: i64,
+    pub completion_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub llm_ttft_ms: i64,
+    pub llm_total_ms: i64,
+}
+
+/// Strictly read-only snapshot of runs and their phase usage for `flow stats`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StatsSnapshot {
+    pub runs: Vec<StatsRunRow>,
+    pub phases: Vec<StatsPhaseUsageRow>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunStore {
     conn: Arc<Mutex<Connection>>,
@@ -1404,6 +1435,107 @@ pub fn read_stats_phases_since(db_path: &Path, days: i64) -> Result<Vec<StatsPha
     Ok(out)
 }
 
+/// Strictly read-only snapshot of runs and phase usage for runs created within the last `days` days.
+///
+/// Opens the database once with `SQLITE_OPEN_READ_ONLY` so no migrations, indexes, or pragmas
+/// can modify `runs.db`. The SQL `created_at >= ?1` predicate is a coarse lexical prefilter
+/// (one day of margin covers RFC3339 offsets); the exact instant cutoff is applied in Rust
+/// so `Z` and `+00:00` representations of the same instant are handled identically.
+pub fn read_stats_snapshot_since(db_path: &Path, days: i64) -> Result<StatsSnapshot, FlowError> {
+    if days <= 0 {
+        return Err(FlowError::Usage("days must be greater than 0".into()));
+    }
+    let cutoff = Utc::now()
+        .checked_sub_signed(Duration::days(days))
+        .ok_or_else(|| FlowError::Usage("days cutoff overflow".into()))?;
+    let coarse_cutoff = cutoff
+        .checked_sub_signed(Duration::days(1))
+        .ok_or_else(|| FlowError::Usage("days cutoff overflow".into()))?
+        .to_rfc3339();
+
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|e| FlowError::Config(format!("failed to open sqlite db read-only: {e}")))?;
+
+    let mut runs_stmt = conn
+        .prepare(
+            "SELECT r.id, r.status,
+                    (SELECT p.runner FROM phases p
+                     WHERE p.run_id = r.id AND p.runner != ''
+                     ORDER BY p.id LIMIT 1),
+                    (SELECT q.args_json FROM queue q
+                     WHERE q.run_id = r.id
+                     ORDER BY q.id LIMIT 1),
+                    r.created_at
+             FROM runs r
+             WHERE r.created_at >= ?1
+             ORDER BY r.id",
+        )
+        .map_err(map_sql)?;
+    let run_rows = runs_stmt
+        .query_map(params![coarse_cutoff], |row| {
+            Ok((
+                StatsRunRow {
+                    id: row.get(0)?,
+                    status: row.get(1)?,
+                    phase_runner: row.get(2)?,
+                    queue_args_json: row.get(3)?,
+                },
+                row.get::<_, String>(4)?,
+            ))
+        })
+        .map_err(map_sql)?;
+    let mut runs = Vec::new();
+    for row in run_rows {
+        let (stats, created_at) = row.map_err(map_sql)?;
+        let created_at = DateTime::parse_from_rfc3339(&created_at)
+            .map_err(|e| FlowError::Runner(format!("invalid run created_at: {e}")))?;
+        if created_at.with_timezone(&Utc) >= cutoff {
+            runs.push(stats);
+        }
+    }
+
+    let mut phases_stmt = conn
+        .prepare(
+            "SELECT p.run_id, p.name, p.runner, p.status,
+                    p.prompt_tokens, p.cached_tokens, p.completion_tokens, p.reasoning_tokens,
+                    p.llm_ttft_ms, p.llm_total_ms, r.created_at
+             FROM phases p JOIN runs r ON p.run_id = r.id
+             WHERE r.created_at >= ?1
+             ORDER BY p.id",
+        )
+        .map_err(map_sql)?;
+    let phase_rows = phases_stmt
+        .query_map(params![coarse_cutoff], |row| {
+            Ok((
+                StatsPhaseUsageRow {
+                    run_id: row.get(0)?,
+                    name: row.get(1)?,
+                    runner: row.get(2)?,
+                    status: row.get(3)?,
+                    prompt_tokens: row.get(4)?,
+                    cached_tokens: row.get(5)?,
+                    completion_tokens: row.get(6)?,
+                    reasoning_tokens: row.get(7)?,
+                    llm_ttft_ms: row.get(8)?,
+                    llm_total_ms: row.get(9)?,
+                },
+                row.get::<_, String>(10)?,
+            ))
+        })
+        .map_err(map_sql)?;
+    let mut phases = Vec::new();
+    for row in phase_rows {
+        let (stats, created_at) = row.map_err(map_sql)?;
+        let created_at = DateTime::parse_from_rfc3339(&created_at)
+            .map_err(|e| FlowError::Runner(format!("invalid run created_at: {e}")))?;
+        if created_at.with_timezone(&Utc) >= cutoff {
+            phases.push(stats);
+        }
+    }
+
+    Ok(StatsSnapshot { runs, phases })
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1818,6 +1950,275 @@ mod tests {
         );
 
         // Verify the schema stayed v5 with a read-only connection.
+        let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("read-only open");
+        let version: i32 = ro
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn read_stats_snapshot_since_is_read_only_and_links_runs_queue_and_phases() {
+        use chrono::{Duration, Utc};
+        use rusqlite::{params, Connection, OpenFlags};
+
+        use super::{read_stats_snapshot_since, StatsPhaseUsageRow, StatsRunRow, SCHEMA_VERSION};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("runs.db");
+        let days = 7;
+        let cutoff = Utc::now() - Duration::days(days);
+        let in_z = (cutoff + Duration::minutes(5))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let in_plus = (cutoff + Duration::minutes(6)).to_rfc3339();
+        let in_offset = (cutoff + Duration::hours(2))
+            .format("%Y-%m-%dT%H:%M:%S-01:00")
+            .to_string();
+        let out_offset = (cutoff - Duration::hours(1))
+            .format("%Y-%m-%dT%H:%M:%S+02:00")
+            .to_string();
+        let out_plus = (cutoff - Duration::days(2)).to_rfc3339();
+        let out_old_z = (cutoff - Duration::days(40))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+
+        {
+            let store = RunStore::open(&db_path).expect("open v5 db");
+            let conn = store.lock_conn().expect("lock conn");
+            let version: i32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .expect("user_version");
+            assert_eq!(version, SCHEMA_VERSION);
+
+            for (id, status, created_at) in [
+                ("r_in_z", "completed", in_z.as_str()),
+                ("r_in_plus", "failed", in_plus.as_str()),
+                ("r_in_offset", "running", in_offset.as_str()),
+                ("r_out_offset", "cancelled", out_offset.as_str()),
+                ("r_out_plus", "completed", out_plus.as_str()),
+                ("r_out_old_z", "stalled", out_old_z.as_str()),
+            ] {
+                conn.execute(
+                    "INSERT INTO runs (id, project, repo_path, goal, mode, status, created_at, updated_at)
+                     VALUES (?1, 'p', '/repo', NULL, 'complete', ?2, ?3, ?3)",
+                    params![id, status, created_at],
+                )
+                .expect("insert run");
+            }
+
+            // r_in_z has an empty runner phase before its first non-empty runner.
+            for (run_id, name, runner, status, p, c, o, r, ttft, total) in [
+                ("r_in_z", "pack", "", "running", 0, 0, 0, 0, 0, 0),
+                (
+                    "r_in_z",
+                    "plan",
+                    "opencode",
+                    "completed",
+                    100,
+                    40,
+                    200,
+                    50,
+                    120,
+                    1000,
+                ),
+                (
+                    "r_in_z",
+                    "step",
+                    "local-fast",
+                    "completed",
+                    20,
+                    10,
+                    30,
+                    0,
+                    40,
+                    300,
+                ),
+                (
+                    "r_in_plus",
+                    "step",
+                    "agy",
+                    "failed",
+                    300,
+                    150,
+                    600,
+                    0,
+                    80,
+                    500,
+                ),
+                ("r_in_offset", "verify", "", "running", 0, 0, 0, 0, 0, 0),
+                (
+                    "r_out_offset",
+                    "plan",
+                    "parmenide",
+                    "completed",
+                    999,
+                    0,
+                    999,
+                    0,
+                    999,
+                    999,
+                ),
+                (
+                    "r_out_plus",
+                    "step",
+                    "pi-dev",
+                    "completed",
+                    999,
+                    0,
+                    999,
+                    0,
+                    999,
+                    999,
+                ),
+                (
+                    "r_out_old_z",
+                    "step",
+                    "opencode",
+                    "completed",
+                    999,
+                    0,
+                    999,
+                    0,
+                    999,
+                    999,
+                ),
+            ] {
+                conn.execute(
+                    "INSERT INTO phases (run_id, name, runner, status, started_at,
+                                         prompt_tokens, cached_tokens, completion_tokens,
+                                         reasoning_tokens, llm_ttft_ms, llm_total_ms)
+                     VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00+00:00', ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![run_id, name, runner, status, p, c, o, r, ttft, total],
+                )
+                .expect("insert phase");
+            }
+
+            for (run_id, args_json) in [
+                (Some("r_in_z"), "{\"profile\":\"opencode\"}"),
+                (Some("r_in_z"), "{\"profile\":\"local-fast\"}"),
+                (None, "{\"profile\":\"unlinked\"}"),
+                (Some("r_in_offset"), "{\"profile\":\"native:parmenide\"}"),
+                (Some("r_out_plus"), "{\"profile\":\"pi-dev\"}"),
+            ] {
+                conn.execute(
+                    "INSERT INTO queue (repo_path, args_json, status, run_id, created_at)
+                     VALUES ('/repo', ?1, 'done', ?2, '2026-01-01T00:00:00+00:00')",
+                    params![args_json, run_id],
+                )
+                .expect("insert queue");
+            }
+        }
+
+        let before = std::fs::read(&db_path).expect("read db before");
+        let snapshot = read_stats_snapshot_since(&db_path, days).expect("read stats snapshot");
+        assert_eq!(
+            snapshot.runs,
+            vec![
+                StatsRunRow {
+                    id: "r_in_offset".into(),
+                    status: "running".into(),
+                    phase_runner: None,
+                    queue_args_json: Some("{\"profile\":\"native:parmenide\"}".into()),
+                },
+                StatsRunRow {
+                    id: "r_in_plus".into(),
+                    status: "failed".into(),
+                    phase_runner: Some("agy".into()),
+                    queue_args_json: None,
+                },
+                StatsRunRow {
+                    id: "r_in_z".into(),
+                    status: "completed".into(),
+                    phase_runner: Some("opencode".into()),
+                    queue_args_json: Some("{\"profile\":\"opencode\"}".into()),
+                },
+            ]
+        );
+        assert_eq!(
+            snapshot.phases,
+            vec![
+                StatsPhaseUsageRow {
+                    run_id: "r_in_z".into(),
+                    name: "pack".into(),
+                    runner: "".into(),
+                    status: "running".into(),
+                    prompt_tokens: 0,
+                    cached_tokens: 0,
+                    completion_tokens: 0,
+                    reasoning_tokens: 0,
+                    llm_ttft_ms: 0,
+                    llm_total_ms: 0,
+                },
+                StatsPhaseUsageRow {
+                    run_id: "r_in_z".into(),
+                    name: "plan".into(),
+                    runner: "opencode".into(),
+                    status: "completed".into(),
+                    prompt_tokens: 100,
+                    cached_tokens: 40,
+                    completion_tokens: 200,
+                    reasoning_tokens: 50,
+                    llm_ttft_ms: 120,
+                    llm_total_ms: 1000,
+                },
+                StatsPhaseUsageRow {
+                    run_id: "r_in_z".into(),
+                    name: "step".into(),
+                    runner: "local-fast".into(),
+                    status: "completed".into(),
+                    prompt_tokens: 20,
+                    cached_tokens: 10,
+                    completion_tokens: 30,
+                    reasoning_tokens: 0,
+                    llm_ttft_ms: 40,
+                    llm_total_ms: 300,
+                },
+                StatsPhaseUsageRow {
+                    run_id: "r_in_plus".into(),
+                    name: "step".into(),
+                    runner: "agy".into(),
+                    status: "failed".into(),
+                    prompt_tokens: 300,
+                    cached_tokens: 150,
+                    completion_tokens: 600,
+                    reasoning_tokens: 0,
+                    llm_ttft_ms: 80,
+                    llm_total_ms: 500,
+                },
+                StatsPhaseUsageRow {
+                    run_id: "r_in_offset".into(),
+                    name: "verify".into(),
+                    runner: "".into(),
+                    status: "running".into(),
+                    prompt_tokens: 0,
+                    cached_tokens: 0,
+                    completion_tokens: 0,
+                    reasoning_tokens: 0,
+                    llm_ttft_ms: 0,
+                    llm_total_ms: 0,
+                },
+            ]
+        );
+
+        // Widening the window includes previously out-of-window runs/phases,
+        // still excluding the 40-day-old Z run.
+        let wider = read_stats_snapshot_since(&db_path, 30).expect("read stats 30d");
+        assert_eq!(wider.runs.len(), 5);
+        assert_eq!(wider.phases.len(), 7);
+        assert!(wider.phases.iter().all(|p| p.run_id != "r_out_old_z"));
+        assert!(wider.runs.iter().any(|r| r.id == "r_out_plus"
+            && r.queue_args_json.as_deref() == Some("{\"profile\":\"pi-dev\"}")));
+        assert!(read_stats_snapshot_since(&db_path, 0).is_err());
+        assert!(read_stats_snapshot_since(&db_path, -1).is_err());
+
+        let after = std::fs::read(&db_path).expect("read db after");
+        assert_eq!(
+            before, after,
+            "read_stats_snapshot_since must not modify runs.db bytes"
+        );
+
         let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("read-only open");
         let version: i32 = ro
