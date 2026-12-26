@@ -8,6 +8,7 @@ pub mod history;
 pub mod json_output;
 pub mod loop_cmd;
 pub mod queue;
+pub mod stats;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
