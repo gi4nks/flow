@@ -1,11 +1,7 @@
-Complete the current project cycle: verify, commit (if needed), push, and deploy.
+Complete the current project cycle: verify, commit (if needed), and deploy.
 
-1. Inspect `git status` and `git branch -vv` and `git remote -v`.
-2. If there are uncommitted changes (excluding gitignored files):
-   - Run the project's verification gate (check `AGENTS.md` / `package.json` scripts, e.g. `npm run type-check && npm run lint && npm run test`). Stop and report if checks fail.
-   - Stage and commit with a clear Conventional Commit message.
-3. Push the current branch to its upstream / configured remote(s) (`git push`).
-4. Check if the project has a deploy script or target (`./deploy.sh`, or `deploy` target in `Makefile` / `AGENTS.md`):
-   - If present, run it and verify the service is healthy after deploy.
-   - If no deploy script exists in this repo, state "No deploy target configured; skipped deploy."
-5. Append a short entry to `PROGRESS.md` (if present) recording commit hash, push status, and deploy status.
+1. Inspect `git status` and `git branch -vv`.
+2. Discover the verification gate from the project itself (`Makefile`, `Cargo.toml`, `package.json`, `AGENTS.md`), then run the project's check/test command. Stop and report if checks fail.
+3. If there are uncommitted changes (excluding gitignored files), stage and commit with a clear Conventional Commit message.
+4. Push ONLY if the current branch has an upstream configured (`git rev-parse --abbrev-ref --symbolic-full-name @{u}` succeeds); never blindly push a temporary `flow/*` workflow branch.
+5. Check for a deploy script or target (`./deploy.sh`, a `deploy`/`install` target in `Makefile`, or `AGENTS.md`): if present, run it and verify the service is healthy afterward; otherwise state "No deploy target configured; skipped deploy."

@@ -619,6 +619,7 @@ const DYNAMIC_SECTION_MARKERS: &[&str] = &[
     "\n## PROGRESS.md",
     "\n## Verify Feedback",
     "\n## Last Verify Failure",
+    "\n## Error Output",
     "\n## Goal",
     "\n## Task",
     "\nRequirement:",
@@ -1802,6 +1803,14 @@ mod native_runner_test {
         assert!(
             craft.find("Strict output rules:").unwrap() < craft.find("Original idea:").unwrap()
         );
+    }
+
+    #[test]
+    fn split_prompt_on_error_output_marker() {
+        let prompt = "Static repair rules.\n\n## Error Output\n```\nerror: failed\n```\n";
+        let (sys, user) = split_system_user_prompt(prompt);
+        assert_eq!(sys, Some("Static repair rules."));
+        assert_eq!(user, "## Error Output\n```\nerror: failed\n```\n");
     }
 
     #[test]

@@ -333,3 +333,69 @@ fn prompt_contracts_enforce_chunking_context_first_and_output_formats() {
         );
     }
 }
+
+#[test]
+fn complete_prompt_contracts_stack_agnostic_gate_and_conditional_push() {
+    let complete = load_prompt_from("complete", None).unwrap();
+
+    assert!(
+        !complete.contains("npm run"),
+        "complete: verification gate must not hardcode npm run"
+    );
+    for gate in ["Makefile", "Cargo.toml", "package.json", "AGENTS.md"] {
+        assert!(
+            complete.contains(gate),
+            "complete: missing verification discovery {gate:?}"
+        );
+    }
+    assert!(
+        !complete.contains("PROGRESS.md"),
+        "complete: must not append to PROGRESS.md after commit"
+    );
+    assert!(
+        complete.contains("git rev-parse --abbrev-ref --symbolic-full-name @{u}"),
+        "complete: push must be conditional on an upstream"
+    );
+    assert!(
+        complete.contains("never blindly push a temporary `flow/*` workflow branch"),
+        "complete: missing flow/* branch protection"
+    );
+}
+
+#[test]
+fn repair_prompt_contracts_targeted_rerun_and_error_output_user_split() {
+    let repair = load_prompt_from("repair", None).unwrap();
+
+    for rule in [
+        "Fix ONLY the root cause",
+        "## Error Output",
+        "re-run at least the targeted test/check that failed",
+        "Do not end the repair attempt on an unverified fix",
+    ] {
+        assert!(repair.contains(rule), "repair: missing rule {rule:?}");
+    }
+
+    let diagnostic = "error: 1 test failed\nassertion `left == right` failed";
+    let prompt = format!(
+        "{}\n\n## Error Output\n```\n{diagnostic}\n```\n",
+        repair.trim_end()
+    );
+    let (sys, user) = split_system_user_prompt(&prompt);
+    let sys = sys.expect("repair: expected static system prefix");
+
+    assert!(
+        sys.contains("re-run at least the targeted test/check that failed"),
+        "repair: targeted verification rule must be in system prefix"
+    );
+    assert!(sys.contains("Fix ONLY the root cause"));
+    assert!(
+        !sys.contains("\n## Error Output\n```"),
+        "repair: error output section leaked into system prefix"
+    );
+    assert!(
+        !sys.contains(diagnostic),
+        "repair: diagnostic leaked into system"
+    );
+    assert!(user.starts_with("## Error Output\n```\n"));
+    assert!(user.contains(diagnostic));
+}
