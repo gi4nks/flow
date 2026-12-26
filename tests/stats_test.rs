@@ -267,17 +267,7 @@ fn seed_over_cache_db(db_path: &Path) {
                                  reasoning_tokens, llm_ttft_ms, llm_total_ms)
              VALUES (?1, ?2, ?3, 'completed', '2026-01-01T00:00:00+00:00',
                      ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                run_id,
-                name,
-                runner,
-                prompt,
-                cached,
-                completion,
-                reasoning,
-                ttft,
-                total
-            ],
+            params![run_id, name, runner, prompt, cached, completion, reasoning, ttft, total],
         )
         .expect("insert phase");
     }
@@ -932,7 +922,10 @@ fn stats_cached_ratio_clamps_over_cache_phases_without_changing_other_metrics() 
 
     let json_stdout = report.to_string();
     for secret in ["SECRET_GOAL_OVER_CACHE", "/private/secret", "goal"] {
-        assert!(!json_stdout.contains(secret), "JSON output leaked '{secret}'");
+        assert!(
+            !json_stdout.contains(secret),
+            "JSON output leaked '{secret}'"
+        );
     }
 
     let rows = report["rows"].as_array().expect("rows array");
