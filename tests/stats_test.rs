@@ -612,7 +612,11 @@ fn assert_canonical_shape(report: &Value) {
             ],
             &label,
         );
-        assert_exact_keys(&model["attribution"], attribution_keys, &format!("{label}.attribution"));
+        assert_exact_keys(
+            &model["attribution"],
+            attribution_keys,
+            &format!("{label}.attribution"),
+        );
     }
 }
 
@@ -961,10 +965,7 @@ fn stats_days_filter_includes_stale_runs_only_in_wider_window() {
             row["phases_with_usage"], phases_with_usage,
             "wide {model} phases_with_usage"
         );
-        assert_eq!(
-            row["phase_count"], phase_count,
-            "wide {model} phase_count"
-        );
+        assert_eq!(row["phase_count"], phase_count, "wide {model} phase_count");
     }
     assert_eq!(
         wide_models

@@ -219,7 +219,11 @@ fn assert_canonical_shape(report: &Value) {
             ],
             &label,
         );
-        assert_exact_keys(&model["attribution"], attribution_keys, &format!("{label}.attribution"));
+        assert_exact_keys(
+            &model["attribution"],
+            attribution_keys,
+            &format!("{label}.attribution"),
+        );
     }
 }
 
