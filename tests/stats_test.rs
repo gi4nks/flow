@@ -168,28 +168,10 @@ fn seed_v5_db(db_path: &Path) {
             900,
         ),
         (
-            "recent_b",
-            "step",
-            "pi-dev",
-            "running",
-            100,
-            10,
-            900,
-            50,
-            1000,
-            100,
+            "recent_b", "step", "pi-dev", "running", 100, 10, 900, 50, 1000, 100,
         ),
         (
-            "recent_b",
-            "verify",
-            "pi-dev",
-            "failed",
-            50,
-            5,
-            400,
-            20,
-            100,
-            500,
+            "recent_b", "verify", "pi-dev", "failed", 50, 5, 400, 20, 100, 500,
         ),
         (
             "stale_run",
@@ -242,7 +224,9 @@ fn strip_ansi(input: &str) -> String {
 }
 
 fn num(value: &Value, key: &str) -> f64 {
-    value[key].as_f64().unwrap_or_else(|| panic!("missing f64 {key} in {value}"))
+    value[key]
+        .as_f64()
+        .unwrap_or_else(|| panic!("missing f64 {key} in {value}"))
 }
 
 fn assert_num(actual: f64, expected: f64, label: &str) {
@@ -253,12 +237,18 @@ fn assert_num(actual: f64, expected: f64, label: &str) {
 }
 
 fn assert_metrics(m: &Value, expected: &ExpectedMetrics, label: &str) {
-    assert_eq!(m["phase_count"], expected.phase_count, "{label} phase_count");
+    assert_eq!(
+        m["phase_count"], expected.phase_count,
+        "{label} phase_count"
+    );
     assert_eq!(
         m["phases_with_usage"], expected.phases_with_usage,
         "{label} phases_with_usage"
     );
-    assert_eq!(m["total_tokens"], expected.total_tokens, "{label} total_tokens");
+    assert_eq!(
+        m["total_tokens"], expected.total_tokens,
+        "{label} total_tokens"
+    );
     match expected.output_tps {
         Some(v) => assert_num(num(m, "output_tps"), v, &format!("{label} output_tps")),
         None => assert!(
@@ -270,12 +260,36 @@ fn assert_metrics(m: &Value, expected: &ExpectedMetrics, label: &str) {
         Some(v) => assert_num(num(m, "total_tps"), v, &format!("{label} total_tps")),
         None => assert!(m["total_tps"].is_null(), "{label} total_tps should be null"),
     }
-    assert_num(num(m, "avg_ttft_ms"), expected.avg_ttft_ms, &format!("{label} avg_ttft_ms"));
-    assert_num(num(m, "p50_ttft_ms"), expected.p50_ttft_ms, &format!("{label} p50_ttft_ms"));
-    assert_num(num(m, "p95_ttft_ms"), expected.p95_ttft_ms, &format!("{label} p95_ttft_ms"));
-    assert_num(num(m, "cached_ratio"), expected.cached_ratio, &format!("{label} cached_ratio"));
-    assert_num(num(m, "success_rate"), expected.success_rate, &format!("{label} success_rate"));
-    assert_num(num(m, "coverage"), expected.coverage, &format!("{label} coverage"));
+    assert_num(
+        num(m, "avg_ttft_ms"),
+        expected.avg_ttft_ms,
+        &format!("{label} avg_ttft_ms"),
+    );
+    assert_num(
+        num(m, "p50_ttft_ms"),
+        expected.p50_ttft_ms,
+        &format!("{label} p50_ttft_ms"),
+    );
+    assert_num(
+        num(m, "p95_ttft_ms"),
+        expected.p95_ttft_ms,
+        &format!("{label} p95_ttft_ms"),
+    );
+    assert_num(
+        num(m, "cached_ratio"),
+        expected.cached_ratio,
+        &format!("{label} cached_ratio"),
+    );
+    assert_num(
+        num(m, "success_rate"),
+        expected.success_rate,
+        &format!("{label} success_rate"),
+    );
+    assert_num(
+        num(m, "coverage"),
+        expected.coverage,
+        &format!("{label} coverage"),
+    );
 }
 
 struct ExpectedMetrics {
@@ -462,10 +476,7 @@ fn assert_recent_report(report: &Value, days: i64) {
         "/private/secret",
         "goal",
     ] {
-        assert!(
-            !stdout.contains(secret),
-            "JSON output leaked '{secret}'"
-        );
+        assert!(!stdout.contains(secret), "JSON output leaked '{secret}'");
     }
 
     let rows = report["rows"].as_array().expect("rows array");
@@ -565,12 +576,7 @@ fn stats_json_reports_exact_metrics_and_is_read_only() {
     assert_eq!(version, SCHEMA_VERSION);
     let side_effects: Vec<String> = fs::read_dir(env.db_path.parent().unwrap())
         .unwrap()
-        .map(|e| {
-            e.unwrap()
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.contains("-wal") || name.contains("-shm") || name.contains("-journal"))
         .collect();
     assert!(
@@ -598,13 +604,41 @@ fn stats_days_filter_includes_stale_runs_only_in_wider_window() {
     assert_eq!(wide["total"]["phase_count"], 8);
     assert_eq!(wide["total"]["phases_with_usage"], 5);
     assert_eq!(wide["total"]["total_tokens"], 28717);
-    assert_num(num(&wide["total"], "output_tps"), 12_698_000.0 / 13_699.0, "wide output_tps");
-    assert_num(num(&wide["total"], "total_tps"), 27_197_000.0 / 14_699.0, "wide total_tps");
-    assert_num(num(&wide["total"], "avg_ttft_ms"), 10999.0 / 5.0, "wide avg_ttft_ms");
-    assert_num(num(&wide["total"], "p50_ttft_ms"), 300.0, "wide p50_ttft_ms");
-    assert_num(num(&wide["total"], "p95_ttft_ms"), 9999.0, "wide p95_ttft_ms");
-    assert_num(num(&wide["total"], "cached_ratio"), 1814.0 / 14649.0, "wide cached_ratio");
-    assert_num(num(&wide["total"], "success_rate"), 6.0 / 8.0, "wide success_rate");
+    assert_num(
+        num(&wide["total"], "output_tps"),
+        12_698_000.0 / 13_699.0,
+        "wide output_tps",
+    );
+    assert_num(
+        num(&wide["total"], "total_tps"),
+        27_197_000.0 / 14_699.0,
+        "wide total_tps",
+    );
+    assert_num(
+        num(&wide["total"], "avg_ttft_ms"),
+        10999.0 / 5.0,
+        "wide avg_ttft_ms",
+    );
+    assert_num(
+        num(&wide["total"], "p50_ttft_ms"),
+        300.0,
+        "wide p50_ttft_ms",
+    );
+    assert_num(
+        num(&wide["total"], "p95_ttft_ms"),
+        9999.0,
+        "wide p95_ttft_ms",
+    );
+    assert_num(
+        num(&wide["total"], "cached_ratio"),
+        1814.0 / 14649.0,
+        "wide cached_ratio",
+    );
+    assert_num(
+        num(&wide["total"], "success_rate"),
+        6.0 / 8.0,
+        "wide success_rate",
+    );
     assert_num(num(&wide["total"], "coverage"), 5.0 / 8.0, "wide coverage");
 
     let stale_mode = wide["by_mode"]
@@ -715,12 +749,11 @@ fn stats_human_table_is_aligned_and_prints_schema_banner_on_stderr() {
             "human output missing '{expected}':\n{plain_stdout}"
         );
     }
-    for secret in [
-        "SECRET_GOAL_ALPHA",
-        "SECRET_GOAL_BETA",
-        "/private/secret",
-    ] {
-        assert!(!plain_stdout.contains(secret), "human output leaked '{secret}'");
+    for secret in ["SECRET_GOAL_ALPHA", "SECRET_GOAL_BETA", "/private/secret"] {
+        assert!(
+            !plain_stdout.contains(secret),
+            "human output leaked '{secret}'"
+        );
     }
 
     assert_aligned_table(&stdout);
