@@ -181,6 +181,9 @@ pub enum Commands {
         /// Override profile name (e.g. local-fast, agy)
         #[arg(long)]
         profile: Option<String>,
+        /// Emit a cross-repo graph plan JSON file instead of a Markdown report
+        #[arg(long)]
+        graph: bool,
     },
     /// Refine a vague idea via 1-shot Q&A into a precise flow goal
     Craft {
@@ -476,7 +479,11 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             query,
             out,
             profile,
-        }) => cli::analyze::run(global_path.as_deref(), &cwd, query, out, profile).await,
+            graph,
+        }) => {
+            cli::analyze::run_with_options(global_path.as_deref(), &cwd, query, out, profile, graph)
+                .await
+        }
         Some(Commands::Craft { idea, profile }) => {
             cli::craft::run(global_path.as_deref(), cwd, idea, profile).await
         }
@@ -918,6 +925,51 @@ mod tests {
                 message.contains("--days must be > 0"),
                 "unexpected error for --days {invalid}: {message}"
             );
+        }
+    }
+
+    #[test]
+    fn cli_parses_analyze_graph() {
+        let default = Cli::try_parse_from(["flow", "analyze", "map repo dependencies"]).unwrap();
+        match default.command {
+            Some(Commands::Analyze {
+                query,
+                out,
+                profile,
+                graph,
+            }) => {
+                assert_eq!(query, "map repo dependencies");
+                assert!(out.is_none());
+                assert!(profile.is_none());
+                assert!(!graph);
+            }
+            other => panic!("expected Analyze, got {other:?}"),
+        }
+
+        let with_graph = Cli::try_parse_from([
+            "flow",
+            "analyze",
+            "plan cross-repo rollout",
+            "--graph",
+            "--out",
+            "graph.json",
+            "--profile",
+            "agy",
+        ])
+        .unwrap();
+        match with_graph.command {
+            Some(Commands::Analyze {
+                query,
+                out,
+                profile,
+                graph,
+            }) => {
+                assert_eq!(query, "plan cross-repo rollout");
+                assert_eq!(out.as_deref(), Some(std::path::Path::new("graph.json")));
+                assert_eq!(profile.as_deref(), Some("agy"));
+                assert!(graph);
+            }
+            other => panic!("expected Analyze, got {other:?}"),
         }
     }
 }
