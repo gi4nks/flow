@@ -405,6 +405,8 @@ struct ExpectedModel {
     success_rate: f64,
     failure_rate: f64,
     attribution: (u64, u64, u64),
+    phases_with_usage: u64,
+    phase_count: u64,
     usage: ExpectedUsage,
 }
 
@@ -421,6 +423,8 @@ fn expected_recent_models() -> Vec<ExpectedModel> {
             success_rate: 1.0 / 3.0,
             failure_rate: 1.0 / 3.0,
             attribution: (0, 1, 2),
+            phases_with_usage: 1,
+            phase_count: 2,
             usage: ExpectedUsage {
                 prompt_tokens: 1000,
                 cached_tokens: 8928,
@@ -445,6 +449,8 @@ fn expected_recent_models() -> Vec<ExpectedModel> {
             success_rate: 0.5,
             failure_rate: 0.0,
             attribution: (1, 1, 0),
+            phases_with_usage: 2,
+            phase_count: 4,
             usage: ExpectedUsage {
                 prompt_tokens: 3000,
                 cached_tokens: 700,
@@ -469,6 +475,8 @@ fn expected_recent_models() -> Vec<ExpectedModel> {
             success_rate: 0.0,
             failure_rate: 1.0,
             attribution: (1, 0, 0),
+            phases_with_usage: 0,
+            phase_count: 1,
             usage: ExpectedUsage {
                 prompt_tokens: 0,
                 cached_tokens: 0,
@@ -496,7 +504,124 @@ fn parse_json(output: &Output) -> Value {
     serde_json::from_str(&stdout).expect("valid JSON stdout")
 }
 
+fn assert_exact_keys(value: &Value, expected: &[&str], label: &str) {
+    let obj = value
+        .as_object()
+        .unwrap_or_else(|| panic!("{label} must be an object"));
+    let mut actual: Vec<&str> = obj.keys().map(String::as_str).collect();
+    actual.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "{label} exact key set");
+}
+
+/// Canonical `flow stats --json` v2 / contract `1.0.0` shape shared with
+/// flowstate `GET /api/stats`.
+fn assert_canonical_shape(report: &Value) {
+    assert_exact_keys(
+        report,
+        &[
+            "schema_version",
+            "contract_version",
+            "days",
+            "generated_at",
+            "coverage",
+            "attribution",
+            "total",
+            "models",
+        ],
+        "top level",
+    );
+    assert_eq!(report["contract_version"], "1.0.0");
+    assert!(
+        report["coverage"].is_f64(),
+        "coverage must be a scalar number: {}",
+        report["coverage"]
+    );
+    let attribution_keys = &["by_phase", "by_queue", "by_default"];
+    assert_exact_keys(&report["attribution"], attribution_keys, "attribution");
+
+    let total = &report["total"];
+    assert_exact_keys(
+        total,
+        &[
+            "jobs",
+            "jobs_pct",
+            "completed",
+            "failed",
+            "stalled",
+            "cancelled",
+            "running",
+            "success_rate",
+            "failure_rate",
+            "output_tps",
+            "total_tps",
+            "prompt_tokens",
+            "cached_tokens",
+            "uncached_prompt_tokens",
+            "cache_hit_ratio",
+            "completion_tokens",
+            "reasoning_tokens",
+            "total_tokens",
+            "avg_ttft_ms",
+            "phases_with_usage",
+            "phase_count",
+            "attribution",
+        ],
+        "total",
+    );
+    assert_num(num(total, "jobs_pct"), 1.0, "total jobs_pct");
+    assert_exact_keys(&total["attribution"], attribution_keys, "total.attribution");
+    assert_eq!(
+        total["attribution"], report["attribution"],
+        "total.attribution must equal top-level attribution"
+    );
+    let total_coverage = total["phases_with_usage"].as_u64().unwrap() as f64
+        / total["phase_count"].as_u64().unwrap() as f64;
+    assert_num(num(report, "coverage"), total_coverage, "scalar coverage");
+
+    let models = report["models"].as_array().expect("models array");
+    for (i, model) in models.iter().enumerate() {
+        let label = format!("models[{i}]");
+        assert_exact_keys(
+            model,
+            &[
+                "model",
+                "jobs",
+                "jobs_pct",
+                "completed",
+                "failed",
+                "stalled",
+                "cancelled",
+                "running",
+                "success_rate",
+                "failure_rate",
+                "output_tps",
+                "total_tps",
+                "prompt_tokens",
+                "cached_tokens",
+                "uncached_prompt_tokens",
+                "cache_hit_ratio",
+                "completion_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+                "avg_ttft_ms",
+                "attribution",
+                "phases_with_usage",
+                "phase_count",
+            ],
+            &label,
+        );
+        assert_exact_keys(
+            &model["attribution"],
+            attribution_keys,
+            &format!("{label}.attribution"),
+        );
+    }
+}
+
 fn assert_recent_report(report: &Value, days: i64) {
+    assert_canonical_shape(report);
     assert_eq!(report["schema_version"], 2);
     assert_eq!(report["days"], days);
     assert!(
@@ -559,6 +684,11 @@ fn assert_recent_report(report: &Value, days: i64) {
             row["attribution"]["by_default"], e.attribution.2,
             "{label} by_default"
         );
+        assert_eq!(
+            row["phases_with_usage"], e.phases_with_usage,
+            "{label} phases_with_usage"
+        );
+        assert_eq!(row["phase_count"], e.phase_count, "{label} phase_count");
         assert_usage(row, &e.usage, &label);
     }
 
@@ -589,9 +719,13 @@ fn assert_recent_report(report: &Value, days: i64) {
         },
         "total",
     );
-    assert_eq!(report["coverage"]["phases_with_usage"], 3);
-    assert_eq!(report["coverage"]["phase_count"], 7);
-    assert_num(num(&report["coverage"], "coverage"), 3.0 / 7.0, "coverage");
+    assert_num(num(report, "coverage"), 3.0 / 7.0, "scalar coverage");
+    assert_num(
+        total["phases_with_usage"].as_u64().unwrap() as f64
+            / total["phase_count"].as_u64().unwrap() as f64,
+        3.0 / 7.0,
+        "total coverage",
+    );
     assert_eq!(report["attribution"]["by_phase"], 2);
     assert_eq!(report["attribution"]["by_queue"], 2);
     assert_eq!(report["attribution"]["by_default"], 2);
@@ -773,6 +907,7 @@ fn stats_days_filter_includes_stale_runs_only_in_wider_window() {
     assert_eq!(narrow["models"][0]["jobs"], 3);
 
     let wide = parse_json(&env.flow(&["stats", "--days", "90", "--json"]));
+    assert_canonical_shape(&wide);
     assert_eq!(wide["schema_version"], 2);
     assert_eq!(wide["days"], 90);
     assert_eq!(wide["total"]["jobs"], 7);
@@ -808,10 +943,38 @@ fn stats_days_filter_includes_stale_runs_only_in_wider_window() {
         },
         "wide total",
     );
-    assert_eq!(wide["coverage"]["phases_with_usage"], 4);
-    assert_eq!(wide["coverage"]["phase_count"], 8);
-    assert_num(num(&wide["coverage"], "coverage"), 0.5, "wide coverage");
+    assert_num(num(&wide, "coverage"), 0.5, "wide scalar coverage");
+    assert_num(
+        wide["total"]["phases_with_usage"].as_u64().unwrap() as f64
+            / wide["total"]["phase_count"].as_u64().unwrap() as f64,
+        4.0 / 8.0,
+        "wide total coverage",
+    );
     assert_eq!(wide["attribution"]["by_phase"], 3);
+    let wide_models = wide["models"].as_array().expect("wide models array");
+    for (model, phases_with_usage, phase_count) in [
+        ("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M", 2, 3),
+        ("opencode-go/hy4-flash", 2, 4),
+        ("gemini-helium-medium", 0, 1),
+    ] {
+        let row = wide_models
+            .iter()
+            .find(|m| m["model"] == model)
+            .unwrap_or_else(|| panic!("missing wide model {model}"));
+        assert_eq!(
+            row["phases_with_usage"], phases_with_usage,
+            "wide {model} phases_with_usage"
+        );
+        assert_eq!(row["phase_count"], phase_count, "wide {model} phase_count");
+    }
+    assert_eq!(
+        wide_models
+            .iter()
+            .map(|m| m["phase_count"].as_u64().unwrap())
+            .sum::<u64>(),
+        8,
+        "wide model phase_count parity"
+    );
     assert_eq!(wide["attribution"]["by_queue"], 2);
     assert_eq!(wide["attribution"]["by_default"], 2);
 

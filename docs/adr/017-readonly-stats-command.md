@@ -64,29 +64,43 @@ DB, and free of sensitive fields in its machine-readable output.
      `CACHE%` comparable without altering subset cases), and
      `total_tokens = sum(prompt_tokens + completion_tokens + reasoning_tokens)`.
    - `avg_ttft_ms = sum(llm_ttft_ms) / phases_with_usage` (`0.0` when none).
-4. **Coverage and attribution guard** — `coverage` reports `phases_with_usage /
-   phase_count` over all phases of runs in the window (eligible count over all phases,
-   including non-terminal and zero-usage ones), and `attribution` reports `by_phase`,
-   `by_queue`, `by_default` totals summing to `total.jobs`; every model row carries its
-   own `attribution` counts. When `phases_with_usage == 0`, `output_tps` and `total_tps`
-   are `None` (JSON `null`, human `-`) rather than `0.0`, so zero-usage adapters are never
-   silently averaged as 0 tok/s.
-5. **CLI and JSON v2 field semantics** — `Commands::Stats { days, json }` in
-   `src/main.rs` uses `--days` (default `30`, validated `> 0` by `parse_days`) and
-   `--json`. The default output replaces the old `(phase, runner)` and `by_mode` tables
-   with a single aligned table (one row per model plus `TOTAL`) with columns `MODEL`,
-   `JOBS`, `%JOBS`, `SUCCESS%`, `FAIL%`, `OUT TPS`, `TOT TPS`, `PROMPT`, `CACHED`,
-   `CACHE%`, `AVG TTFT`, and a `schema_version` banner on stderr. `--json` emits a
-   pretty-printed, ANSI-free payload even with `CLICOLOR_FORCE=1` with
-   `"schema_version": 2`, `"days": <i64>`, `"generated_at": <RFC3339>`, `"total"`,
-   `"models"`, `"coverage"`, `"attribution"`. `total` has `jobs`, `completed`, `failed`,
-   `stalled`, `cancelled`, `running`, `success_rate`, `failure_rate`, `phases_with_usage`,
-   `phase_count`, plus flattened usage metrics (`output_tps`, `total_tps`,
-   `prompt_tokens`, `cached_tokens`, `uncached_prompt_tokens`, `cache_hit_ratio`,
-   `completion_tokens`, `reasoning_tokens`, `total_tokens`, `avg_ttft_ms`); each model
-   row adds `model`, `jobs_pct`, and its own `attribution` object. `models` is sorted by
-   `jobs` desc then `model` name. Payload contains only metrics, model labels, and
-   counts — no paths, goals, or secrets.
+4. **Coverage and attribution guard** — `coverage` is a top-level scalar
+   `phases_with_usage / phase_count` over all phases of runs in the window (eligible
+   count over all phases, including non-terminal and zero-usage ones); `total` and each
+   `models[]` row expose their own `phases_with_usage` and `phase_count` so per-scope
+   coverage is derivable with no coverage object. `attribution` reports `by_phase`,
+   `by_queue`, `by_default` totals summing to `total.jobs`; top-level `attribution`,
+   `total.attribution`, and every model row's `attribution` use the same 3-key shape,
+   with `total.attribution` equal to top-level `attribution`. When
+   `phases_with_usage == 0`, `output_tps` and `total_tps` are `None` (JSON `null`, human
+   `-`) rather than `0.0`, so zero-usage adapters are never silently averaged as
+   0 tok/s.
+5. **CLI and canonical JSON v2 / flowstate contract `1.0.0` field semantics** —
+   `Commands::Stats { days, json }` in `src/main.rs` uses `--days` (default `30`,
+   validated `> 0` by `parse_days`) and `--json`. The default output replaces the old
+   `(phase, runner)` and `by_mode` tables with a single aligned table (one row per model
+   plus `TOTAL`) with columns `MODEL`, `JOBS`, `%JOBS`, `SUCCESS%`, `FAIL%`, `OUT TPS`,
+   `TOT TPS`, `PROMPT`, `CACHED`, `CACHE%`, `AVG TTFT`, and a `schema_version` banner on
+   stderr. `--json` emits a pretty-printed, ANSI-free payload even with
+   `CLICOLOR_FORCE=1`, aligned exactly with flowstate `GET /api/stats` (exact key sets,
+   no extra or missing keys):
+   - Top level (8 keys, serialized in order): `schema_version` (`2`),
+     `contract_version` (`"1.0.0"`, `STATS_JSON_CONTRACT_VERSION`), `days` (`<i64>`),
+     `generated_at` (`<RFC3339>`), `coverage` (scalar `f64`), `attribution`, `total`,
+     `models`.
+   - `attribution` (3 keys): `by_phase`, `by_queue`, `by_default`.
+   - `total` (22 keys): `jobs`, `jobs_pct` (`1.0`), `completed`, `failed`, `stalled`,
+     `cancelled`, `running`, `success_rate`, `failure_rate`, flattened usage metrics
+     (`output_tps`, `total_tps`, `prompt_tokens`, `cached_tokens`,
+     `uncached_prompt_tokens`, `cache_hit_ratio`, `completion_tokens`,
+     `reasoning_tokens`, `total_tokens`, `avg_ttft_ms`), `phases_with_usage`,
+     `phase_count`, `attribution`.
+   - each `models[]` row (23 keys): `model`, all `total` job/status/rate and flattened
+     usage keys, `attribution`, `phases_with_usage`, `phase_count`. `models` is sorted by
+     `jobs` desc then `model` name.
+   Payload contains only metrics, model labels, and counts — no paths, goals, or
+   secrets. `tests/stats_test.rs` and `tests/stats_parity_test.rs` assert the exact
+   canonical key sets and parity fixture values.
 
 ## Shared parity fixture (flowstate contract)
 
@@ -108,10 +122,10 @@ and total ms).
 | --- | --- |
 | Coverage | `phases_with_usage=3`, `phase_count=7`, `coverage=3/7` |
 | Attribution | `by_phase=3`, `by_queue=2`, `by_default=1` (sum = `total.jobs=6`) |
-| Total | `jobs=6`, `completed=2`, `failed=1`, `stalled=1`, `cancelled=1`, `running=1`, `success_rate=2/6`, `failure_rate=2/6`, `prompt_tokens=2000`, `cached_tokens=1750`, `uncached_prompt_tokens=250`, `cache_hit_ratio=1750/2000`, `completion_tokens=1200`, `reasoning_tokens=200`, `total_tokens=3400`, `output_tps=1400000/1500`, `total_tps=3400000/1900`, `avg_ttft_ms=400/3` |
-| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | `jobs=3`, `jobs_pct=3/6`, `completed=1`, `failed=1`, `stalled=1`, `success_rate=1/3`, `failure_rate=2/3`, `attribution=(1,1,1)`, `prompt=1000`, `cached=1500`, `uncached=0`, `cache_hit_ratio=1.0`, `completion=400`, `reasoning=100`, `total_tokens=1500`, `output_tps=500.0`, `total_tps=1250.0`, `avg_ttft_ms=200.0` |
-| `opencode-go/hy4-flash` | `jobs=2`, `jobs_pct=2/6`, `completed=1`, `cancelled=1`, `success_rate=1/2`, `failure_rate=0.0`, `attribution=(1,1,0)`, `prompt=1000`, `cached=250`, `uncached=750`, `cache_hit_ratio=0.25`, `completion=800`, `reasoning=100`, `total_tokens=1900`, `output_tps=1800.0`, `total_tps=1900000/700`, `avg_ttft_ms=100.0` |
-| `gemini-helium-medium` | `jobs=1`, `jobs_pct=1/6`, `running=1`, `success_rate=0.0`, `failure_rate=0.0`, `attribution=(1,0,0)`, all usage metrics `0` / `null` tps, `avg_ttft_ms=0.0` |
+| Total | `jobs=6`, `jobs_pct=1.0`, `completed=2`, `failed=1`, `stalled=1`, `cancelled=1`, `running=1`, `success_rate=2/6`, `failure_rate=2/6`, `phases_with_usage=3`, `phase_count=7` (`coverage=3/7`), `prompt_tokens=2000`, `cached_tokens=1750`, `uncached_prompt_tokens=250`, `cache_hit_ratio=1750/2000`, `completion_tokens=1200`, `reasoning_tokens=200`, `total_tokens=3400`, `output_tps=1400000/1500`, `total_tps=3400000/1900`, `avg_ttft_ms=400/3` |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | `jobs=3`, `jobs_pct=3/6`, `completed=1`, `failed=1`, `stalled=1`, `success_rate=1/3`, `failure_rate=2/3`, `attribution=(1,1,1)`, `phases_with_usage=1`, `phase_count=2` (`coverage=1/2`), `prompt=1000`, `cached=1500`, `uncached=0`, `cache_hit_ratio=1.0`, `completion=400`, `reasoning=100`, `total_tokens=1500`, `output_tps=500.0`, `total_tps=1250.0`, `avg_ttft_ms=200.0` |
+| `opencode-go/hy4-flash` | `jobs=2`, `jobs_pct=2/6`, `completed=1`, `cancelled=1`, `success_rate=1/2`, `failure_rate=0.0`, `attribution=(1,1,0)`, `phases_with_usage=2`, `phase_count=4` (`coverage=2/4`), `prompt=1000`, `cached=250`, `uncached=750`, `cache_hit_ratio=0.25`, `completion=800`, `reasoning=100`, `total_tokens=1900`, `output_tps=1800.0`, `total_tps=1900000/700`, `avg_ttft_ms=100.0` |
+| `gemini-helium-medium` | `jobs=1`, `jobs_pct=1/6`, `running=1`, `success_rate=0.0`, `failure_rate=0.0`, `attribution=(1,0,0)`, `phases_with_usage=0`, `phase_count=1` (`coverage=0/1`), all usage metrics `0` / `null` tps, `avg_ttft_ms=0.0` |
 
 ## Consequences
 - Positive: job counts, success/failure rates, model throughput, TTFT, and telemetry

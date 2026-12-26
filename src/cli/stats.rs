@@ -12,6 +12,7 @@ use crate::ui::color;
 use super::write_stdout_line;
 
 pub const STATS_JSON_SCHEMA_VERSION: u32 = 2;
+pub const STATS_JSON_CONTRACT_VERSION: &str = "1.0.0";
 
 pub fn run(global_path: Option<&Path>, cwd: &Path, days: i64, json: bool) -> Result<(), FlowError> {
     let resolved = load_resolved_config(global_path, cwd)?;
@@ -85,14 +86,6 @@ impl StatsAttribution {
     }
 }
 
-/// Usage-bearing phase coverage over all phases in the reporting window.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct StatsCoverage {
-    pub phases_with_usage: usize,
-    pub phase_count: usize,
-    pub coverage: f64,
-}
-
 /// Token usage and weighted throughput/TTFT metrics shared by totals and model rows.
 ///
 /// All token and throughput columns use the same eligible phase set: `completed`
@@ -114,6 +107,7 @@ pub struct StatsUsageMetrics {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatsTotal {
     pub jobs: usize,
+    pub jobs_pct: f64,
     pub completed: usize,
     pub failed: usize,
     pub stalled: usize,
@@ -125,6 +119,7 @@ pub struct StatsTotal {
     pub usage: StatsUsageMetrics,
     pub phases_with_usage: usize,
     pub phase_count: usize,
+    pub attribution: StatsAttribution,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,17 +137,20 @@ pub struct StatsModelRow {
     #[serde(flatten)]
     pub usage: StatsUsageMetrics,
     pub attribution: StatsAttribution,
+    pub phases_with_usage: usize,
+    pub phase_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatsReport {
     pub schema_version: u32,
+    pub contract_version: String,
     pub days: i64,
     pub generated_at: String,
+    pub coverage: f64,
+    pub attribution: StatsAttribution,
     pub total: StatsTotal,
     pub models: Vec<StatsModelRow>,
-    pub coverage: StatsCoverage,
-    pub attribution: StatsAttribution,
 }
 
 /// Internal sum-of-numerators / sum-of-denominators accumulator.
@@ -426,10 +424,10 @@ pub fn build_report<C: StatsConfig>(
     let total_jobs = snapshot.runs.len();
     let mut total = StatsTotal {
         jobs: total_jobs,
+        jobs_pct: 1.0,
         ..StatsTotal::default()
     };
     let mut total_usage = UsageAccumulator::default();
-    let mut coverage = StatsCoverage::default();
     let mut attribution = StatsAttribution::default();
 
     let mut models: Vec<StatsModelRow> = by_model
@@ -444,8 +442,6 @@ pub fn build_report<C: StatsConfig>(
             attribution.merge(&entry.attribution);
 
             let (usage, phases_with_usage, phase_count) = entry.usage.into_metrics();
-            coverage.phases_with_usage += phases_with_usage;
-            coverage.phase_count += phase_count;
             let jobs = entry.jobs;
             StatsModelRow {
                 model,
@@ -472,6 +468,8 @@ pub fn build_report<C: StatsConfig>(
                 },
                 usage,
                 attribution: entry.attribution,
+                phases_with_usage,
+                phase_count,
             }
         })
         .collect();
@@ -491,20 +489,22 @@ pub fn build_report<C: StatsConfig>(
     total.usage = usage;
     total.phases_with_usage = phases_with_usage;
     total.phase_count = phase_count;
-    coverage.coverage = if coverage.phase_count > 0 {
-        coverage.phases_with_usage as f64 / coverage.phase_count as f64
+    total.attribution = attribution.clone();
+    let coverage = if phase_count > 0 {
+        phases_with_usage as f64 / phase_count as f64
     } else {
         0.0
     };
 
     StatsReport {
         schema_version: STATS_JSON_SCHEMA_VERSION,
+        contract_version: STATS_JSON_CONTRACT_VERSION.to_string(),
         days,
         generated_at,
-        total,
-        models,
         coverage,
         attribution,
+        total,
+        models,
     }
 }
 
@@ -797,6 +797,7 @@ mod tests {
             "2026-12-26T00:00:00Z".into(),
         );
         assert_eq!(report.schema_version, 2);
+        assert_eq!(report.contract_version, "1.0.0");
         assert_eq!(report.days, 30);
         assert_eq!(report.generated_at, "2026-12-26T00:00:00Z");
         assert_eq!(
@@ -808,6 +809,7 @@ mod tests {
             vec!["qwen4", "opencode-go/hy4-flash"]
         );
         assert_eq!(report.total.jobs, 5);
+        assert_eq!(report.total.jobs_pct, 1.0);
         assert_eq!(report.total.completed, 1);
         assert_eq!(report.total.failed, 1);
         assert_eq!(report.total.stalled, 1);
@@ -832,6 +834,8 @@ mod tests {
         assert_eq!(qwen.usage.completion_tokens, 600);
         assert_eq!(qwen.usage.reasoning_tokens, 0);
         assert_eq!(qwen.usage.total_tokens, 900);
+        assert_eq!(qwen.phases_with_usage, 1);
+        assert_eq!(qwen.phase_count, 2);
         approx(qwen.usage.output_tps, 600_000.0 / 1800.0);
         approx(qwen.usage.total_tps, 900_000.0 / 2000.0);
         assert!((qwen.usage.avg_ttft_ms - 200.0).abs() < 1e-9);
@@ -852,6 +856,8 @@ mod tests {
         assert_eq!(opencode.usage.completion_tokens, 400);
         assert_eq!(opencode.usage.reasoning_tokens, 50);
         assert_eq!(opencode.usage.total_tokens, 650);
+        assert_eq!(opencode.phases_with_usage, 2);
+        assert_eq!(opencode.phase_count, 4);
         // Eligible: (100,20,200,50,100,1000) and (100,0,200,0,600,500);
         // second phase has max(500-600, 0) == 0 output denominator.
         approx(opencode.usage.output_tps, 450_000.0 / 900.0);
@@ -869,9 +875,7 @@ mod tests {
         assert_eq!(report.total.usage.total_tokens, 1550);
         assert_eq!(report.total.phases_with_usage, 3);
         assert_eq!(report.total.phase_count, 6);
-        assert_eq!(report.coverage.phases_with_usage, 3);
-        assert_eq!(report.coverage.phase_count, 6);
-        assert!((report.coverage.coverage - 0.5).abs() < 1e-9);
+        assert!((report.coverage - 0.5).abs() < 1e-9);
         assert_eq!(
             (
                 report.attribution.by_phase,
@@ -880,7 +884,20 @@ mod tests {
             ),
             (2, 2, 1)
         );
+        assert_eq!(report.total.attribution, report.attribution);
         assert_eq!(report.attribution.total(), report.total.jobs);
+        assert_eq!(
+            report.models.iter().map(|r| r.phase_count).sum::<usize>(),
+            report.total.phase_count
+        );
+        assert_eq!(
+            report
+                .models
+                .iter()
+                .map(|r| r.phases_with_usage)
+                .sum::<usize>(),
+            report.total.phases_with_usage
+        );
 
         // Totals parity with the sum of model rows.
         let summed = |f: fn(&StatsModelRow) -> u64| report.models.iter().map(f).sum::<u64>();
@@ -928,14 +945,102 @@ mod tests {
 
         let json = render_json(&report).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        fn keys(value: &serde_json::Value) -> Vec<&str> {
+            let mut keys: Vec<&str> = value
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            keys
+        }
+        let mut expected_top = [
+            "schema_version",
+            "contract_version",
+            "days",
+            "generated_at",
+            "coverage",
+            "attribution",
+            "total",
+            "models",
+        ];
+        expected_top.sort_unstable();
+        assert_eq!(keys(&parsed), expected_top);
+        assert_eq!(
+            keys(&parsed["attribution"]),
+            ["by_default", "by_phase", "by_queue"]
+        );
+        assert_eq!(
+            keys(&parsed["total"]),
+            [
+                "attribution",
+                "avg_ttft_ms",
+                "cache_hit_ratio",
+                "cached_tokens",
+                "cancelled",
+                "completed",
+                "completion_tokens",
+                "failed",
+                "failure_rate",
+                "jobs",
+                "jobs_pct",
+                "output_tps",
+                "phase_count",
+                "phases_with_usage",
+                "prompt_tokens",
+                "reasoning_tokens",
+                "running",
+                "stalled",
+                "success_rate",
+                "total_tokens",
+                "total_tps",
+                "uncached_prompt_tokens",
+            ]
+        );
+        assert_eq!(
+            keys(&parsed["models"][0]),
+            [
+                "attribution",
+                "avg_ttft_ms",
+                "cache_hit_ratio",
+                "cached_tokens",
+                "cancelled",
+                "completed",
+                "completion_tokens",
+                "failed",
+                "failure_rate",
+                "jobs",
+                "jobs_pct",
+                "model",
+                "output_tps",
+                "phase_count",
+                "phases_with_usage",
+                "prompt_tokens",
+                "reasoning_tokens",
+                "running",
+                "stalled",
+                "success_rate",
+                "total_tokens",
+                "total_tps",
+                "uncached_prompt_tokens",
+            ]
+        );
         assert_eq!(parsed["schema_version"], 2);
+        assert_eq!(parsed["contract_version"], "1.0.0");
         assert_eq!(parsed["days"], 30);
         assert_eq!(parsed["generated_at"], "2026-12-26T00:00:00Z");
+        assert!((parsed["coverage"].as_f64().unwrap() - 0.5).abs() < 1e-9);
+        assert_eq!(parsed["attribution"]["by_default"], 1);
         assert_eq!(parsed["total"]["jobs"], 5);
+        assert_eq!(parsed["total"]["jobs_pct"], 1.0);
+        assert_eq!(parsed["total"]["attribution"]["by_default"], 1);
+        assert_eq!(parsed["total"]["phase_count"], 6);
+        assert_eq!(parsed["total"]["phases_with_usage"], 3);
         assert!((parsed["total"]["failure_rate"].as_f64().unwrap() - 0.4).abs() < 1e-9);
         assert_eq!(parsed["models"][0]["model"], "qwen4");
-        assert_eq!(parsed["coverage"]["coverage"], 0.5);
-        assert_eq!(parsed["attribution"]["by_default"], 1);
+        assert_eq!(parsed["models"][0]["phase_count"], 2);
+        assert_eq!(parsed["models"][0]["phases_with_usage"], 1);
         assert!(!json.contains('\x1b'));
         assert!(!json.contains("goal"));
 
@@ -1009,7 +1114,13 @@ mod tests {
         assert_eq!(report.total.usage.output_tps, None);
         assert_eq!(report.total.usage.total_tps, None);
         assert_eq!(report.total.usage.avg_ttft_ms, 0.0);
-        assert_eq!(report.coverage.coverage, 0.0);
+        assert_eq!(report.total.jobs_pct, 1.0);
+        assert_eq!(report.total.attribution, report.attribution);
+        assert_eq!(report.total.phase_count, 0);
+        assert_eq!(report.total.phases_with_usage, 0);
+        assert_eq!(report.models[0].phase_count, 0);
+        assert_eq!(report.models[0].phases_with_usage, 0);
+        assert_eq!(report.coverage, 0.0);
         assert!(render_human(&report).contains(" - "));
     }
 }
