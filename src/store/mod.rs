@@ -975,7 +975,26 @@ impl RunStore {
         repo_path: &str,
         args_json: &str,
     ) -> Result<i64, FlowError> {
-        self.insert_pending_job(Some(retried_from_job_id), repo_path, args_json, None, None)
+        self.enqueue_retry_job_with_deps(retried_from_job_id, repo_path, args_json, None, None)
+    }
+
+    /// Enqueue a retry preserving its dependency array and, when still unique,
+    /// its original label.
+    pub fn enqueue_retry_job_with_deps(
+        &self,
+        retried_from_job_id: i64,
+        repo_path: &str,
+        args_json: &str,
+        label: Option<&str>,
+        depends_on_json: Option<&str>,
+    ) -> Result<i64, FlowError> {
+        self.insert_pending_job(
+            Some(retried_from_job_id),
+            repo_path,
+            args_json,
+            label,
+            depends_on_json,
+        )
     }
 
     fn insert_pending_job(
