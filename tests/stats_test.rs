@@ -22,6 +22,14 @@ struct StatsEnv {
 
 impl StatsEnv {
     fn new() -> Self {
+        Self::from_seed(seed_v5_db)
+    }
+
+    fn with_over_cache() -> Self {
+        Self::from_seed(seed_over_cache_db)
+    }
+
+    fn from_seed(seed: impl FnOnce(&Path)) -> Self {
         let dir = tempdir().expect("tempdir");
         let home = dir.path().join("home");
         let xdg_state = home.join(".local").join("state");
@@ -30,7 +38,7 @@ impl StatsEnv {
         fs::create_dir_all(&db_dir).expect("mkdir db dir");
         fs::create_dir_all(&xdg_config).expect("mkdir config dir");
         let db_path = db_dir.join("runs.db");
-        seed_v5_db(&db_path);
+        seed(&db_path);
 
         Self {
             _dir: dir,
@@ -193,6 +201,83 @@ fn seed_v5_db(db_path: &Path) {
                                  reasoning_tokens, llm_ttft_ms, llm_total_ms)
              VALUES (?1, ?2, ?3, ?4, '2026-01-01T00:00:00+00:00', ?5, ?6, ?7, ?8, ?9, ?10)",
             params![run_id, name, runner, status, p, c, o, r, ttft, total],
+        )
+        .expect("insert phase");
+    }
+}
+
+/// Creates a v5 store with deterministic recent phases covering both cache-token
+/// semantics:
+///   Over-cache (Anthropic/Gemini-style, cached reported outside prompt):
+///     step/pi-dev  (1000, 8928, 400, 100) ttft=100 total=1100 completed
+///   Normal subset (OpenAI-style, cached is part of prompt):
+///     plan/parmenide (2000, 500, 600, 0) ttft=200 total=1200 completed
+fn seed_over_cache_db(db_path: &Path) {
+    let conn = Connection::open(db_path).expect("open over-cache seed db");
+    conn.execute_batch(include_str!("../src/store/schema.sql"))
+        .expect("create v5 schema");
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)
+        .expect("set user_version");
+
+    let recent = (Utc::now() - Duration::hours(2))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    for (id, mode) in [
+        ("over_cache_run", "mixed_provider"),
+        ("subset_run", "openai_style"),
+    ] {
+        conn.execute(
+            "INSERT INTO runs (id, project, repo_path, goal, mode, status, created_at, updated_at)
+             VALUES (?1, 'proj', '/private/secret/over-cache', 'SECRET_GOAL_OVER_CACHE',
+                     ?2, 'completed', ?3, ?3)",
+            params![id, mode, recent],
+        )
+        .expect("insert run");
+    }
+
+    // (run_id, name, runner, status, prompt, cached, completion, reasoning, ttft, total_ms)
+    for (run_id, name, runner, prompt, cached, completion, reasoning, ttft, total) in [
+        (
+            "over_cache_run",
+            "step",
+            "pi-dev",
+            1000,
+            8928,
+            400,
+            100,
+            100,
+            1100,
+        ),
+        (
+            "subset_run",
+            "plan",
+            "parmenide",
+            2000,
+            500,
+            600,
+            0,
+            200,
+            1200,
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO phases (run_id, name, runner, status, started_at,
+                                 prompt_tokens, cached_tokens, completion_tokens,
+                                 reasoning_tokens, llm_ttft_ms, llm_total_ms)
+             VALUES (?1, ?2, ?3, 'completed', '2026-01-01T00:00:00+00:00',
+                     ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                run_id,
+                name,
+                runner,
+                prompt,
+                cached,
+                completion,
+                reasoning,
+                ttft,
+                total
+            ],
         )
         .expect("insert phase");
     }
@@ -758,4 +843,196 @@ fn stats_human_table_is_aligned_and_prints_schema_banner_on_stderr() {
 
     assert_aligned_table(&stdout);
     assert_eq!(db_hash(&env.db_path), before_hash, "runs.db hash changed");
+}
+
+/// Returns the CACHE column percentages from every data row of the human tables.
+fn human_cache_values(stdout: &str) -> Vec<f64> {
+    let plain = strip_ansi(stdout);
+    let lines: Vec<&str> = plain.lines().collect();
+    let header_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.contains("PHASE / RUNNER"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(header_indices.len(), 3, "expected 3 aligned tables");
+
+    let mut values = Vec::new();
+    for header_idx in header_indices {
+        let header_ends = numeric_column_ends(lines[header_idx]);
+        for line in &lines[header_idx + 1..] {
+            if line.trim().is_empty() || line.contains("PHASE / RUNNER") {
+                break;
+            }
+            let ends = numeric_column_ends(line);
+            assert_eq!(ends, header_ends, "row is not aligned with header: {line}");
+            let cell = line[ends[5] - COLUMN_WIDTHS[5]..ends[5]].trim();
+            let pct = cell
+                .strip_suffix('%')
+                .unwrap_or_else(|| panic!("missing % in CACHE cell '{cell}'"));
+            values.push(
+                pct.parse::<f64>()
+                    .unwrap_or_else(|_| panic!("invalid CACHE cell '{cell}'")),
+            );
+        }
+    }
+    assert!(!values.is_empty(), "no CACHE cells found");
+    values
+}
+
+#[test]
+fn stats_cached_ratio_clamps_over_cache_phases_without_changing_other_metrics() {
+    let env = StatsEnv::with_over_cache();
+    let before_bytes = fs::read(&env.db_path).expect("db bytes before");
+    let before_hash = db_hash(&env.db_path);
+
+    let over_cache = ExpectedMetrics {
+        phase_count: 1,
+        phases_with_usage: 1,
+        total_tokens: 1500,
+        output_tps: Some(500.0),
+        total_tps: Some(1_500_000.0 / 1100.0),
+        avg_ttft_ms: 100.0,
+        p50_ttft_ms: 100.0,
+        p95_ttft_ms: 100.0,
+        cached_ratio: 1.0,
+        success_rate: 1.0,
+        coverage: 1.0,
+    };
+    let subset = ExpectedMetrics {
+        phase_count: 1,
+        phases_with_usage: 1,
+        total_tokens: 2600,
+        output_tps: Some(600.0),
+        total_tps: Some(2_600_000.0 / 1200.0),
+        avg_ttft_ms: 200.0,
+        p50_ttft_ms: 200.0,
+        p95_ttft_ms: 200.0,
+        cached_ratio: 500.0 / 2000.0,
+        success_rate: 1.0,
+        coverage: 1.0,
+    };
+    let total = ExpectedMetrics {
+        phase_count: 2,
+        phases_with_usage: 2,
+        total_tokens: 4100,
+        output_tps: Some(550.0),
+        total_tps: Some(4_100_000.0 / 2300.0),
+        avg_ttft_ms: 150.0,
+        p50_ttft_ms: 100.0,
+        p95_ttft_ms: 200.0,
+        cached_ratio: 1.0,
+        success_rate: 1.0,
+        coverage: 1.0,
+    };
+
+    let report = parse_json(&env.flow(&["stats", "--json"]));
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["days"], 30);
+
+    let json_stdout = report.to_string();
+    for secret in ["SECRET_GOAL_OVER_CACHE", "/private/secret", "goal"] {
+        assert!(!json_stdout.contains(secret), "JSON output leaked '{secret}'");
+    }
+
+    let rows = report["rows"].as_array().expect("rows array");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "plan");
+    assert_eq!(rows[0]["runner"], "parmenide");
+    assert_metrics(&rows[0], &subset, "row plan/parmenide");
+    assert_eq!(rows[1]["name"], "step");
+    assert_eq!(rows[1]["runner"], "pi-dev");
+    assert_metrics(&rows[1], &over_cache, "row step/pi-dev");
+
+    let modes = report["by_mode"].as_array().expect("by_mode array");
+    assert_eq!(modes.len(), 2);
+    assert_eq!(modes[0]["mode"], "mixed_provider");
+    assert_metrics(&modes[0], &over_cache, "mode mixed_provider");
+    assert_eq!(modes[1]["mode"], "openai_style");
+    assert_metrics(&modes[1], &subset, "mode openai_style");
+
+    assert_metrics(&report["total"], &total, "total");
+
+    for (label, m) in std::iter::once(("total", &report["total"]))
+        .chain(rows.iter().map(|r| ("row", r)))
+        .chain(modes.iter().map(|m| ("mode", m)))
+    {
+        assert!(
+            num(m, "cached_ratio") <= 1.0,
+            "{label} cached_ratio exceeds 1.0: {}",
+            m["cached_ratio"]
+        );
+    }
+    assert_eq!(num(&rows[1], "cached_ratio"), 1.0, "over-cache row");
+    assert_eq!(num(&modes[0], "cached_ratio"), 1.0, "over-cache mode");
+    assert_eq!(num(&report["total"], "cached_ratio"), 1.0, "total");
+    assert_num(
+        num(&rows[0], "cached_ratio"),
+        500.0 / 2000.0,
+        "subset row cached_ratio",
+    );
+    assert_num(
+        num(&modes[1], "cached_ratio"),
+        500.0 / 2000.0,
+        "subset mode cached_ratio",
+    );
+
+    let human = env.flow(&["stats"]);
+    assert!(
+        human.status.success(),
+        "human stats failed: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    let plain_stdout = strip_ansi(&human_stdout);
+    for expected in [
+        "By phase / runner",
+        "By mode",
+        "Total",
+        "step / pi-dev",
+        "plan / parmenide",
+        "mixed_provider",
+        "openai_style",
+    ] {
+        assert!(
+            plain_stdout.contains(expected),
+            "human output missing '{expected}':\n{plain_stdout}"
+        );
+    }
+    for secret in ["SECRET_GOAL_OVER_CACHE", "/private/secret"] {
+        assert!(
+            !plain_stdout.contains(secret),
+            "human output leaked '{secret}'"
+        );
+    }
+    assert_aligned_table(&human_stdout);
+    let cache_values = human_cache_values(&human_stdout);
+    assert_eq!(cache_values.len(), 5, "expected 2 rows + 2 modes + 1 total");
+    assert!(
+        cache_values.iter().all(|v| *v <= 100.0),
+        "human CACHE exceeded 100.0%: {cache_values:?}"
+    );
+    assert_eq!(
+        cache_values
+            .iter()
+            .filter(|&&v| (v - 100.0).abs() < 1e-9)
+            .count(),
+        3,
+        "expected over-cache row, mode, and total at 100.0%: {cache_values:?}"
+    );
+    assert_eq!(
+        cache_values
+            .iter()
+            .filter(|&&v| (v - 25.0).abs() < 1e-9)
+            .count(),
+        2,
+        "expected subset row and mode at 25.0%: {cache_values:?}"
+    );
+
+    assert_eq!(
+        fs::read(&env.db_path).expect("db bytes after"),
+        before_bytes,
+        "runs.db bytes must be unchanged"
+    );
+    assert_eq!(db_hash(&env.db_path), before_hash);
 }
