@@ -1,0 +1,265 @@
+use std::path::Path;
+use std::process::Command;
+
+use flow::config::ContextConfig;
+use flow::context::layer::render_prompt_with_context;
+use flow::prompts::load_prompt_from;
+use flow::runners::native::split_system_user_prompt;
+use tempfile::TempDir;
+
+const TEMPLATES: [(&str, &str); 3] = [
+    ("plan", "Requirement:"),
+    ("analyze", "User request:"),
+    ("craft_questions", "User idea:"),
+];
+
+/// Builds an isolated git repo with CONTEXT.md, one ADR, and one tracked source file.
+/// Never touches `~/.config/flow` or `~/.local/state/flow/runs.db`.
+fn seeded_repo() -> TempDir {
+    let dir = TempDir::new().unwrap();
+    let repo = dir.path();
+    std::fs::write(repo.join("CONTEXT.md"), "# Repository Context\nKeep it lean.").unwrap();
+    std::fs::create_dir_all(repo.join("docs/adr")).unwrap();
+    std::fs::write(
+        repo.join("docs/adr/001-example.md"),
+        "# ADR 001: Example\n\nAccepted.",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/lib.rs"), "pub fn go() {}\n").unwrap();
+    init_and_stage(repo);
+    dir
+}
+
+fn init_and_stage(repo: &Path) {
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["add", "-A"])
+        .status()
+        .unwrap()
+        .success());
+}
+
+fn template(name: &str) -> String {
+    load_prompt_from(name, None)
+        .unwrap()
+        .replace("{{MAX_FILES_PER_STEP}}", "3")
+        .replace("{{PLAN_GRANULARITY}}", "groups cohesive tasks")
+}
+
+fn tail_start(prompt: &str, marker: &str) -> usize {
+    prompt
+        .rfind(&format!("\n\n{marker}\n"))
+        .unwrap_or_else(|| panic!("missing dynamic tail marker {marker:?} in:\n{prompt}"))
+        + 2
+}
+
+fn injected_block<'a>(prompt: &'a str, marker: &str) -> &'a str {
+    let start = prompt
+        .find("## Context Layer")
+        .expect("missing ## Context Layer");
+    &prompt[start..tail_start(prompt, marker)]
+}
+
+fn dynamic_value(name: &str) -> &'static str {
+    match name {
+        "plan" => "Ship feature X",
+        "analyze" => "Audit module Y",
+        _ => "Refine workflow Z",
+    }
+}
+
+#[tokio::test]
+async fn plan_analyze_and_craft_share_identical_context_before_dynamic_tail() {
+    let dir = seeded_repo();
+    let cfg = ContextConfig::default();
+    let mut blocks = Vec::new();
+
+    for (name, marker) in TEMPLATES {
+        let tpl = template(name);
+        assert_eq!(tpl.matches("$@").count(), 1, "{name}: $@ must be tail-only");
+        assert!(
+            tpl.trim_end().ends_with("$@"),
+            "{name}: $@ must be the final placeholder"
+        );
+
+        let value = dynamic_value(name);
+        let prompt = render_prompt_with_context(dir.path(), &cfg, &tpl, None, value).await;
+        assert!(!prompt.contains("$@"), "{name}: unsubstituted $@");
+
+        let pos_ctx = prompt.find("## Context Layer").unwrap();
+        let pos_files = prompt.find("## Repository Files").unwrap();
+        let pos_tail = tail_start(&prompt, marker);
+        assert!(pos_ctx < pos_files, "{name}: context must precede files");
+        assert!(pos_files < pos_tail, "{name}: files must precede tail");
+        assert!(
+            prompt[pos_ctx..pos_files].contains("Keep it lean."),
+            "{name}: CONTEXT.md missing"
+        );
+        assert!(
+            prompt[pos_ctx..pos_files].contains("001-example.md"),
+            "{name}: ADR index missing"
+        );
+        assert!(
+            prompt[pos_files..pos_tail].contains("src/lib.rs"),
+            "{name}: tracked file map missing"
+        );
+        assert!(
+            prompt[pos_tail..].starts_with(&format!("{marker}\n{value}")),
+            "{name}: unexpected tail: {}",
+            &prompt[pos_tail..]
+        );
+        assert_eq!(
+            prompt.matches(value).count(),
+            1,
+            "{name}: dynamic value must appear only in the tail"
+        );
+        assert!(prompt.ends_with(&format!("{marker}\n{value}")));
+        blocks.push(injected_block(&prompt, marker).to_string());
+    }
+
+    assert_eq!(blocks[0], blocks[1], "plan and analyze context blocks differ");
+    assert_eq!(
+        blocks[1], blocks[2],
+        "analyze and craft_questions context blocks differ"
+    );
+}
+
+#[tokio::test]
+async fn render_tail_only_placeholder_falls_back_to_requirement() {
+    let dir = seeded_repo();
+    let prompt = render_prompt_with_context(
+        dir.path(),
+        &ContextConfig::default(),
+        "Static instructions.",
+        None,
+        "Fallback goal",
+    )
+    .await;
+
+    let pos_ctx = prompt.find("## Context Layer").unwrap();
+    let pos_files = prompt.find("## Repository Files").unwrap();
+    let pos_tail = tail_start(&prompt, "Requirement:");
+    assert!(pos_ctx < pos_files && pos_files < pos_tail);
+    assert!(!prompt.contains("$@"));
+    assert!(prompt.ends_with("Requirement:\nFallback goal"));
+}
+
+#[tokio::test]
+async fn render_degrades_gracefully_without_context_md_or_git() {
+    let cfg = ContextConfig::default();
+    let tpl = template("analyze");
+    let value = "Inspect the CLI";
+
+    // Non-git directory with CONTEXT.md: context layer present, file map omitted.
+    let no_git = TempDir::new().unwrap();
+    std::fs::write(no_git.path().join("CONTEXT.md"), "# Context\nOnly prose.").unwrap();
+    let prompt = render_prompt_with_context(no_git.path(), &cfg, &tpl, None, value).await;
+    assert!(prompt.contains("## Context Layer\n"));
+    assert!(prompt.contains("Only prose."));
+    assert!(!prompt.contains("## Repository Files"));
+    assert!(prompt.ends_with(&format!("User request:\n{value}")));
+
+    // Git directory without CONTEXT.md/ADRs: file map present, context layer omitted.
+    let no_context = TempDir::new().unwrap();
+    std::fs::create_dir_all(no_context.path().join("src")).unwrap();
+    std::fs::write(no_context.path().join("src/main.rs"), "fn main() {}").unwrap();
+    init_and_stage(no_context.path());
+    let prompt = render_prompt_with_context(no_context.path(), &cfg, &tpl, None, value).await;
+    assert!(!prompt.contains("## Context Layer"));
+    assert!(prompt.contains("## Repository Files\n"));
+    assert!(prompt.contains("src/main.rs"));
+    assert!(prompt.ends_with(&format!("User request:\n{value}")));
+
+    // Bare non-git directory: no injected sections, static prefix + dynamic tail.
+    let bare = TempDir::new().unwrap();
+    let prompt = render_prompt_with_context(bare.path(), &cfg, &tpl, None, value).await;
+    assert!(!prompt.contains("## Context Layer"));
+    assert!(!prompt.contains("## Repository Files"));
+    assert!(prompt.ends_with(&format!("User request:\n{value}")));
+}
+
+#[tokio::test]
+async fn split_system_user_prompt_places_injected_sections_in_system_prefix() {
+    let dir = seeded_repo();
+    let cfg = ContextConfig::default();
+
+    for (name, marker) in [
+        ("plan", "Requirement:"),
+        ("analyze", "User request:"),
+        ("craft_questions", "User idea:"),
+    ] {
+        let value = dynamic_value(name);
+        let prompt = render_prompt_with_context(dir.path(), &cfg, &template(name), None, value).await;
+        let (sys, user) = split_system_user_prompt(&prompt);
+        let sys = sys.unwrap_or_else(|| panic!("{name}: expected static system prefix"));
+
+        assert!(sys.contains("## Context Layer"), "{name}: missing ctx in sys");
+        assert!(
+            sys.contains("## Repository Files"),
+            "{name}: missing file map in sys"
+        );
+        assert!(sys.contains("Keep it lean."), "{name}: missing CONTEXT.md");
+        assert!(sys.contains("001-example.md"), "{name}: missing ADR title");
+        assert!(sys.contains("src/lib.rs"), "{name}: missing tracked file");
+        assert!(
+            !sys.contains(&format!("{marker}\n{value}")),
+            "{name}: dynamic tail leaked into sys"
+        );
+        assert_eq!(user, format!("{marker}\n{value}"));
+    }
+}
+
+#[test]
+fn prompt_contracts_enforce_chunking_context_first_and_output_formats() {
+    let analyze = template("analyze");
+    let craft = template("craft_questions");
+    let plan = template("plan");
+
+    for (name, text) in [("plan", &plan), ("analyze", &analyze), ("craft", &craft)] {
+        assert!(
+            text.contains("chunks of at least 400 lines"),
+            "{name}: missing >=400-line chunk rule"
+        );
+    }
+
+    // Analyze: context-first, native tool names, drift check, user-language rule.
+    for rule in [
+        "Use the provided Context Layer and Repository Files first",
+        "no exploratory `ls`/`find`",
+        "read_file",
+        "list_files",
+        "`CONTEXT.md` or `docs/adr/`",
+        "check them for drift",
+        "in the language of the user request",
+        "keeping the `flow` commands in English",
+    ] {
+        assert!(analyze.contains(rule), "analyze: missing rule {rule:?}");
+    }
+    assert!(
+        analyze.find("Use the provided Context Layer").unwrap()
+            < analyze.find("read_file").unwrap(),
+        "analyze: context-first rule must precede tool usage"
+    );
+
+    // Craft: 3-5 concrete questions + recommended option A format.
+    for rule in [
+        "Use the provided Context Layer and Repository Files first",
+        "read_file",
+        "list_files",
+        "Questions (3 to 5):",
+        "A) <recommended option> (recommended)",
+        "| B) <alternative>",
+        "Context found:",
+    ] {
+        assert!(craft.contains(rule), "craft_questions: missing rule {rule:?}");
+    }
+}
