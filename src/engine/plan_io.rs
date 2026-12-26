@@ -28,7 +28,9 @@ pub fn tick_task_line(plan_raw: &str, task: &PlanTask) -> String {
                         // bold prefix token rather than requiring a literal "**T4**".
                         let bold_id = rest
                             .strip_prefix("**")
-                            .and_then(|after_open| after_open.find("**").map(|end| &after_open[..end]))
+                            .and_then(|after_open| {
+                                after_open.find("**").map(|end| &after_open[..end])
+                            })
                             .and_then(|bold| bold.split([' ', '—', ':']).next())
                             .map(str::trim);
                         bold_id == Some(id)
@@ -251,10 +253,20 @@ mod tests {
     fn tick_task_line_matches_bold_id_with_parenthetical_qualifier() {
         let raw = "- [x] **T1**: Done\n- [ ] **T4 (C — remove shims)**: Delete shims | Files: `src/ai.rs` | Verify: `cargo check`\n- [ ] **T5**: Next\n";
         let doc = parse_plan(raw);
-        let t4 = doc.tasks.iter().find(|t| t.id.as_deref() == Some("T4")).expect("T4 task");
+        let t4 = doc
+            .tasks
+            .iter()
+            .find(|t| t.id.as_deref() == Some("T4"))
+            .expect("T4 task");
         let ticked = tick_task_line(raw, t4);
-        assert!(ticked.contains("- [x] **T4 (C — remove shims)**"), "ticked={ticked}");
-        assert!(ticked.contains("- [ ] **T5**: Next"), "other task untouched: {ticked}");
+        assert!(
+            ticked.contains("- [x] **T4 (C — remove shims)**"),
+            "ticked={ticked}"
+        );
+        assert!(
+            ticked.contains("- [ ] **T5**: Next"),
+            "other task untouched: {ticked}"
+        );
         assert_eq!(parse_plan(&ticked).count_remaining(), 1);
     }
 
