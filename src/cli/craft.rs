@@ -141,4 +141,13 @@ mod tests {
             "Add unit tests in tests/recipes.test.ts"
         );
     }
+
+    #[test]
+    fn sanitize_realistic_synthesized_goal() {
+        let raw = "```\nflow \"Add CSV export in RecipesClient:\n  serialize filtered recipes via src/recipes/export.rs and src/ui/RecipesClient.tsx,\n  handle empty lists and quoted fields, verify with unit and UI tests.\"\n```";
+        assert_eq!(
+            sanitize_crafted_goal(raw),
+            "Add CSV export in RecipesClient: serialize filtered recipes via src/recipes/export.rs and src/ui/RecipesClient.tsx, handle empty lists and quoted fields, verify with unit and UI tests."
+        );
+    }
 }
