@@ -567,8 +567,23 @@ where
 {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::new();
-    if let Some(ref mut p) = pipe {
-        let _ = p.take(cap as u64).read_to_end(&mut buf).await;
+    let Some(ref mut p) = pipe else {
+        return buf;
+    };
+    // Drain to EOF even after the cap is reached: dropping the pipe early
+    // sends SIGPIPE/BrokenPipe to the child (e.g. `make check` -> `cargo test`),
+    // turning a successful command into a spurious failure.
+    let mut chunk = [0u8; 8192];
+    loop {
+        match p.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = cap.saturating_sub(buf.len());
+                if remaining > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                }
+            }
+        }
     }
     buf
 }
@@ -918,6 +933,19 @@ mod tests {
             .trim_end()
             .len();
         assert!(stdout_bytes <= RUN_CMD_OUTPUT_CAP);
+    }
+
+    #[tokio::test]
+    async fn run_cmd_large_output_does_not_break_child_pipe() {
+        let dir = tempdir().expect("tempdir");
+        let out = run_cmd_bounded(dir.path(), "head -c 100000 /dev/zero | tr '\\0' 'a'")
+            .await
+            .expect("run");
+        assert!(
+            out.starts_with("exit=0\nstdout:\n"),
+            "got: {:?}",
+            &out[..48]
+        );
     }
 
     #[test]

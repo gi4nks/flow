@@ -8,6 +8,7 @@ const EMBEDDED_STEP: &str = include_str!("../prompts/step.md");
 const EMBEDDED_HANDOFF: &str = include_str!("../prompts/handoff.md");
 const EMBEDDED_COMPLETE: &str = include_str!("../prompts/complete.md");
 const EMBEDDED_ANALYZE: &str = include_str!("../prompts/analyze.md");
+const EMBEDDED_ANALYZE_GRAPH: &str = include_str!("../prompts/analyze_graph.md");
 const EMBEDDED_CRAFT_QUESTIONS: &str = include_str!("../prompts/craft_questions.md");
 const EMBEDDED_CRAFT_SYNTHESIZE: &str = include_str!("../prompts/craft_synthesize.md");
 
@@ -26,6 +27,7 @@ pub fn load_prompt_from(name: &str, override_dir: Option<&Path>) -> Result<Strin
         "handoff" => Ok(EMBEDDED_HANDOFF.to_string()),
         "complete" => Ok(EMBEDDED_COMPLETE.to_string()),
         "analyze" => Ok(EMBEDDED_ANALYZE.to_string()),
+        "analyze_graph" => Ok(EMBEDDED_ANALYZE_GRAPH.to_string()),
         "craft_questions" => Ok(EMBEDDED_CRAFT_QUESTIONS.to_string()),
         "craft_synthesize" => Ok(EMBEDDED_CRAFT_SYNTHESIZE.to_string()),
         _ => Err(FlowError::Usage(format!("unknown prompt template: {name}"))),
@@ -58,6 +60,7 @@ mod tests {
             "handoff",
             "complete",
             "analyze",
+            "analyze_graph",
             "craft_questions",
             "craft_synthesize",
         ] {
@@ -78,6 +81,23 @@ mod tests {
     fn rejects_unknown_prompt_name() {
         let err = load_prompt_from("nonexistent", None).expect_err("should fail");
         assert!(matches!(err, FlowError::Usage(_)));
+    }
+
+    #[test]
+    fn embedded_analyze_graph_contains_guidance_rules() {
+        for rule in [
+            "EXACTLY ONE fenced ```json code block",
+            "\"schema_version\": 1",
+            "shared libraries before their consumers",
+            "Minimal dependencies",
+            "No shell",
+        ] {
+            assert!(
+                EMBEDDED_ANALYZE_GRAPH.contains(rule),
+                "missing analyze_graph rule: {rule}"
+            );
+        }
+        assert!(EMBEDDED_ANALYZE_GRAPH.contains("$@"));
     }
 
     #[test]

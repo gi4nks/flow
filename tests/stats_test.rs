@@ -751,7 +751,7 @@ fn stats_json_reports_exact_model_metrics_and_is_read_only() {
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .expect("user_version");
     assert_eq!(version, SCHEMA_VERSION);
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let side_effects: Vec<String> = fs::read_dir(env.db_path.parent().unwrap())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
