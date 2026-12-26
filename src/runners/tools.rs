@@ -597,9 +597,10 @@ where
 /// [`run_cmd_bounded`] (timeout, output cap, `kill_on_drop`) but returns the
 /// raw exit status plus capped stdout/stderr bytes, so callers can build
 /// their own error shapes.
-pub(crate) async fn run_cmd_bounded_raw(
+pub(crate) async fn run_cmd_bounded_raw_with_timeout(
     repo_dir: &Path,
     cmd: &str,
+    timeout: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), FlowError> {
     let mut child = tokio::process::Command::new("bash")
         .arg("-c")
@@ -615,17 +616,21 @@ pub(crate) async fn run_cmd_bounded_raw(
     let wait_fut = child.wait();
 
     let joined = async { (stdout_fut.await, stderr_fut.await, wait_fut.await) };
-    let (stdout, stderr, status) = tokio::time::timeout(RUN_CMD_TIMEOUT, joined)
+    let (stdout, stderr, status) = tokio::time::timeout(timeout, joined)
         .await
         .map_err(|_elapsed| {
-            FlowError::Runner(format!(
-                "run_cmd timed out after {}s",
-                RUN_CMD_TIMEOUT.as_secs()
-            ))
+            FlowError::Runner(format!("run_cmd timed out after {}s", timeout.as_secs()))
         })?;
     let status = status?;
 
     Ok((status, stdout, stderr))
+}
+
+pub(crate) async fn run_cmd_bounded_raw(
+    repo_dir: &Path,
+    cmd: &str,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), FlowError> {
+    run_cmd_bounded_raw_with_timeout(repo_dir, cmd, RUN_CMD_TIMEOUT).await
 }
 
 const SEARCH_OUTPUT_CHAR_CAP: usize = 12_000;
