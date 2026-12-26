@@ -122,7 +122,7 @@ pub fn propose_bump_from_evidence(evidence: &ChangeEvidence) -> BumpProposal {
         if is_ignored_commit(&lower) {
             continue;
         }
-        if raw.contains("BREAKING CHANGE") {
+        if has_breaking_footer(raw) {
             major_commit = true;
             continue;
         }
@@ -156,7 +156,7 @@ pub fn propose_bump_from_evidence(evidence: &ChangeEvidence) -> BumpProposal {
 
     if let Some(g) = evidence.goal.as_deref() {
         let first = g.lines().next().unwrap_or("");
-        if first.to_lowercase().contains("breaking change") {
+        if has_breaking_footer(first) {
             major_commit = true;
         }
         if let Some((ty, scope, bang)) = conventional_type(first) {
@@ -237,6 +237,13 @@ const PATCH_TYPES: &[&str] = &[
 const DOC_OR_MAINTENANCE_SCOPES: &[&str] = &[
     "docs", "doc", "test", "tests", "chore", "ci", "build", "style", "refactor",
 ];
+
+fn has_breaking_footer(message: &str) -> bool {
+    message.lines().any(|line| {
+        let lower = line.to_lowercase();
+        lower.starts_with("breaking change:") || lower.starts_with("breaking-change:")
+    })
+}
 
 fn is_ignored_commit(lower: &str) -> bool {
     lower.starts_with("merge branch ")
@@ -1241,6 +1248,46 @@ mod tests {
         assert_eq!(p.level, SemverLevel::Major);
 
         let p = propose_bump_from_commits(&[], Some("BREAKING CHANGE: CLI rewrite"));
+        assert_eq!(p.level, SemverLevel::Major);
+    }
+
+    #[test]
+    fn requires_strict_breaking_footer_or_bang_subject() {
+        // Body prose documenting the legacy marker (including bullets and quotes) is not a footer.
+        let prose = concat!(
+            "feat(flow): complete remaining tasks\n\n",
+            "The classifier used to match BREAKING CHANGE: anywhere in %s%n%b.\n",
+            "- BREAKING CHANGE: documented as prose in the body\n",
+            "  'breaking-change: quoted example'\n",
+        );
+        let p = propose_bump_from_commits(&[prose.to_string()], None);
+        assert_ne!(p.level, SemverLevel::Major);
+        assert!(p.ambiguous);
+
+        let footer = concat!(
+            "feat: tidy commit parser\n\n",
+            "BREAKING CHANGE: drop legacy commit format\n"
+        );
+        let p = propose_bump_from_commits(&[footer.to_string()], None);
+        assert_eq!(p.level, SemverLevel::Major);
+
+        let hyphen_footer = "fix: tidy\n\nbreaking-change: remove --old flag";
+        let p = propose_bump_from_commits(&[hyphen_footer.to_string()], None);
+        assert_eq!(p.level, SemverLevel::Major);
+
+        let bang = "feat(api)!: remove deprecated endpoint";
+        let p = propose_bump_from_commits(&[bang.to_string()], None);
+        assert_eq!(p.level, SemverLevel::Major);
+
+        let goal_prose = "Fix BREAKING CHANGE: detection in the classifier";
+        let p = propose_bump_from_commits(&[], Some(goal_prose));
+        assert_ne!(p.level, SemverLevel::Major);
+
+        let p = propose_bump_from_commits(&[], Some("BREAKING CHANGE: CLI rewrite"));
+        assert_eq!(p.level, SemverLevel::Major);
+        let p = propose_bump_from_commits(&[], Some("breaking-change: CLI rewrite"));
+        assert_eq!(p.level, SemverLevel::Major);
+        let p = propose_bump_from_commits(&[], Some("feat!: drop legacy api"));
         assert_eq!(p.level, SemverLevel::Major);
     }
 
