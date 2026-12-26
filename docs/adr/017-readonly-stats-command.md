@@ -36,8 +36,14 @@ machine-readable output.
    - `total_tps = sum(prompt_tokens + completion_tokens + reasoning_tokens) * 1000 /
      sum(llm_total_ms)`.
    - `avg_ttft_ms`, `p50_ttft_ms`, `p95_ttft_ms` (nearest-rank over sorted eligible
-     `llm_ttft_ms`), `cached_ratio = sum(cached_tokens) / sum(prompt_tokens)` (over all
-     phases, `0.0` when no prompt tokens), `success_rate = completed / phase_count`,
+     `llm_ttft_ms`), `cached_ratio = min(sum(cached_tokens), sum(prompt_tokens)) /
+     max(sum(prompt_tokens), 1)` clamped to `[0.0, 1.0]` (over all phases; `0.0` when no
+     prompt tokens). Providers mix cache-token semantics: OpenAI-style
+     `prompt_tokens_details.cached_tokens` is a subset of `prompt_tokens`, while
+     Anthropic/Gemini-style `cache_read_input_tokens` /
+     `cached_content_token_count` are reported outside `input_tokens`, so the
+     unclamped ratio can exceed 100%; bounding it keeps `CACHE` comparable across
+     providers without altering subset cases. `success_rate = completed / phase_count`,
      and `total_tokens = sum(prompt + completion + reasoning)` over all phases.
 3. **Coverage guard** — `phase_count` counts all phases in the window (including
    non-terminal and zero-usage ones), `phases_with_usage` counts eligible phases, and

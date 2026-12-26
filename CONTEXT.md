@@ -27,7 +27,7 @@
 - Queue (ADR 014): `--slots 1..=4` (default 1 = strict FIFO) claims via `BEGIN IMMEDIATE`, enforces per-repo exclusivity and `--stop-on-fail` repo exclusion; on SIGINT/SIGTERM stop claiming and wait for in-flight jobs to finish clean teardown, leaving pending rows pending.
 - Automatic versioning (ADR 015): `flow enqueue` appends `--bump auto` unless `--bump` is already present or the command is a non-workflow subcommand; `flow complete` bumps by default (`None`/`Auto`/`Explicit` → `Auto`), skipping only for `--bump skip`; `Auto` classifies commits, changed files, and diff lines (major > minor > patch, ambiguous → patch, never skip), ignoring keywords in `feat(flow): T<n>` task prose; major breaking-change detection accepts only conventional footer lines (`breaking change:` / `breaking-change:` case-insensitive at line start) or explicit `!:` subjects, never prose mentions.
 - Spec artifact pointer (ADR 016): `flow complete` records one `artifacts` row (`kind = "spec"`, `sha256 = NULL`) with the archived spec path relative to the repo, resolved deterministically to a run, deduped, and fail-soft; no `SCHEMA_VERSION` change (stays 5).
-- Read-only stats (ADR 017): `flow stats [--days N] [--json]` (default 30, `N > 0`) opens `runs.db` with `SQLITE_OPEN_READ_ONLY` only; no schema change (`SCHEMA_VERSION` stays 5), no writes or migrations. Throughput uses sum-of-numerators / sum-of-denominators over terminal `completed` phases with `completion_tokens > 0 && llm_total_ms > 0`; zero-usage and non-terminal phases stay in `phase_count`/coverage so they are never averaged as 0 tok/s. JSON v1 is ANSI-free and contains no paths, goals, or secrets.
+- Read-only stats (ADR 017): `flow stats [--days N] [--json]` (default 30, `N > 0`) opens `runs.db` with `SQLITE_OPEN_READ_ONLY` only; no schema change (`SCHEMA_VERSION` stays 5), no writes or migrations. Throughput uses sum-of-numerators / sum-of-denominators over terminal `completed` phases with `completion_tokens > 0 && llm_total_ms > 0`; zero-usage and non-terminal phases stay in `phase_count`/coverage so they are never averaged as 0 tok/s. `cached_ratio` is bounded to `[0.0, 1.0]` (`min(cached, prompt) / max(prompt, 1)`) because providers mix subset and out-of-band cache-token semantics; subset ratios are unchanged. JSON v1 is ANSI-free and contains no paths, goals, or secrets.
 
 ## ADR Index (docs/adr/)
 - 001 Dogfood flow with context layer and Rust invariants.
@@ -46,4 +46,4 @@
 - 014 Bounded parallel queue slots with atomic claims and per-repo exclusivity.
 - 015 Automatic version bumping on enqueue/complete and evidence-based SemVer classifier.
 - 016 Deterministic spec artifact pointer on `flow complete`.
-- 017 Strictly read-only `flow stats` command, throughput formulas, coverage guard, and JSON v1 contract.
+- 017 Strictly read-only `flow stats` command, throughput formulas, bounded `cached_ratio`, coverage guard, and JSON v1 contract.
