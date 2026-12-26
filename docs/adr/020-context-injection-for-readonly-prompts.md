@@ -2,6 +2,7 @@
 
 - **Status**: accepted
 - **Date**: 2026-12-26
+- **Related**: ADR 021 consolidates the broader prompt-architecture invariants (KV-cache split, step/complete boundaries, repair error split).
 
 ## Context
 PLAN, ANALYZE, and CRAFT phase 1 prompts all need the repository's `CONTEXT.md`,
