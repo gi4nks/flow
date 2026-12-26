@@ -18,7 +18,11 @@ const TEMPLATES: [(&str, &str); 3] = [
 fn seeded_repo() -> TempDir {
     let dir = TempDir::new().unwrap();
     let repo = dir.path();
-    std::fs::write(repo.join("CONTEXT.md"), "# Repository Context\nKeep it lean.").unwrap();
+    std::fs::write(
+        repo.join("CONTEXT.md"),
+        "# Repository Context\nKeep it lean.",
+    )
+    .unwrap();
     std::fs::create_dir_all(repo.join("docs/adr")).unwrap();
     std::fs::write(
         repo.join("docs/adr/001-example.md"),
@@ -126,7 +130,10 @@ async fn plan_analyze_and_craft_share_identical_context_before_dynamic_tail() {
         blocks.push(injected_block(&prompt, marker).to_string());
     }
 
-    assert_eq!(blocks[0], blocks[1], "plan and analyze context blocks differ");
+    assert_eq!(
+        blocks[0], blocks[1],
+        "plan and analyze context blocks differ"
+    );
     assert_eq!(
         blocks[1], blocks[2],
         "analyze and craft_questions context blocks differ"
@@ -198,11 +205,15 @@ async fn split_system_user_prompt_places_injected_sections_in_system_prefix() {
         ("craft_questions", "User idea:"),
     ] {
         let value = dynamic_value(name);
-        let prompt = render_prompt_with_context(dir.path(), &cfg, &template(name), None, value).await;
+        let prompt =
+            render_prompt_with_context(dir.path(), &cfg, &template(name), None, value).await;
         let (sys, user) = split_system_user_prompt(&prompt);
         let sys = sys.unwrap_or_else(|| panic!("{name}: expected static system prefix"));
 
-        assert!(sys.contains("## Context Layer"), "{name}: missing ctx in sys");
+        assert!(
+            sys.contains("## Context Layer"),
+            "{name}: missing ctx in sys"
+        );
         assert!(
             sys.contains("## Repository Files"),
             "{name}: missing file map in sys"
@@ -260,6 +271,9 @@ fn prompt_contracts_enforce_chunking_context_first_and_output_formats() {
         "| B) <alternative>",
         "Context found:",
     ] {
-        assert!(craft.contains(rule), "craft_questions: missing rule {rule:?}");
+        assert!(
+            craft.contains(rule),
+            "craft_questions: missing rule {rule:?}"
+        );
     }
 }

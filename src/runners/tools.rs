@@ -586,8 +586,28 @@ where
             // SIGCHLD from spawned test processes can interrupt reads (Tokio's
             // signal handlers do not set SA_RESTART). Retry instead of dropping
             // the pipe early, which would send SIGPIPE/BrokenPipe to the child.
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                let _ = std::io::Write::write_all(
+                    &mut std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/opencode/drain_errors.log")
+                        .unwrap(),
+                    format!("EINTR\n").as_bytes(),
+                );
+                continue;
+            }
+            Err(e) => {
+                let _ = std::io::Write::write_all(
+                    &mut std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("/tmp/opencode/drain_errors.log")
+                        .unwrap(),
+                    format!("ERR kind={:?} raw={:?} msg={}\n", e.kind(), e.raw_os_error(), e).as_bytes(),
+                );
+                break;
+            }
         }
     }
     buf
@@ -616,11 +636,12 @@ pub(crate) async fn run_cmd_bounded_raw_with_timeout(
     let wait_fut = child.wait();
 
     let joined = async { (stdout_fut.await, stderr_fut.await, wait_fut.await) };
-    let (stdout, stderr, status) = tokio::time::timeout(timeout, joined)
-        .await
-        .map_err(|_elapsed| {
-            FlowError::Runner(format!("run_cmd timed out after {}s", timeout.as_secs()))
-        })?;
+    let (stdout, stderr, status) =
+        tokio::time::timeout(timeout, joined)
+            .await
+            .map_err(|_elapsed| {
+                FlowError::Runner(format!("run_cmd timed out after {}s", timeout.as_secs()))
+            })?;
     let status = status?;
 
     Ok((status, stdout, stderr))
