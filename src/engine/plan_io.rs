@@ -14,7 +14,6 @@ pub fn read_plan(plan_path: &Path) -> Result<PlanDocument, FlowError> {
 /// when no id is available), leaving every other line — including other unchecked
 /// tasks — untouched.
 pub fn tick_task_line(plan_raw: &str, task: &PlanTask) -> String {
-    let bold_marker = task.id.as_deref().map(|id| format!("**{id}**"));
     let trailing_newline = plan_raw.ends_with('\n');
     let mut out: Vec<String> = Vec::with_capacity(plan_raw.lines().count());
     let mut ticked = false;
@@ -22,13 +21,20 @@ pub fn tick_task_line(plan_raw: &str, task: &PlanTask) -> String {
         if !ticked {
             let trimmed = line.trim_start();
             if let Some(rest) = trimmed.strip_prefix("- [ ] ") {
-                let matches = match bold_marker.as_deref() {
-                    Some(marker) => {
-                        rest.contains(marker)
-                            || rest.starts_with(&format!(
-                                "{}:",
-                                bold_marker.as_deref().unwrap_or_default().trim_matches('*')
-                            ))
+                let matches = match task.id.as_deref() {
+                    Some(id) => {
+                        // The parser takes the first token of the bold prefix as `id`
+                        // (e.g. "T4" from "**T4 (C — remove shims)**"), so match the
+                        // bold prefix token rather than requiring a literal "**T4**".
+                        let bold_id = rest
+                            .strip_prefix("**")
+                            .and_then(|after_open| after_open.find("**").map(|end| &after_open[..end]))
+                            .and_then(|bold| bold.split([' ', '—', ':']).next())
+                            .map(str::trim);
+                        bold_id == Some(id)
+                            || rest.contains(&format!("**{id}**"))
+                            || rest.starts_with(&format!("{id}:"))
+                            || rest.starts_with(&format!("{id} "))
                     }
                     None => !task.title.is_empty() && rest.contains(&task.title),
                 };
@@ -239,6 +245,17 @@ mod tests {
         append_progress_diagnostic(dir.path(), None, "turn cap exceeded");
         let content = std::fs::read_to_string(dir.path().join("PROGRESS.md")).expect("progress");
         assert!(content.contains("- **Guardrail**: turn cap exceeded"));
+    }
+
+    #[test]
+    fn tick_task_line_matches_bold_id_with_parenthetical_qualifier() {
+        let raw = "- [x] **T1**: Done\n- [ ] **T4 (C — remove shims)**: Delete shims | Files: `src/ai.rs` | Verify: `cargo check`\n- [ ] **T5**: Next\n";
+        let doc = parse_plan(raw);
+        let t4 = doc.tasks.iter().find(|t| t.id.as_deref() == Some("T4")).expect("T4 task");
+        let ticked = tick_task_line(raw, t4);
+        assert!(ticked.contains("- [x] **T4 (C — remove shims)**"), "ticked={ticked}");
+        assert!(ticked.contains("- [ ] **T5**: Next"), "other task untouched: {ticked}");
+        assert_eq!(parse_plan(&ticked).count_remaining(), 1);
     }
 
     #[test]
