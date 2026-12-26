@@ -8,7 +8,7 @@
 - `src/context/` — `budget.rs` (dynamic sizing from `context_window`), `layer.rs` (`CONTEXT.md`, ADRs, glob rules, `check`), `packer.rs` (symbol-focused truncation, ranked file map), `skills.rs`.
 - `src/engine/` — Orchestrator (`plan`, `step loop`, `handoff`, `complete`, auto-repair on verify failure, `plan.rs` parser, `router.rs` profile/workflow routing).
 - `src/runners/` — `pidev.rs`, `cli.rs`, `native.rs`, `tools.rs`, `usage.rs` (`UsageAdapter` trait for token usage parsing).
-- `src/integrations/` — git, deploy (default `version` step before `push`, unless `--bump skip`), and `version.rs` (`ChangeEvidence`, `collect_change_evidence`, evidence-based SemVer classifier; ADR 015).
+- `src/integrations/` — git, deploy (default `version` step before `push`, unless `--bump skip`; records the archived spec artifact pointer, ADR 016), and `version.rs` (`ChangeEvidence`, `collect_change_evidence`, evidence-based SemVer classifier; ADR 015).
 - `src/hooks.rs` — Generic shell hook runner; `src/benchmark.rs` benchmark manifest/CLI; `src/doctor.rs`, `src/prompts.rs`.
 - `src/store/` — SQLite run/phase/event store with token usage columns and `BEGIN IMMEDIATE` atomic `claim_next_pending_job` / `attach_queue_job_log` (ADR 014).
 - `src/ui/` — ANSI CLI output, compact mobile-friendly banners, `format_usage_line`.
@@ -26,6 +26,7 @@
 - `queue-logs/<id>.log` keeps raw ANSI (including SGR) from `tee_stream` and quiet file-only child runs for colored UI rendering; `CLICOLOR_FORCE=1` is forced whenever `NO_COLOR` is unset (unless `CLICOLOR_FORCE=0`/`FORCE_COLOR=0`); consumers must parse/escape SGR safely.
 - Queue (ADR 014): `--slots 1..=4` (default 1 = strict FIFO) claims via `BEGIN IMMEDIATE`, enforces per-repo exclusivity and `--stop-on-fail` repo exclusion; on SIGINT/SIGTERM stop claiming and wait for in-flight jobs to finish clean teardown, leaving pending rows pending.
 - Automatic versioning (ADR 015): `flow enqueue` appends `--bump auto` unless `--bump` is already present or the command is a non-workflow subcommand; `flow complete` bumps by default (`None`/`Auto`/`Explicit` → `Auto`), skipping only for `--bump skip`; `Auto` classifies commits, changed files, and diff lines (major > minor > patch, ambiguous → patch, never skip), ignoring keywords in `feat(flow): T<n>` task prose.
+- Spec artifact pointer (ADR 016): `flow complete` records one `artifacts` row (`kind = "spec"`, `sha256 = NULL`) with the archived spec path relative to the repo, resolved deterministically to a run, deduped, and fail-soft; no `SCHEMA_VERSION` change (stays 5).
 
 ## ADR Index (docs/adr/)
 - 001 Dogfood flow with context layer and Rust invariants.
@@ -43,3 +44,4 @@
 - 013 Raw ANSI in persistent queue logs and detached color forcing.
 - 014 Bounded parallel queue slots with atomic claims and per-repo exclusivity.
 - 015 Automatic version bumping on enqueue/complete and evidence-based SemVer classifier.
+- 016 Deterministic spec artifact pointer on `flow complete`.
