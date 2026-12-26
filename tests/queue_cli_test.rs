@@ -2700,3 +2700,208 @@ fn enqueue_graph_has_parity_with_queue_graph() {
         assert_eq!(jobs[1].depends_on_json, None);
     }
 }
+
+/// Synthetic monorepo inside the test's TempDir: `commons/ant` and the nested
+/// `flowstate` repo live under a root marked with `AGENTS.md`, while
+/// `sibling-repo` sits outside that monorepo root.
+struct Monorepo {
+    root: PathBuf,
+    ant: PathBuf,
+    flowstate: PathBuf,
+    sibling: PathBuf,
+}
+
+impl Monorepo {
+    fn new(env: &TestEnv) -> Self {
+        let base = env._dir.path();
+        let root = base.join("monorepo");
+        let ant = root.join("commons").join("ant");
+        let flowstate = root.join("flowstate");
+        let sibling = base.join("sibling-repo");
+        for dir in [&ant, &flowstate, &sibling] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("AGENTS.md"), "# monorepo\n").unwrap();
+        fs::write(flowstate.join("AGENTS.md"), "# flowstate\n").unwrap();
+        Self {
+            root,
+            ant,
+            flowstate,
+            sibling,
+        }
+    }
+
+    fn write_plan(&self, env: &TestEnv, name: &str, nodes: &[(&str, &Path)]) -> PathBuf {
+        let json_nodes: Vec<serde_json::Value> = nodes
+            .iter()
+            .map(|(label, repo)| {
+                serde_json::json!({
+                    "label": label,
+                    "repo": repo.display().to_string(),
+                    "args": ["history"]
+                })
+            })
+            .collect();
+        let plan = serde_json::json!({ "schema_version": 1, "nodes": json_nodes });
+        let path = env.state_dir.join(name);
+        fs::write(&path, plan.to_string()).unwrap();
+        path
+    }
+}
+
+fn graph_job_repos_by_label(env: &TestEnv) -> std::collections::HashMap<String, String> {
+    env.open_store()
+        .list_queue_jobs(usize::MAX)
+        .unwrap()
+        .into_iter()
+        .map(|job| (job.label.expect("labeled node"), job.repo_path))
+        .collect()
+}
+
+#[test]
+fn queue_graph_from_nested_monorepo_repo_accepts_cross_repo_plan() {
+    for (subcmd, graph_flag) in [("queue", "graph"), ("enqueue", "--graph")] {
+        let env = TestEnv::new();
+        let mono = Monorepo::new(&env);
+        let plan = mono.write_plan(
+            &env,
+            "cross-repo.json",
+            &[("ant", &mono.ant), ("flow", &mono.flowstate)],
+        );
+        let out = env.flow(
+            &mono.flowstate,
+            &[subcmd, graph_flag, plan.to_str().unwrap()],
+        );
+        assert!(
+            out.status.success(),
+            "{subcmd} {graph_flag} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("ant -> 1") && stdout.contains("flow -> 2"),
+            "unexpected mapping for {subcmd} {graph_flag}: {stdout}"
+        );
+
+        let by_label = graph_job_repos_by_label(&env);
+        assert_eq!(by_label.len(), 2);
+        assert_eq!(
+            by_label["ant"],
+            fs::canonicalize(&mono.ant).unwrap().display().to_string()
+        );
+        assert_eq!(
+            by_label["flow"],
+            fs::canonicalize(&mono.flowstate)
+                .unwrap()
+                .display()
+                .to_string()
+        );
+    }
+}
+
+#[test]
+fn queue_graph_from_nested_monorepo_repo_rejects_etc() {
+    let env = TestEnv::new();
+    let mono = Monorepo::new(&env);
+    let plan = mono.write_plan(
+        &env,
+        "etc.json",
+        &[("etc", Path::new("/etc")), ("flow", &mono.flowstate)],
+    );
+    let plan_str = plan.to_str().unwrap();
+
+    for cmd in [
+        vec!["queue", "graph", plan_str],
+        vec!["enqueue", "--graph", plan_str],
+    ] {
+        let out = env.flow(&mono.flowstate, &cmd);
+        assert!(!out.status.success(), "accepted /etc via {cmd:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("outside allowed roots"),
+            "unexpected stderr for {cmd:?}: {stderr}"
+        );
+    }
+    assert!(env
+        .open_store()
+        .list_queue_jobs(usize::MAX)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn queue_graph_explicit_allow_root_restricts_and_second_root_admits_sibling() {
+    for (subcmd, graph_flag) in [("queue", "graph"), ("enqueue", "--graph")] {
+        let env = TestEnv::new();
+        let mono = Monorepo::new(&env);
+        let plan = mono.write_plan(
+            &env,
+            "sibling.json",
+            &[("ant", &mono.ant), ("sibling", &mono.sibling)],
+        );
+        let plan_str = plan.to_str().unwrap();
+        let mono_str = mono.root.to_str().unwrap();
+        let flowstate_str = mono.flowstate.to_str().unwrap();
+        let sibling_str = mono.sibling.to_str().unwrap();
+
+        // Explicit --allow-root overrides ancestor monorepo discovery.
+        let narrow = env.flow(
+            &mono.flowstate,
+            &[subcmd, graph_flag, plan_str, "--allow-root", flowstate_str],
+        );
+        assert!(!narrow.status.success(), "{subcmd} {graph_flag} ignored --allow-root restriction");
+        assert!(
+            String::from_utf8_lossy(&narrow.stderr).contains("outside allowed roots"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&narrow.stderr)
+        );
+
+        // One explicit root restricts to that root only: sibling is rejected.
+        let one_root = env.flow(
+            &mono.flowstate,
+            &[subcmd, graph_flag, plan_str, "--allow-root", mono_str],
+        );
+        assert!(!one_root.status.success(), "{subcmd} {graph_flag} accepted sibling with one root");
+        assert!(
+            String::from_utf8_lossy(&one_root.stderr).contains("outside allowed roots"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&one_root.stderr)
+        );
+
+        // A second --allow-root admits the otherwise-rejected sibling repo.
+        let two_roots = env.flow(
+            &mono.flowstate,
+            &[
+                subcmd,
+                graph_flag,
+                plan_str,
+                "--allow-root",
+                mono_str,
+                "--allow-root",
+                sibling_str,
+            ],
+        );
+        assert!(
+            two_roots.status.success(),
+            "{subcmd} {graph_flag} with two roots failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&two_roots.stdout),
+            String::from_utf8_lossy(&two_roots.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&two_roots.stdout),
+            "ant -> 1\nsibling -> 2\n"
+        );
+
+        let by_label = graph_job_repos_by_label(&env);
+        assert_eq!(by_label.len(), 2);
+        assert_eq!(
+            by_label["ant"],
+            fs::canonicalize(&mono.ant).unwrap().display().to_string()
+        );
+        assert_eq!(
+            by_label["sibling"],
+            fs::canonicalize(&mono.sibling).unwrap().display().to_string()
+        );
+    }
+}
