@@ -136,11 +136,13 @@ pub fn compute_metrics(phases: &[StatsPhaseRow]) -> StatsMetrics {
         avg_ttft_ms,
         p50_ttft_ms,
         p95_ttft_ms,
-        cached_ratio: if prompt_sum > 0 {
-            cached_sum as f64 / prompt_sum as f64
-        } else {
-            0.0
-        },
+        // Providers use mixed cache-token semantics: OpenAI-style
+        // `prompt_tokens_details.cached_tokens` is a subset of `prompt_tokens`,
+        // whereas Anthropic/Gemini-style `cache_read_input_tokens` /
+        // `cached_content_token_count` are reported outside `input_tokens`.
+        // Clamping to [0.0, 1.0] keeps CACHE comparable across providers.
+        cached_ratio: (cached_sum.min(prompt_sum) as f64 / prompt_sum.max(1) as f64)
+            .clamp(0.0, 1.0),
         success_rate: completed as f64 / phase_count as f64,
         total_tokens,
         phase_count,
@@ -371,6 +373,85 @@ mod tests {
         assert!((m.avg_ttft_ms - 150.0).abs() < 1e-9);
         assert!((m.p50_ttft_ms - 100.0).abs() < 1e-9);
         assert!((m.p95_ttft_ms - 200.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cached_ratio_is_clamped_for_mixed_provider_cache_token_semantics() {
+        // Anthropic/Gemini report cache reads outside input_tokens, so cached > prompt.
+        let single = compute_metrics(&[phase(
+            "step",
+            "parmenide",
+            "completed",
+            "plan",
+            100,
+            892,
+            200,
+            0,
+            50,
+            1000,
+        )]);
+        assert_eq!(single.cached_ratio, 1.0);
+
+        // OpenAI-style subset phase plus an outside-prompt cache-read phase.
+        let mixed = vec![
+            phase(
+                "step",
+                "pi-dev",
+                "completed",
+                "plan_and_loop",
+                100,
+                20,
+                200,
+                0,
+                50,
+                1000,
+            ),
+            phase(
+                "step",
+                "parmenide",
+                "completed",
+                "plan_and_loop",
+                100,
+                1552,
+                200,
+                0,
+                50,
+                1000,
+            ),
+        ];
+        let m = compute_metrics(&mixed);
+        assert!(m.cached_ratio <= 1.0);
+        assert_eq!(m.cached_ratio, 1.0);
+
+        let report = build_report(&mixed, 30, "2026-12-26T00:00:00Z".into());
+        assert!(report.rows.iter().all(|r| r.metrics.cached_ratio <= 1.0));
+        assert!(report.by_mode.iter().all(|m| m.metrics.cached_ratio <= 1.0));
+        assert!(report.total.cached_ratio <= 1.0);
+
+        // A mixed group whose aggregate cached_sum stays below prompt_sum keeps cached/prompt.
+        let mixed_below = vec![
+            phase(
+                "step",
+                "parmenide",
+                "completed",
+                "loop",
+                100,
+                150,
+                200,
+                0,
+                50,
+                1000,
+            ),
+            phase("step", "agy", "completed", "loop", 100, 0, 200, 0, 50, 1000),
+        ];
+        assert_eq!(compute_metrics(&mixed_below).cached_ratio, 150.0 / 200.0);
+
+        // Zero prompt tokens with cached tokens must not divide by zero or exceed 1.0.
+        assert_eq!(
+            compute_metrics(&[phase("step", "agy", "completed", "loop", 0, 50, 0, 0, 0, 0)])
+                .cached_ratio,
+            0.0
+        );
     }
 
     #[test]
