@@ -100,6 +100,11 @@ First stable release of `flow` (`pi-flow`).
 
 ## [Unreleased]
 
+## [2.0.2] (2026-12-26)
+
+* release v2.0.2
+
+
 ## [1.4.0] (2026-12-25)
 
 * 09aaf1d chore(flow): complete remaining changes
