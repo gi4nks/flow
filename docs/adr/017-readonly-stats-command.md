@@ -15,64 +15,103 @@ coverage gaps. A built-in command needed to be deterministic, safe to run agains
 DB, and free of sensitive fields in its machine-readable output.
 
 ## Decision
-1. **No schema change and no writes** — `SCHEMA_VERSION` stays 5 and
+1. **Canonical window, no schema change and no writes** — `SCHEMA_VERSION` stays 5 and
    `src/store/schema.sql` is unchanged. `read_stats_snapshot_since(db_path, days)` in
    `src/store/mod.rs` opens SQLite once with `OpenFlags::SQLITE_OPEN_READ_ONLY` and
-   returns `StatsSnapshot { runs, phases }`. `days` must be `> 0`; the SQL
-   `created_at >= ?1` predicate is a coarse lexical prefilter with one day of margin,
-   and the exact instant cutoff (`Utc::now() - Duration::days(days)`) is applied in Rust
-   so `Z` and `+00:00` RFC3339 offsets are equivalent. `StatsRunRow` contains `id`,
-   `status`, `phase_runner` (first non-empty `phases.runner` by `phases.id`), and
-   `queue_args_json` (`args_json` of the lowest-`id` `queue` row linked by `run_id`).
-   `StatsPhaseUsageRow` adds `run_id` to phase name, runner, status, token counts, and
-   `llm_ttft_ms`/`llm_total_ms`, ordered by `phases.id`. No migrations, `CREATE INDEX`,
-   or pragma writes are performed.
-2. **Deterministic per-run model attribution** — `resolve_attribution` in
-   `src/cli/stats.rs` resolves a profile with strict precedence: (1) non-empty
-   `phase_runner` → `by_phase`; (2) `--profile <NAME>` or `--profile=<NAME>` from linked
-   `queue.args_json` (also JSON string or `{"profile": ...}` object forms) → `by_queue`;
-   (3) active profile from resolved config (`resolved.active_profile_name`, inferred) →
-   `by_default`. `profile_to_model` maps that profile to `profiles[name].model`, else
+   returns `StatsSnapshot { runs, phases }` for `runs.created_at >= now - days`
+   (`flow stats [--days N] [--json]`, default `30`, `N > 0`). The SQL `created_at >= ?1`
+   predicate is a coarse lexical prefilter with one day of margin; the exact instant
+   cutoff (`Utc::now() - Duration::days(days)`) is applied in Rust so `Z` and `+00:00`
+   RFC3339 offsets are equivalent. `StatsRunRow` contains `id`, `status`, `phase_runner`
+   (first non-empty `phases.runner` by `phases.id`), and `queue_args_json` (`args_json`
+   of the lowest-`id` `queue` row linked by `run_id`). `StatsPhaseUsageRow` adds `run_id`
+   to phase name, runner, status, token counts, and `llm_ttft_ms`/`llm_total_ms`,
+   ordered by `phases.id`. Job and status counts use ALL `runs` in the window. No
+   migrations, `CREATE INDEX`, or pragma writes are performed.
+2. **Canonical per-run model attribution** — `resolve_attribution` in `src/cli/stats.rs`
+   resolves a profile with strict precedence: (1) first non-empty `phases.runner` →
+   `by_phase`; (2) `--profile <NAME>` or `--profile=<NAME>` from linked `queue.args_json`
+   (array of args, JSON string, or `{"profile": ...}` object) → `by_queue`; (3) active
+   profile from resolved config (`resolved.active_profile_name`, inferred) →
+   `by_default`. `profile_to_model` maps that profile to `profiles[name].model` if set;
+   else `providers.parmenide.model` when the profile's runner is `pi-dev`; else
    `providers[provider].model` when the profile's runner or the profile name itself is
-   `native:<provider>`, else `unknown (<profile/runner>)`. Each phase is attributed to
-   its run's model (falling back to the active profile's model), so no run-level column
-   or schema migration is needed.
-3. **Deterministic aggregate math** — `build_report` groups runs by model into `models`
-   sorted by `jobs` desc then model name, plus an overall `total`. Run statuses are
-   classified into `completed`, `failed`, `stalled`, `cancelled`, `running` (any other
-   status → `running`). `jobs_pct = jobs / total_jobs`, `success_rate = completed / jobs`,
-   `failure_rate = (failed + stalled) / jobs`, `uncached_prompt_tokens =
-   prompt.saturating_sub(cached)`, and `cache_hit_ratio = (min(sum(cached_tokens),
-   sum(prompt_tokens)) / max(sum(prompt_tokens), 1)).clamp(0.0, 1.0)` (providers report
-   cache tokens either inside or outside `prompt_tokens`; bounding keeps `CACHE%`
-   comparable without altering subset cases). `total_tokens = sum(prompt + completion +
-   reasoning)` over all phases. All throughput aggregates use sum-of-numerators /
-   sum-of-denominators, never a mean of per-phase ratios.
-   - Eligibility: only `status == "completed"` phases with `completion_tokens > 0 &&
-     llm_total_ms > 0` contribute to throughput and TTFT aggregates.
+   `native:<provider>`; else `unknown (<profile.runner or profile name>)`. Canonical
+   labels for the standard config: `local-fast`/`pi-dev` and `local-native`/
+   `native:parmenide` both resolve to `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` (same
+   model, so their jobs aggregate together), `opencode` → `opencode-go/hy4-flash`,
+   `agy` → `gemini-helium-medium`. Each phase inherits its run's model (falling back to
+   the active profile's model), so no run-level column or schema migration is needed.
+3. **Canonical eligible-phase filter and aggregate math** — `build_report` groups runs
+   by model into `models` sorted by `jobs` desc then model name, plus an overall `total`.
+   Run statuses are classified into `completed`, `failed`, `stalled`, `cancelled`,
+   `running` (any other status → `running`). `jobs_pct = jobs / total_jobs`,
+   `success_rate = completed / jobs`, `failure_rate = (failed + stalled) / jobs` (also
+   on `total`). All token sums and throughput/TTFT aggregates use ONLY phases of runs in
+   the window with `status == 'completed' && completion_tokens > 0 && llm_total_ms > 0`
+   (the same eligible set for every token column and for throughput). All throughput
+   aggregates use sum-of-numerators / sum-of-denominators, never a mean of per-phase
+   ratios, multiplied by `1000` for ms→s:
    - `output_tps = sum(completion_tokens + reasoning_tokens) * 1000 /
-     sum(max(llm_total_ms - llm_ttft_ms, llm_total_ms))` — falls back to `llm_total_ms`
-     as the denominator when `llm_total_ms <= llm_ttft_ms`.
+     sum(max(llm_total_ms - llm_ttft_ms, 0))`, falling back to `sum(llm_total_ms)` as
+     the denominator when `sum(max(llm_total_ms - llm_ttft_ms, 0)) == 0`.
    - `total_tps = sum(prompt_tokens + completion_tokens + reasoning_tokens) * 1000 /
      sum(llm_total_ms)`, counting all prompt tokens (cached and uncached).
-   - `avg_ttft_ms` is the mean eligible `llm_ttft_ms` (`0.0` when none).
+   - `uncached_prompt_tokens = max(sum(prompt_tokens) - min(sum(cached_tokens),
+     sum(prompt_tokens)), 0)`, `cache_hit_ratio = (min(sum(cached_tokens),
+     sum(prompt_tokens)) / max(sum(prompt_tokens), 1)).clamp(0.0, 1.0)` (providers
+     report cache tokens either inside or outside `prompt_tokens`; bounding keeps
+     `CACHE%` comparable without altering subset cases), and
+     `total_tokens = sum(prompt_tokens + completion_tokens + reasoning_tokens)`.
+   - `avg_ttft_ms = sum(llm_ttft_ms) / phases_with_usage` (`0.0` when none).
 4. **Coverage and attribution guard** — `coverage` reports `phases_with_usage /
-   phase_count` over all phases in the window (eligible count over all phases, including
-   non-terminal and zero-usage ones), and `attribution` reports `by_phase`, `by_queue`,
-   `by_default` totals summing to `total.jobs`; every model row carries its own
-   `attribution` counts. When `phases_with_usage == 0`, `output_tps` and `total_tps` are
-   `None` (JSON `null`, human `-`) rather than `0.0`, so zero-usage adapters are never
+   phase_count` over all phases of runs in the window (eligible count over all phases,
+   including non-terminal and zero-usage ones), and `attribution` reports `by_phase`,
+   `by_queue`, `by_default` totals summing to `total.jobs`; every model row carries its
+   own `attribution` counts. When `phases_with_usage == 0`, `output_tps` and `total_tps`
+   are `None` (JSON `null`, human `-`) rather than `0.0`, so zero-usage adapters are never
    silently averaged as 0 tok/s.
-5. **CLI and output contract** — `Commands::Stats { days, json }` in `src/main.rs` uses
-   `--days` (default `30`, validated `> 0` by `parse_days`) and `--json`. The default
-   output replaces the old `(phase, runner)` and `by_mode` tables with a single aligned
-   table (one row per model plus `TOTAL`) with columns `MODEL`, `JOBS`, `%JOBS`,
-   `SUCCESS%`, `FAIL%`, `OUT TPS`, `TOT TPS`, `PROMPT`, `CACHED`, `CACHE%`, `AVG TTFT`,
-   and a `schema_version` banner on stderr. `--json` emits a pretty-printed, ANSI-free
-   payload even with `CLICOLOR_FORCE=1`:
-   `{ "schema_version": 2, "days": <i64>, "generated_at": <RFC3339>, "total": {...},
-   "models": [...], "coverage": {...}, "attribution": {...} }`, containing only metrics,
-   model labels, and counts — no paths, goals, or secrets.
+5. **CLI and JSON v2 field semantics** — `Commands::Stats { days, json }` in
+   `src/main.rs` uses `--days` (default `30`, validated `> 0` by `parse_days`) and
+   `--json`. The default output replaces the old `(phase, runner)` and `by_mode` tables
+   with a single aligned table (one row per model plus `TOTAL`) with columns `MODEL`,
+   `JOBS`, `%JOBS`, `SUCCESS%`, `FAIL%`, `OUT TPS`, `TOT TPS`, `PROMPT`, `CACHED`,
+   `CACHE%`, `AVG TTFT`, and a `schema_version` banner on stderr. `--json` emits a
+   pretty-printed, ANSI-free payload even with `CLICOLOR_FORCE=1` with
+   `"schema_version": 2`, `"days": <i64>`, `"generated_at": <RFC3339>`, `"total"`,
+   `"models"`, `"coverage"`, `"attribution"`. `total` has `jobs`, `completed`, `failed`,
+   `stalled`, `cancelled`, `running`, `success_rate`, `failure_rate`, `phases_with_usage`,
+   `phase_count`, plus flattened usage metrics (`output_tps`, `total_tps`,
+   `prompt_tokens`, `cached_tokens`, `uncached_prompt_tokens`, `cache_hit_ratio`,
+   `completion_tokens`, `reasoning_tokens`, `total_tokens`, `avg_ttft_ms`); each model
+   row adds `model`, `jobs_pct`, and its own `attribution` object. `models` is sorted by
+   `jobs` desc then `model` name. Payload contains only metrics, model labels, and
+   counts — no paths, goals, or secrets.
+
+## Shared parity fixture (flowstate contract)
+
+`tests/stats_parity_test.rs` is the deterministic 3-model fixture (6 runs, 7 phases,
+3 eligible) shared with flowstate `/api/stats`. Config: `providers.parmenide.model =
+"unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"`, `local-fast` → `pi-dev`, `local-native` →
+`native:parmenide`, `opencode` → `opencode-go/hy4-flash`, `agy` → `gemini-helium-medium`,
+active profile `local-fast`. Runs: `p_qwen_phase` completed (`by_phase`, local-fast),
+`p_qwen_queue` failed (`by_queue`, `--profile local-native`), `p_qwen_default` stalled
+(`by_default`), `p_oc_done` completed (`by_phase`, opencode), `p_oc_cancel` cancelled
+(`by_queue`, `"complete --profile opencode"`), `p_agy` running (`by_phase`, agy).
+Eligible phases: parmenide step `(p=1000, c=1500, o=400, r=100, ttft=200, total=1200)`
+→ output denom `1000` (cached > prompt); opencode plan `(800, 200, 500, 0, 100, 600)`
+→ denom `500`; opencode step `(200, 50, 300, 100, 100, 100)` → denom `0` (falls back
+to per-group `total_ms`). Other 4 phases are excluded (failed/running or zero completion
+and total ms).
+
+| Scope | Exact / rational expectations |
+| --- | --- |
+| Coverage | `phases_with_usage=3`, `phase_count=7`, `coverage=3/7` |
+| Attribution | `by_phase=3`, `by_queue=2`, `by_default=1` (sum = `total.jobs=6`) |
+| Total | `jobs=6`, `completed=2`, `failed=1`, `stalled=1`, `cancelled=1`, `running=1`, `success_rate=2/6`, `failure_rate=2/6`, `prompt_tokens=2000`, `cached_tokens=1750`, `uncached_prompt_tokens=250`, `cache_hit_ratio=1750/2000`, `completion_tokens=1200`, `reasoning_tokens=200`, `total_tokens=3400`, `output_tps=1400000/1500`, `total_tps=3400000/1900`, `avg_ttft_ms=400/3` |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M` | `jobs=3`, `jobs_pct=3/6`, `completed=1`, `failed=1`, `stalled=1`, `success_rate=1/3`, `failure_rate=2/3`, `attribution=(1,1,1)`, `prompt=1000`, `cached=1500`, `uncached=0`, `cache_hit_ratio=1.0`, `completion=400`, `reasoning=100`, `total_tokens=1500`, `output_tps=500.0`, `total_tps=1250.0`, `avg_ttft_ms=200.0` |
+| `opencode-go/hy4-flash` | `jobs=2`, `jobs_pct=2/6`, `completed=1`, `cancelled=1`, `success_rate=1/2`, `failure_rate=0.0`, `attribution=(1,1,0)`, `prompt=1000`, `cached=250`, `uncached=750`, `cache_hit_ratio=0.25`, `completion=800`, `reasoning=100`, `total_tokens=1900`, `output_tps=1800.0`, `total_tps=1900000/700`, `avg_ttft_ms=100.0` |
+| `gemini-helium-medium` | `jobs=1`, `jobs_pct=1/6`, `running=1`, `success_rate=0.0`, `failure_rate=0.0`, `attribution=(1,0,0)`, all usage metrics `0` / `null` tps, `avg_ttft_ms=0.0` |
 
 ## Consequences
 - Positive: job counts, success/failure rates, model throughput, TTFT, and telemetry
