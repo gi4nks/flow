@@ -5,7 +5,6 @@ use crate::error::FlowError;
 
 const EMBEDDED_PLAN: &str = include_str!("../prompts/plan.md");
 const EMBEDDED_STEP: &str = include_str!("../prompts/step.md");
-const EMBEDDED_HANDOFF: &str = include_str!("../prompts/handoff.md");
 const EMBEDDED_COMPLETE: &str = include_str!("../prompts/complete.md");
 const EMBEDDED_REPAIR: &str = include_str!("../prompts/repair.md");
 const EMBEDDED_ANALYZE: &str = include_str!("../prompts/analyze.md");
@@ -25,7 +24,6 @@ pub fn load_prompt_from(name: &str, override_dir: Option<&Path>) -> Result<Strin
     match name {
         "plan" => Ok(EMBEDDED_PLAN.to_string()),
         "step" => Ok(EMBEDDED_STEP.to_string()),
-        "handoff" => Ok(EMBEDDED_HANDOFF.to_string()),
         "complete" => Ok(EMBEDDED_COMPLETE.to_string()),
         "repair" => Ok(EMBEDDED_REPAIR.to_string()),
         "analyze" => Ok(EMBEDDED_ANALYZE.to_string()),
@@ -59,7 +57,6 @@ mod tests {
         for name in [
             "plan",
             "step",
-            "handoff",
             "complete",
             "repair",
             "analyze",
