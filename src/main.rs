@@ -184,6 +184,9 @@ pub enum Commands {
         /// Emit a cross-repo graph plan JSON file instead of a Markdown report
         #[arg(long)]
         graph: bool,
+        /// Cap tool-calling turns during read-only analysis (for faster runs)
+        #[arg(long = "max-turns", value_name = "N")]
+        max_turns: Option<usize>,
     },
     /// Refine a vague idea via 1-shot Q&A into a precise flow goal
     Craft {
@@ -503,9 +506,18 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             out,
             profile,
             graph,
+            max_turns,
         }) => {
-            cli::analyze::run_with_options(global_path.as_deref(), &cwd, query, out, profile, graph)
-                .await
+            cli::analyze::run_with_options(
+                global_path.as_deref(),
+                &cwd,
+                query,
+                out,
+                profile,
+                graph,
+                max_turns,
+            )
+            .await
         }
         Some(Commands::Craft { idea, profile }) => {
             cli::craft::run(global_path.as_deref(), cwd, idea, profile).await
@@ -1021,11 +1033,13 @@ mod tests {
                 out,
                 profile,
                 graph,
+                max_turns,
             }) => {
                 assert_eq!(query, "map repo dependencies");
                 assert!(out.is_none());
                 assert!(profile.is_none());
                 assert!(!graph);
+                assert!(max_turns.is_none());
             }
             other => panic!("expected Analyze, got {other:?}"),
         }
@@ -1039,6 +1053,8 @@ mod tests {
             "graph.json",
             "--profile",
             "agy",
+            "--max-turns",
+            "6",
         ])
         .unwrap();
         match with_graph.command {
@@ -1047,11 +1063,13 @@ mod tests {
                 out,
                 profile,
                 graph,
+                max_turns,
             }) => {
                 assert_eq!(query, "plan cross-repo rollout");
                 assert_eq!(out.as_deref(), Some(std::path::Path::new("graph.json")));
                 assert_eq!(profile.as_deref(), Some("agy"));
                 assert!(graph);
+                assert_eq!(max_turns, Some(6));
             }
             other => panic!("expected Analyze, got {other:?}"),
         }

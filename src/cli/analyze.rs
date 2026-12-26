@@ -13,7 +13,7 @@ use crate::prompts::load_prompt;
 use crate::runners::PhaseKind;
 use crate::ui::{color, format_duration, format_phase_banner, format_startup_header_with_details};
 
-use super::{run_readonly_prompt, run_readonly_prompt_silent};
+use super::{run_readonly_prompt_silent_with_turns, run_readonly_prompt_with_turns};
 
 /// Extract the single graph-plan JSON document from an analysis response.
 /// Prefers a fenced ```json block and falls back to a bare JSON object.
@@ -132,6 +132,7 @@ pub async fn run_with_options(
     out: Option<PathBuf>,
     profile: Option<String>,
     graph: bool,
+    max_turns: Option<usize>,
 ) -> Result<(), FlowError> {
     let mut resolved = load_resolved_config(global_path, cwd)?;
     apply_profile_override(&mut resolved, profile)?;
@@ -173,10 +174,12 @@ pub async fn run_with_options(
     );
     let timeout_sec = timeout_sec_for_phase(&resolved, PhaseKind::Plan);
     let output_text = if graph {
-        let raw = run_readonly_prompt_silent(&router, cwd, prompt, timeout_sec).await?;
+        let raw =
+            run_readonly_prompt_silent_with_turns(&router, cwd, prompt, timeout_sec, max_turns)
+                .await?;
         build_graph_plan(&raw)?
     } else {
-        run_readonly_prompt(&router, cwd, prompt, timeout_sec).await?
+        run_readonly_prompt_with_turns(&router, cwd, prompt, timeout_sec, max_turns).await?
     };
 
     emit(format!(

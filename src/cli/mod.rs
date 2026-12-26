@@ -257,7 +257,17 @@ pub async fn run_readonly_prompt(
     prompt: String,
     timeout_sec: u64,
 ) -> Result<String, FlowError> {
-    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, true).await
+    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, true, None).await
+}
+
+pub async fn run_readonly_prompt_with_turns(
+    router: &PhaseRouter,
+    repo_dir: &Path,
+    prompt: String,
+    timeout_sec: u64,
+    max_turns: Option<usize>,
+) -> Result<String, FlowError> {
+    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, true, max_turns).await
 }
 
 /// Same read-only `PhaseRequest`, but suppresses stdout event rendering so a
@@ -268,7 +278,17 @@ pub async fn run_readonly_prompt_silent(
     prompt: String,
     timeout_sec: u64,
 ) -> Result<String, FlowError> {
-    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, false).await
+    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, false, None).await
+}
+
+pub async fn run_readonly_prompt_silent_with_turns(
+    router: &PhaseRouter,
+    repo_dir: &Path,
+    prompt: String,
+    timeout_sec: u64,
+    max_turns: Option<usize>,
+) -> Result<String, FlowError> {
+    run_readonly_prompt_with_render(router, repo_dir, prompt, timeout_sec, false, max_turns).await
 }
 
 async fn run_readonly_prompt_with_render(
@@ -277,6 +297,7 @@ async fn run_readonly_prompt_with_render(
     prompt: String,
     timeout_sec: u64,
     render: bool,
+    max_turns: Option<usize>,
 ) -> Result<String, FlowError> {
     let (tx, rx) = tokio::sync::mpsc::channel(256);
     let render_handle = if render {
@@ -299,7 +320,7 @@ async fn run_readonly_prompt_with_render(
                 tool_access: ToolAccess::ReadOnly,
                 thinking: Some("low".to_string()),
                 timeout_sec,
-                max_turns: None,
+                max_turns,
             },
             tx,
         )
