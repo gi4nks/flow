@@ -123,7 +123,7 @@ print(json.dumps({"type": "message_update", "assistantMessageEvent": {"type": "t
         assert_eq!(flag_value("--tools"), Some("read"));
         assert_eq!(lines.iter().filter(|&&l| l == "--tools").count(), 1);
         assert_eq!(flag_value("--mode"), Some("json"));
-        assert_eq!(flag_value("--thinking"), Some("low"));
+        assert_eq!(flag_value("--thinking"), Some("minimal"));
         for flag in ["--no-skills", "--no-extensions", "--no-mcp"] {
             assert!(lines.contains(&flag), "missing {flag} in {lines:?}");
         }

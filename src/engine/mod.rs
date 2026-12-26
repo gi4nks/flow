@@ -835,8 +835,13 @@ async fn run_loop_and_handoff(
                             ))
                         );
                     }
+                    // Tick against the current on-disk PLAN.md, not a possibly
+                    // stale cached raw string (agent or --resume may have updated it),
+                    // so the remaining task count always decreases on Verify pass.
+                    let fresh_plan_raw = std::fs::read_to_string(plan_path)
+                        .unwrap_or_else(|_| cached_plan.0.clone());
                     if let Ok((new_raw, new_doc)) =
-                        plan_io::tick_task_in_doc(plan_path, &cached_plan.0, next)
+                        plan_io::tick_task_in_doc(plan_path, &fresh_plan_raw, next)
                     {
                         after = new_doc.count_remaining();
                         let next_label = new_doc
