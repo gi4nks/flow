@@ -315,19 +315,6 @@ async fn run_plan_phase(
             &ctx_opts.max_files_per_step.max(1).to_string(),
         )
         .replace("{{PLAN_GRANULARITY}}", granularity_hint);
-    let (static_prefix, goal_tail) = match rendered.split_once("Requirement:") {
-        Some((prefix, tail)) => (prefix.trim_end().to_string(), Some(tail.to_string())),
-        None => (rendered, None),
-    };
-    let mut prompt = static_prefix;
-    if let Some(ctx_layer) =
-        crate::context::layer::load_context_index(&opts.repo_dir, &ctx_opts.project_config.context)
-    {
-        prompt.push_str(&format!("\n\n## Context Layer\n{ctx_layer}"));
-    }
-    if let Some(file_map) = repo_file_map(&opts.repo_dir, 120).await {
-        prompt.push_str(&format!("\n\n## Repository Files\n{file_map}"));
-    }
     // Invoke memory_cmd hook to inject historical context before the goal.
     let hook_ctx = HookContext {
         repo_dir: Some(&opts.repo_dir),
@@ -335,19 +322,22 @@ async fn run_plan_phase(
         goal: Some(goal),
     };
     let memory_outcome = run_hook_with_context(&ctx_opts.hooks.memory_cmd, &hook_ctx).await;
-    if memory_outcome.allowed && !memory_outcome.output.trim().is_empty() {
-        prompt.push_str(&format!(
-            "\n\n## Historical Context\n{}",
+    let historical_context = if memory_outcome.allowed && !memory_outcome.output.trim().is_empty() {
+        Some(format!(
+            "## Historical Context\n{}",
             memory_outcome.output.trim()
-        ));
-    }
-    if let Some(tail) = goal_tail {
-        prompt.push_str(&format!("\n\nRequirement:{tail}").replace("$@", goal));
-    } else if prompt.contains("$@") {
-        prompt = prompt.replace("$@", goal);
+        ))
     } else {
-        prompt.push_str(&format!("\n\nRequirement:\n{goal}"));
-    }
+        None
+    };
+    let prompt = crate::context::layer::render_prompt_with_context(
+        &opts.repo_dir,
+        &ctx_opts.project_config.context,
+        &rendered,
+        historical_context.as_deref(),
+        goal,
+    )
+    .await;
     timings.pack_ms += pack_started.elapsed().as_millis() as u64;
 
     let (staged_dir, disable_defaults) = stage_skills_for_query(ctx_opts, goal, skill_index)?;
@@ -1620,48 +1610,6 @@ async fn invoke_phase(
         stats.abort_reason = Some(aborted);
     }
     Ok(stats)
-}
-
-async fn repo_file_map(repo_dir: &Path, limit: usize) -> Option<String> {
-    let mut child = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(repo_dir)
-        .args(["ls-files"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let stdout_fut = crate::runners::tools::drain_limited(child.stdout.take(), 256 * 1024);
-    let wait_fut = child.wait();
-    let (stdout, status) = tokio::time::timeout(Duration::from_secs(15), async {
-        (stdout_fut.await, wait_fut.await)
-    })
-    .await
-    .ok()?;
-    if !status.ok()?.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&stdout);
-    let files: Vec<&str> = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && *l != "PLAN.md" && *l != "PROGRESS.md")
-        .collect();
-    if files.is_empty() {
-        return None;
-    }
-    // Deterministic alphabetical order (no goal-based ranking) so the PLAN
-    // prompt keeps a stable prefix for KV cache reuse across runs.
-    let total = files.len();
-    let mut sorted: Vec<&str> = files;
-    sorted.sort_unstable();
-    let shown: Vec<&str> = sorted.iter().copied().take(limit).collect();
-    let mut text = shown.join("\n");
-    if total > limit {
-        text.push_str(&format!("\n... ({} more files)", total - limit));
-    }
-    Some(text)
 }
 
 /// Maximum bytes retained from each of stdout and stderr of the verify
