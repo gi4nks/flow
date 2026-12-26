@@ -111,6 +111,118 @@ fn assert_num(actual: f64, expected: f64, label: &str) {
     );
 }
 
+fn assert_exact_keys(value: &Value, expected: &[&str], label: &str) {
+    let obj = value
+        .as_object()
+        .unwrap_or_else(|| panic!("{label} must be an object"));
+    let mut actual: Vec<&str> = obj.keys().map(String::as_str).collect();
+    actual.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "{label} exact key set");
+}
+
+/// Canonical `flow stats --json` v2 / contract `1.0.0` shape shared with
+/// flowstate `GET /api/stats`.
+fn assert_canonical_shape(report: &Value) {
+    assert_exact_keys(
+        report,
+        &[
+            "schema_version",
+            "contract_version",
+            "days",
+            "generated_at",
+            "coverage",
+            "attribution",
+            "total",
+            "models",
+        ],
+        "top level",
+    );
+    assert_eq!(report["contract_version"], "1.0.0");
+    assert!(
+        report["coverage"].is_f64(),
+        "coverage must be a scalar number: {}",
+        report["coverage"]
+    );
+    let attribution_keys = &["by_phase", "by_queue", "by_default"];
+    assert_exact_keys(&report["attribution"], attribution_keys, "attribution");
+
+    let total = &report["total"];
+    assert_exact_keys(
+        total,
+        &[
+            "jobs",
+            "jobs_pct",
+            "completed",
+            "failed",
+            "stalled",
+            "cancelled",
+            "running",
+            "success_rate",
+            "failure_rate",
+            "output_tps",
+            "total_tps",
+            "prompt_tokens",
+            "cached_tokens",
+            "uncached_prompt_tokens",
+            "cache_hit_ratio",
+            "completion_tokens",
+            "reasoning_tokens",
+            "total_tokens",
+            "avg_ttft_ms",
+            "phases_with_usage",
+            "phase_count",
+            "attribution",
+        ],
+        "total",
+    );
+    assert_num(num(total, "jobs_pct"), 1.0, "total jobs_pct");
+    assert_exact_keys(&total["attribution"], attribution_keys, "total.attribution");
+    assert_eq!(
+        total["attribution"], report["attribution"],
+        "total.attribution must equal top-level attribution"
+    );
+    let total_coverage = total["phases_with_usage"].as_u64().unwrap() as f64
+        / total["phase_count"].as_u64().unwrap() as f64;
+    assert_num(num(report, "coverage"), total_coverage, "scalar coverage");
+
+    let models = report["models"].as_array().expect("models array");
+    for (i, model) in models.iter().enumerate() {
+        let label = format!("models[{i}]");
+        assert_exact_keys(
+            model,
+            &[
+                "model",
+                "jobs",
+                "jobs_pct",
+                "completed",
+                "failed",
+                "stalled",
+                "cancelled",
+                "running",
+                "success_rate",
+                "failure_rate",
+                "output_tps",
+                "total_tps",
+                "prompt_tokens",
+                "cached_tokens",
+                "uncached_prompt_tokens",
+                "cache_hit_ratio",
+                "completion_tokens",
+                "reasoning_tokens",
+                "total_tokens",
+                "avg_ttft_ms",
+                "attribution",
+                "phases_with_usage",
+                "phase_count",
+            ],
+            &label,
+        );
+        assert_exact_keys(&model["attribution"], attribution_keys, &format!("{label}.attribution"));
+    }
+}
+
 struct ExpectedUsage {
     prompt: u64,
     cached: u64,
@@ -322,11 +434,10 @@ fn stats_parity_fixture_matches_canonical_shared_expectations() {
     assert!(!stdout.contains("SECRET_PARITY_GOAL"), "JSON leaked goal");
     let report: Value = serde_json::from_str(&stdout).expect("valid JSON stdout");
 
+    assert_canonical_shape(&report);
     assert_eq!(report["schema_version"], 2);
     assert_eq!(report["days"], 30);
-    assert_eq!(report["coverage"]["phases_with_usage"], 3);
-    assert_eq!(report["coverage"]["phase_count"], 7);
-    assert_num(num(&report["coverage"], "coverage"), 3.0 / 7.0, "coverage");
+    assert_num(num(&report, "coverage"), 3.0 / 7.0, "scalar coverage");
     assert_eq!(report["attribution"]["by_phase"], 3);
     assert_eq!(report["attribution"]["by_queue"], 2);
     assert_eq!(report["attribution"]["by_default"], 1);
@@ -342,6 +453,12 @@ fn stats_parity_fixture_matches_canonical_shared_expectations() {
     assert_num(num(total, "failure_rate"), 2.0 / 6.0, "total failure_rate");
     assert_eq!(total["phases_with_usage"], 3);
     assert_eq!(total["phase_count"], 7);
+    assert_num(
+        total["phases_with_usage"].as_u64().unwrap() as f64
+            / total["phase_count"].as_u64().unwrap() as f64,
+        3.0 / 7.0,
+        "total coverage",
+    );
     assert_usage(
         total,
         &ExpectedUsage {
@@ -482,4 +599,36 @@ fn stats_parity_fixture_matches_canonical_shared_expectations() {
         },
         "agy",
     );
+
+    let phase_coverage = |row: &Value| {
+        row["phases_with_usage"].as_u64().unwrap() as f64
+            / row["phase_count"].as_u64().unwrap() as f64
+    };
+    assert_eq!(
+        (
+            models[0]["phases_with_usage"].as_u64(),
+            models[0]["phase_count"].as_u64()
+        ),
+        (Some(1), Some(2)),
+        "parmenide phase counts"
+    );
+    assert_num(phase_coverage(&models[0]), 1.0 / 2.0, "parmenide coverage");
+    assert_eq!(
+        (
+            models[1]["phases_with_usage"].as_u64(),
+            models[1]["phase_count"].as_u64()
+        ),
+        (Some(2), Some(4)),
+        "opencode phase counts"
+    );
+    assert_num(phase_coverage(&models[1]), 2.0 / 4.0, "opencode coverage");
+    assert_eq!(
+        (
+            models[2]["phases_with_usage"].as_u64(),
+            models[2]["phase_count"].as_u64()
+        ),
+        (Some(0), Some(1)),
+        "agy phase counts"
+    );
+    assert_num(phase_coverage(&models[2]), 0.0 / 1.0, "agy coverage");
 }
