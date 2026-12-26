@@ -128,11 +128,6 @@ pub struct EnqueueOptions {
     pub after: Option<String>,
 }
 
-/// Temporary shim; delegates to `enqueue_with_options` with default options.
-pub fn enqueue(global_path: Option<&Path>, cwd: &Path, args: &[String]) -> Result<i64, FlowError> {
-    enqueue_with_options(global_path, cwd, args, &EnqueueOptions::default())
-}
-
 pub fn enqueue_with_options(
     global_path: Option<&Path>,
     cwd: &Path,
@@ -149,11 +144,6 @@ pub fn enqueue_with_options(
     let id = enqueue_in_store_with_options(&store, cwd, args, options)?;
     write_stdout_line(&id.to_string())?;
     Ok(id)
-}
-
-/// Temporary shim; delegates to `enqueue_in_store_with_options` with default options.
-pub fn enqueue_in_store(store: &RunStore, cwd: &Path, args: &[String]) -> Result<i64, FlowError> {
-    enqueue_in_store_with_options(store, cwd, args, &EnqueueOptions::default())
 }
 
 pub fn enqueue_in_store_with_options(
@@ -1959,12 +1949,20 @@ mod tests {
         (dir, store)
     }
 
+    fn enqueue_in_store_default(
+        store: &RunStore,
+        cwd: &Path,
+        args: &[String],
+    ) -> Result<i64, FlowError> {
+        enqueue_in_store_with_options(store, cwd, args, &EnqueueOptions::default())
+    }
+
     #[test]
     fn enqueue_rejects_empty_args_and_invalid_repo() {
         let (dir, store) = open_test_store();
-        assert!(enqueue_in_store(&store, dir.path(), &[]).is_err());
+        assert!(enqueue_in_store_default(&store, dir.path(), &[]).is_err());
         let missing = dir.path().join("does-not-exist");
-        assert!(enqueue_in_store(&store, &missing, &["history".into()]).is_err());
+        assert!(enqueue_in_store_default(&store, &missing, &["history".into()]).is_err());
     }
 
     #[test]
@@ -1977,7 +1975,7 @@ mod tests {
             "--dry-run".to_string(),
             "goal".to_string(),
         ];
-        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+        let id = enqueue_in_store_default(&store, &repo, &args).unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
         assert_eq!(
             job.repo_path,
@@ -1997,7 +1995,7 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
 
         let args = vec!["--complete".to_string(), "ship it".to_string()];
-        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+        let id = enqueue_in_store_default(&store, &repo, &args).unwrap();
         let job = store.get_queue_job(id).unwrap().unwrap();
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&job.args_json).unwrap(),
@@ -2011,7 +2009,7 @@ mod tests {
             "minor".to_string(),
             "ship it".to_string(),
         ];
-        let explicit_id = enqueue_in_store(&store, &repo, &explicit).unwrap();
+        let explicit_id = enqueue_in_store_default(&store, &repo, &explicit).unwrap();
         let explicit_job = store.get_queue_job(explicit_id).unwrap().unwrap();
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&explicit_job.args_json).unwrap(),
@@ -2091,7 +2089,7 @@ mod tests {
     #[test]
     fn cancel_handles_pending_missing_and_non_pending() {
         let (dir, store) = open_test_store();
-        let id = enqueue_in_store(&store, dir.path(), &["history".into()]).unwrap();
+        let id = enqueue_in_store_default(&store, dir.path(), &["history".into()]).unwrap();
         cancel_in_store(&store, id).unwrap();
         assert_eq!(
             store.get_queue_job(id).unwrap().unwrap().status,
@@ -2111,7 +2109,7 @@ mod tests {
             "--dry-run".to_string(),
             "$(id)".to_string(),
         ];
-        let id = enqueue_in_store(&store, &repo, &args).unwrap();
+        let id = enqueue_in_store_default(&store, &repo, &args).unwrap();
 
         assert!(retry_in_store(&store, 9999).is_err());
         assert!(retry_in_store(&store, id).is_err());
@@ -2150,25 +2148,26 @@ mod tests {
         fs::create_dir_all(&repo_a).unwrap();
         fs::create_dir_all(&repo_b).unwrap();
 
-        let stale = enqueue_in_store(&store, &repo_a, &["-c".into(), "exit 0".into()]).unwrap();
+        let stale =
+            enqueue_in_store_default(&store, &repo_a, &["-c".into(), "exit 0".into()]).unwrap();
         assert!(store.mark_queue_job_running(stale, "old.log").unwrap());
 
         // Job 1 (repo A): fails
-        let j1 = enqueue_in_store(
+        let j1 = enqueue_in_store_default(
             &store,
             &repo_a,
             &["-c".into(), "echo fail-a $FLOW_QUEUE_JOB_ID; exit 3".into()],
         )
         .unwrap();
         // Job 2 (repo A): should be skipped due to --stop-on-fail scoped to repo A
-        let j2 = enqueue_in_store(
+        let j2 = enqueue_in_store_default(
             &store,
             &repo_a,
             &["-c".into(), "echo should-not-run".into()],
         )
         .unwrap();
         // Job 3 (repo B): should still run and succeed
-        let j3 = enqueue_in_store(
+        let j3 = enqueue_in_store_default(
             &store,
             &repo_b,
             &["-c".into(), "echo ok-b $FLOW_QUEUE_JOB_ID; pwd".into()],
@@ -2318,7 +2317,8 @@ mod tests {
         let raw_log = "\x1b[1;32mout\x1b[0m\n\x1b[1;31merr\x1b[0m\n";
 
         let (dir, store) = open_test_store();
-        let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+        let id =
+            enqueue_in_store_default(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
         run_queue_with_exe_options(
             &store,
             dir.path(),
@@ -2335,7 +2335,8 @@ mod tests {
         assert_eq!(fs::read_to_string(job.log_path.unwrap()).unwrap(), raw_log);
 
         let (dir, store) = open_test_store();
-        let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+        let id =
+            enqueue_in_store_default(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
         run_queue_with_exe_options(
             &store,
             dir.path(),
@@ -2413,7 +2414,8 @@ mod tests {
             let (dir, store) = open_test_store();
             let logs_dir = dir.path().join("queue-logs");
             fs::create_dir_all(&logs_dir).unwrap();
-            let id = enqueue_in_store(&store, dir.path(), &["-c".into(), script.into()]).unwrap();
+            let id = enqueue_in_store_default(&store, dir.path(), &["-c".into(), script.into()])
+                .unwrap();
             let job = store.get_queue_job(id).unwrap().unwrap();
             assert!(execute_job(&store, &logs_dir, Path::new("/bin/sh"), &job, true, 0).unwrap());
             let job = store.get_queue_job(id).unwrap().unwrap();
@@ -2430,7 +2432,8 @@ mod tests {
             let logs_dir = dir.path().join("queue-logs");
             fs::create_dir_all(&logs_dir).unwrap();
             let id =
-                enqueue_in_store(&store, dir.path(), &["-c".into(), "sleep 30".into()]).unwrap();
+                enqueue_in_store_default(&store, dir.path(), &["-c".into(), "sleep 30".into()])
+                    .unwrap();
             let job = store.get_queue_job(id).unwrap().unwrap();
             let ok = execute_job(&store, &logs_dir, Path::new("/bin/sh"), &job, quiet, 1).unwrap();
             assert!(!ok);
@@ -2448,7 +2451,8 @@ mod tests {
             let logs_dir = dir.path().join("queue-logs");
             fs::create_dir_all(&logs_dir).unwrap();
             let id =
-                enqueue_in_store(&store, dir.path(), &["-c".into(), "sleep 30".into()]).unwrap();
+                enqueue_in_store_default(&store, dir.path(), &["-c".into(), "sleep 30".into()])
+                    .unwrap();
             let job = store.get_queue_job(id).unwrap().unwrap();
 
             let worker_store = store.clone();
@@ -2607,7 +2611,7 @@ mod tests {
         let logs_dir = dir.path().join("queue-logs");
         fs::create_dir_all(&logs_dir).unwrap();
 
-        let first = enqueue_in_store(
+        let first = enqueue_in_store_default(
             &store,
             &repo,
             &["-c".into(), "echo claimed-$FLOW_QUEUE_JOB_ID".into()],
@@ -2637,7 +2641,8 @@ mod tests {
             .unwrap()
             .contains(&format!("claimed-{first}")));
 
-        let second = enqueue_in_store(&store, &repo, &["-c".into(), "echo late".into()]).unwrap();
+        let second =
+            enqueue_in_store_default(&store, &repo, &["-c".into(), "echo late".into()]).unwrap();
         let claimed_second = store
             .claim_next_pending_job(&HashSet::new())
             .unwrap()
@@ -2684,8 +2689,8 @@ mod tests {
             start_a.display(),
             done_b.display()
         );
-        let id_a = enqueue_in_store(&store, &repo_a, &["-c".into(), script_a]).unwrap();
-        let id_b = enqueue_in_store(&store, &repo_b, &["-c".into(), script_b]).unwrap();
+        let id_a = enqueue_in_store_default(&store, &repo_a, &["-c".into(), script_a]).unwrap();
+        let id_b = enqueue_in_store_default(&store, &repo_b, &["-c".into(), script_b]).unwrap();
 
         run_queue_with_exe_options(
             &store,
@@ -2730,8 +2735,9 @@ mod tests {
             done_first.display(),
             done_second.display()
         );
-        let first = enqueue_in_store(&store, &repo, &["-c".into(), script_first]).unwrap();
-        let second = enqueue_in_store(&store, &repo, &["-c".into(), script_second]).unwrap();
+        let first = enqueue_in_store_default(&store, &repo, &["-c".into(), script_first]).unwrap();
+        let second =
+            enqueue_in_store_default(&store, &repo, &["-c".into(), script_second]).unwrap();
 
         run_queue_with_exe_options(
             &store,
@@ -2761,7 +2767,7 @@ mod tests {
         fs::create_dir_all(&repo_b).unwrap();
         let order = dir.path().join("order");
 
-        let j1 = enqueue_in_store(
+        let j1 = enqueue_in_store_default(
             &store,
             &repo_a,
             &[
@@ -2770,13 +2776,13 @@ mod tests {
             ],
         )
         .unwrap();
-        let j2 = enqueue_in_store(
+        let j2 = enqueue_in_store_default(
             &store,
             &repo_a,
             &["-c".into(), format!("echo two >> '{}'", order.display())],
         )
         .unwrap();
-        let j3 = enqueue_in_store(
+        let j3 = enqueue_in_store_default(
             &store,
             &repo_b,
             &["-c".into(), format!("echo three >> '{}'", order.display())],
@@ -2876,8 +2882,8 @@ mod tests {
         let (dir, store) = open_test_store();
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let j1 = enqueue_in_store(&store, &repo, &["history".into()]).unwrap();
-        let j2 = enqueue_in_store(&store, &repo, &["history".into()]).unwrap();
+        let j1 = enqueue_in_store_default(&store, &repo, &["history".into()]).unwrap();
+        let j2 = enqueue_in_store_default(&store, &repo, &["history".into()]).unwrap();
 
         let id = enqueue_in_store_with_options(
             &store,
@@ -2986,7 +2992,7 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("did not complete (failed)"));
 
-        let cancelled = enqueue_in_store(&store, &repo, &args).unwrap();
+        let cancelled = enqueue_in_store_default(&store, &repo, &args).unwrap();
         store.cancel_queue_job(cancelled).unwrap();
         assert!(enqueue_in_store_with_options(
             &store,
@@ -3002,7 +3008,7 @@ mod tests {
         let (dir, store) = open_test_store();
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
-        let dep = enqueue_in_store(&store, &repo, &["history".into()]).unwrap();
+        let dep = enqueue_in_store_default(&store, &repo, &["history".into()]).unwrap();
         let failed = enqueue_in_store_with_options(
             &store,
             &repo,

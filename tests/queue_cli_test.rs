@@ -75,7 +75,26 @@ impl TestEnv {
     }
 
     fn enqueue(&self, cwd: &Path, trailing: &[&str]) -> i64 {
-        let mut args = vec!["enqueue", "--"];
+        self.enqueue_with_options(cwd, None, None, trailing)
+    }
+
+    fn enqueue_with_options(
+        &self,
+        cwd: &Path,
+        label: Option<&str>,
+        after: Option<&str>,
+        trailing: &[&str],
+    ) -> i64 {
+        let mut args = vec!["enqueue"];
+        if let Some(label) = label {
+            args.push("--label");
+            args.push(label);
+        }
+        if let Some(after) = after {
+            args.push("--after");
+            args.push(after);
+        }
+        args.push("--");
         args.extend_from_slice(trailing);
         let out = self.flow(cwd, &args);
         assert!(
@@ -1537,6 +1556,8 @@ fn assert_queue_job_json_fields(job: &serde_json::Value) {
         "started_at",
         "finished_at",
         "last_error",
+        "label",
+        "depends_on_json",
     ] {
         assert!(
             job.get(key).is_some(),
@@ -2116,4 +2137,566 @@ fn queue_run_rejects_invalid_slots_and_accepts_valid_slots() {
     let store = env.open_store();
     assert_eq!(store.get_queue_job(id_a).unwrap().unwrap().status, "done");
     assert_eq!(store.get_queue_job(id_b).unwrap().unwrap().status, "done");
+}
+
+fn parse_timestamp(value: &str) -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::DateTime::parse_from_rfc3339(value).expect("valid RFC3339 timestamp")
+}
+
+fn assert_ran_after(dependent: &flow::store::QueueJob, dependency_finished: Option<&str>) {
+    let started = parse_timestamp(dependent.started_at.as_deref().expect("started_at"));
+    let finished = parse_timestamp(dependency_finished.expect("dependency finished_at"));
+    // Allow small CLOCK_REALTIME jitter between threads; strict ordering is
+    // enforced by the marker files each dependency writes before exiting.
+    assert!(
+        started + chrono::Duration::seconds(1) >= finished,
+        "dependent started ({started}) before dependency finished ({finished})"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn dependency_after_two_ids_waits_for_both_done() {
+    use flow::cli::queue::run_queue_with_exe_options;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let dep_a_done = env.state_dir.join("dep-a-done");
+    let dep_b_done = env.state_dir.join("dep-b-done");
+    let dependent_done = env.state_dir.join("dependent-done");
+
+    let script_a = format!("sleep 0.1; echo done > '{}'", dep_a_done.display());
+    let script_b = format!("sleep 0.25; echo done > '{}'", dep_b_done.display());
+    let script_dependent = format!(
+        "[ -f '{}' ] || exit 9; [ -f '{}' ] || exit 9; echo done > '{}'",
+        dep_a_done.display(),
+        dep_b_done.display(),
+        dependent_done.display()
+    );
+
+    let id_a = env.enqueue_with_options(&env.repo_a, Some("root-a"), None, &["-c", &script_a]);
+    let id_b = env.enqueue_with_options(&env.repo_b, Some("root-b"), None, &["-c", &script_b]);
+    let id_dependent = env.enqueue_with_options(
+        &env.repo_a,
+        Some("combined"),
+        Some(&format!("{id_a},{id_b}")),
+        &["-c", &script_dependent],
+    );
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        false,
+        false,
+        true,
+        0,
+        2,
+    )
+    .unwrap();
+
+    for id in [id_a, id_b, id_dependent] {
+        let job = store.get_queue_job(id).unwrap().unwrap();
+        assert_eq!(
+            job.status, "done",
+            "job #{id} last_error={:?}",
+            job.last_error
+        );
+    }
+    let dep_a = store.get_queue_job(id_a).unwrap().unwrap();
+    let dep_b = store.get_queue_job(id_b).unwrap().unwrap();
+    let dependent = store.get_queue_job(id_dependent).unwrap().unwrap();
+    assert_eq!(
+        dependent.depends_on_json.as_deref(),
+        Some(format!("[{id_a},{id_b}]").as_str())
+    );
+    assert_ran_after(&dependent, dep_a.finished_at.as_deref());
+    assert_ran_after(&dependent, dep_b.finished_at.as_deref());
+    assert!(dependent_done.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn dependency_failure_propagation_including_transitive_dependents() {
+    use flow::cli::queue::run_queue_with_exe_options;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let store = env.open_store();
+
+    let root = env.enqueue_with_options(&env.repo_a, Some("bad-root"), None, &["-c", "exit 7"]);
+    let child = env.enqueue_with_options(
+        &env.repo_a,
+        Some("child"),
+        Some(&root.to_string()),
+        &["-c", "echo should-not-run"],
+    );
+    let grandchild = env.enqueue_with_options(
+        &env.repo_b,
+        Some("grandchild"),
+        Some("child"),
+        &["-c", "echo should-not-run"],
+    );
+    let unrelated = env.enqueue(&env.repo_b, &["-c", "echo unrelated-ok"]);
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        false,
+        false,
+        true,
+        0,
+        1,
+    )
+    .unwrap();
+
+    assert_eq!(store.get_queue_job(root).unwrap().unwrap().status, "failed");
+    let child_job = store.get_queue_job(child).unwrap().unwrap();
+    assert_eq!(child_job.status, "failed");
+    assert_eq!(
+        child_job.last_error.as_deref(),
+        Some(format!("dependency #{root} did not complete (failed)").as_str())
+    );
+    let grandchild_job = store.get_queue_job(grandchild).unwrap().unwrap();
+    assert_eq!(grandchild_job.status, "failed");
+    assert_eq!(
+        grandchild_job.last_error.as_deref(),
+        Some(format!("dependency #{child} did not complete (failed)").as_str())
+    );
+    assert_eq!(
+        store.get_queue_job(unrelated).unwrap().unwrap().status,
+        "done"
+    );
+}
+
+#[test]
+fn queue_graph_rejects_cycles_and_submits_nothing() {
+    let env = TestEnv::new();
+    let plan_path = env.state_dir.join("cycle.json");
+    fs::write(
+        &plan_path,
+        format!(
+            r#"{{"schema_version": 1, "nodes": [
+              {{"label": "a", "repo": "{}", "args": ["history"], "after": ["b"]}},
+              {{"label": "b", "repo": "{}", "args": ["history"], "after": ["a"]}}
+            ]}}"#,
+            env.repo_a.display(),
+            env.repo_b.display()
+        ),
+    )
+    .unwrap();
+
+    for cmd in [
+        vec!["queue", "graph", plan_path.to_str().unwrap()],
+        vec!["enqueue", "--graph", plan_path.to_str().unwrap()],
+    ] {
+        let out = env.flow(env._dir.path(), &cmd);
+        assert!(!out.status.success(), "cycle accepted by {cmd:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("dependency cycle"),
+            "unexpected stderr for {cmd:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(env
+        .open_store()
+        .list_queue_jobs(usize::MAX)
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn label_resolves_to_id_in_after_and_queue_graph() {
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let base = env.enqueue_with_options(&env.repo_a, Some("base"), None, &["history"]);
+    let by_label =
+        env.enqueue_with_options(&env.repo_a, Some("by-label"), Some("base"), &["history"]);
+    let mixed = env.enqueue_with_options(
+        &env.repo_a,
+        None,
+        Some(&format!("base,{by_label},{base}")),
+        &["history"],
+    );
+    assert_eq!(
+        store
+            .get_queue_job(by_label)
+            .unwrap()
+            .unwrap()
+            .depends_on_json
+            .as_deref(),
+        Some(format!("[{base}]").as_str())
+    );
+    assert_eq!(
+        store
+            .get_queue_job(mixed)
+            .unwrap()
+            .unwrap()
+            .depends_on_json
+            .as_deref(),
+        Some(format!("[{base},{by_label}]").as_str())
+    );
+
+    let plan_path = env.state_dir.join("plan.json");
+    fs::write(
+        &plan_path,
+        format!(
+            r#"{{"schema_version": 1, "nodes": [
+              {{"label": "g1", "repo": "{}", "args": ["history"], "after": ["base", {by_label}]}},
+              {{"label": "g2", "repo": "{}", "args": ["history"], "after": ["g1", "base"]}}
+            ]}}"#,
+            env.repo_a.display(),
+            env.repo_b.display()
+        ),
+    )
+    .unwrap();
+    let out = env.flow(
+        env._dir.path(),
+        &["queue", "graph", plan_path.to_str().unwrap()],
+    );
+    assert!(
+        out.status.success(),
+        "graph failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mapping: std::collections::BTreeMap<&str, i64> = stdout
+        .lines()
+        .map(|line| {
+            let (label, id) = line.split_once(" -> ").expect("label -> id line");
+            (label, id.parse::<i64>().expect("numeric id"))
+        })
+        .collect();
+    let g1 = mapping["g1"];
+    let g2 = mapping["g2"];
+    assert_eq!(
+        store
+            .get_queue_job(g1)
+            .unwrap()
+            .unwrap()
+            .depends_on_json
+            .as_deref(),
+        Some(format!("[{base},{by_label}]").as_str())
+    );
+    assert_eq!(
+        store
+            .get_queue_job(g2)
+            .unwrap()
+            .unwrap()
+            .depends_on_json
+            .as_deref(),
+        Some(format!("[{base},{g1}]").as_str())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn blocked_pending_job_does_not_consume_slot_while_another_repo_proceeds() {
+    use flow::cli::queue::run_queue_with_exe_options;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let repo_c = env._dir.path().join("repo-c");
+    fs::create_dir_all(&repo_c).unwrap();
+
+    let blocker_done = env.state_dir.join("blocker-done");
+    let other_done = env.state_dir.join("other-done");
+    let dependent_done = env.state_dir.join("dependent-done");
+
+    // `blocker` cannot finish until `other` starts on repo-c. If `dependent`
+    // (which is blocked on `blocker`) consumed a slot, `other` would never start.
+    let script_blocker = format!(
+        "i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; echo done > '{}'",
+        other_done.display(),
+        blocker_done.display()
+    );
+    let script_other = format!("echo done > '{}'", other_done.display());
+    let script_dependent = format!(
+        "[ -f '{}' ] || exit 9; [ -f '{}' ] || exit 9; echo done > '{}'",
+        blocker_done.display(),
+        other_done.display(),
+        dependent_done.display()
+    );
+
+    let blocker =
+        env.enqueue_with_options(&env.repo_b, Some("blocker"), None, &["-c", &script_blocker]);
+    let dependent = env.enqueue_with_options(
+        &env.repo_a,
+        Some("dependent"),
+        Some("blocker"),
+        &["-c", &script_dependent],
+    );
+    let other = env.enqueue(&repo_c, &["-c", &script_other]);
+    assert!(blocker < dependent && dependent < other);
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        false,
+        false,
+        true,
+        0,
+        2,
+    )
+    .unwrap();
+
+    for id in [blocker, dependent, other] {
+        let job = store.get_queue_job(id).unwrap().unwrap();
+        assert_eq!(
+            job.status, "done",
+            "job #{id} last_error={:?}",
+            job.last_error
+        );
+    }
+    assert!(dependent_done.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn queue_slots_two_with_dependencies() {
+    use flow::cli::queue::run_queue_with_exe_options;
+
+    let _shutdown_lock = SHUTDOWN_TEST_LOCK.lock().unwrap();
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let start_a = env.state_dir.join("start-a");
+    let start_b = env.state_dir.join("start-b");
+    let join_done = env.state_dir.join("join-done");
+
+    let script_a = format!(
+        "echo start > '{}'; i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; true",
+        start_a.display(),
+        start_b.display()
+    );
+    let script_b = format!(
+        "echo start > '{}'; i=0; while [ ! -f '{}' ]; do sleep 0.05; i=$((i+1)); [ $i -gt 60 ] && exit 9; done; true",
+        start_b.display(),
+        start_a.display()
+    );
+    let root_a = env.enqueue_with_options(&env.repo_a, Some("root-a"), None, &["-c", &script_a]);
+    let root_b = env.enqueue_with_options(&env.repo_b, Some("root-b"), None, &["-c", &script_b]);
+    let join = env.enqueue_with_options(
+        &env.repo_a,
+        Some("join"),
+        Some(&format!("{root_a},{root_b}")),
+        &["-c", &format!("echo done > '{}'", join_done.display())],
+    );
+
+    run_queue_with_exe_options(
+        &store,
+        &env.state_dir,
+        Path::new("/bin/sh"),
+        false,
+        false,
+        true,
+        0,
+        2,
+    )
+    .unwrap();
+
+    for id in [root_a, root_b, join] {
+        let job = store.get_queue_job(id).unwrap().unwrap();
+        assert_eq!(
+            job.status, "done",
+            "job #{id} last_error={:?}",
+            job.last_error
+        );
+    }
+    assert!(
+        start_a.exists() && start_b.exists(),
+        "roots did not overlap"
+    );
+    assert!(join_done.exists());
+    let join_job = store.get_queue_job(join).unwrap().unwrap();
+    assert_ran_after(
+        &join_job,
+        store
+            .get_queue_job(root_a)
+            .unwrap()
+            .unwrap()
+            .finished_at
+            .as_deref(),
+    );
+    assert_ran_after(
+        &join_job,
+        store
+            .get_queue_job(root_b)
+            .unwrap()
+            .unwrap()
+            .finished_at
+            .as_deref(),
+    );
+}
+
+#[test]
+fn queue_retry_preserves_dependencies_and_label_rules() {
+    let env = TestEnv::new();
+    let store = env.open_store();
+    let dep = env.enqueue(&env.repo_a, &["history"]);
+    store.mark_queue_job_running(dep, "dep.log").unwrap();
+    store.finish_queue_job(dep, "done", None).unwrap();
+
+    let failed = env.enqueue_with_options(
+        &env.repo_a,
+        Some("build"),
+        Some(&dep.to_string()),
+        &["history"],
+    );
+    store.mark_queue_job_running(failed, "failed.log").unwrap();
+    store
+        .finish_queue_job(failed, "failed", Some("boom"))
+        .unwrap();
+
+    let out = env.flow(&env.repo_a, &["queue", "retry", &failed.to_string()]);
+    assert!(
+        out.status.success(),
+        "retry failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let retry_id = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<i64>()
+        .unwrap();
+    let retried = store.get_queue_job(retry_id).unwrap().unwrap();
+    assert_eq!(retried.status, "pending");
+    assert_eq!(retried.retried_from_job_id, Some(failed));
+    assert_eq!(retried.label.as_deref(), Some("build"));
+    assert_eq!(
+        retried.depends_on_json.as_deref(),
+        Some(format!("[{dep}]").as_str())
+    );
+
+    assert!(store.delete_queue_job(retry_id).unwrap());
+    let _active = env.enqueue_with_options(&env.repo_a, Some("build"), None, &["history"]);
+    let out = env.flow(&env.repo_a, &["queue", "retry", &failed.to_string()]);
+    assert!(
+        out.status.success(),
+        "second retry failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let retry2_id = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<i64>()
+        .unwrap();
+    let retried2 = store.get_queue_job(retry2_id).unwrap().unwrap();
+    assert_eq!(retried2.label, None);
+    assert_eq!(
+        retried2.depends_on_json.as_deref(),
+        Some(format!("[{dep}]").as_str())
+    );
+}
+
+#[test]
+fn queue_verbose_renders_label_and_after_and_json_exposes_them() {
+    let env = TestEnv::new();
+    let base = env.enqueue_with_options(&env.repo_a, Some("base"), None, &["--dry-run", "first"]);
+    let dependent = env.enqueue_with_options(
+        &env.repo_a,
+        Some("ship"),
+        Some("base"),
+        &["--dry-run", "second"],
+    );
+
+    let plain = env.flow(&env.repo_a, &["queue"]);
+    assert!(plain.status.success());
+    let plain_stdout = String::from_utf8_lossy(&plain.stdout);
+    assert!(!plain_stdout.contains("label="));
+    assert!(!plain_stdout.contains("after="));
+
+    let verbose = env.flow(&env.repo_a, &["queue", "--verbose"]);
+    assert!(verbose.status.success());
+    let verbose_stdout = String::from_utf8_lossy(&verbose.stdout);
+    assert!(
+        verbose_stdout.contains("label=base"),
+        "stdout={verbose_stdout}"
+    );
+    assert!(
+        verbose_stdout.contains("label=ship"),
+        "stdout={verbose_stdout}"
+    );
+    assert!(
+        verbose_stdout.contains(&format!("after={base}")),
+        "stdout={verbose_stdout}"
+    );
+
+    let json = assert_json_without_banner(&env.flow(&env.repo_a, &["queue", "--json"]));
+    assert_eq!(json["schema_version"], 1);
+    let jobs = json["jobs"].as_array().unwrap();
+    for job in jobs {
+        assert_queue_job_json_fields(job);
+    }
+    let dep_json = jobs.iter().find(|j| j["id"] == dependent).unwrap();
+    assert_eq!(dep_json["label"], "ship");
+    assert_eq!(dep_json["depends_on_json"], format!("[{base}]"));
+}
+
+#[test]
+fn enqueue_graph_has_parity_with_queue_graph() {
+    let env_enqueue = TestEnv::new();
+    let env_queue = TestEnv::new();
+    let env_json = TestEnv::new();
+
+    for env in [&env_enqueue, &env_queue, &env_json] {
+        fs::create_dir_all(env.repo_a.join("part-1")).unwrap();
+        fs::create_dir_all(env.repo_a.join("part-2")).unwrap();
+        let plan = format!(
+            r#"{{"schema_version": 1, "nodes": [
+              {{"label": "first", "repo": "{}", "args": ["--dry-run", "first"]}},
+              {{"label": "second", "repo": "{}", "args": ["history"], "after": ["first"]}}
+            ]}}"#,
+            env.repo_a.join("part-1").display(),
+            env.repo_a.join("part-2").display()
+        );
+        fs::write(env.state_dir.join("plan.json"), plan).unwrap();
+    }
+
+    let plan_enqueue = env_enqueue.state_dir.join("plan.json");
+    let plan_queue = env_queue.state_dir.join("plan.json");
+    let plan_json = env_json.state_dir.join("plan.json");
+
+    let out_enqueue = env_enqueue.flow(
+        &env_enqueue.repo_a,
+        &["enqueue", "--graph", plan_enqueue.to_str().unwrap()],
+    );
+    assert!(
+        out_enqueue.status.success(),
+        "enqueue --graph failed: {}",
+        String::from_utf8_lossy(&out_enqueue.stderr)
+    );
+    let out_queue = env_queue.flow(
+        &env_queue.repo_a,
+        &["queue", "graph", plan_queue.to_str().unwrap()],
+    );
+    assert!(
+        out_queue.status.success(),
+        "queue graph failed: {}",
+        String::from_utf8_lossy(&out_queue.stderr)
+    );
+    let enqueue_stdout = String::from_utf8_lossy(&out_enqueue.stdout);
+    let queue_stdout = String::from_utf8_lossy(&out_queue.stdout);
+    assert_eq!(enqueue_stdout, queue_stdout);
+    assert_eq!(enqueue_stdout, "first -> 1\nsecond -> 2\n");
+    assert!(String::from_utf8_lossy(&out_enqueue.stderr).contains("flow v"));
+
+    let json_out = assert_json_without_banner(&env_json.flow(
+        &env_json.repo_a,
+        &["queue", "graph", plan_json.to_str().unwrap(), "--json"],
+    ));
+    assert_eq!(json_out["schema_version"], 1);
+    assert_eq!(json_out["mapping"]["first"], 1);
+    assert_eq!(json_out["mapping"]["second"], 2);
+
+    for env in [&env_enqueue, &env_queue, &env_json] {
+        let store = env.open_store();
+        let jobs = store.list_queue_jobs(usize::MAX).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].label.as_deref(), Some("second"));
+        assert_eq!(jobs[0].depends_on_json.as_deref(), Some("[1]"));
+        assert_eq!(jobs[1].label.as_deref(), Some("first"));
+        assert_eq!(jobs[1].depends_on_json, None);
+    }
 }
