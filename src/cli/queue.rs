@@ -640,6 +640,30 @@ fn resolve_graph_external_labels(
     Ok(resolved)
 }
 
+/// Derive default allowed roots for graph plans: the canonicalized `cwd` plus
+/// the nearest ancestor marked as the monorepo root (`commons/` directory,
+/// `AGENTS.md`, or the known `/srv/data/Projects/github/gi4nks` path).
+/// Outside a monorepo, falls back to `cwd` only.
+fn default_allowed_roots(cwd: &Path) -> Vec<PathBuf> {
+    let Ok(canonical) = canonicalize_existing_dir(cwd) else {
+        return vec![cwd.to_path_buf()];
+    };
+    let mut roots = vec![canonical.clone()];
+    let known_monorepo = Path::new("/srv/data/Projects/github/gi4nks");
+    for ancestor in canonical.ancestors().skip(1) {
+        if ancestor.join("commons").is_dir()
+            || ancestor.join("AGENTS.md").exists()
+            || ancestor == known_monorepo
+        {
+            roots.push(ancestor.to_path_buf());
+            break;
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
 /// Atomically submit every node of a graph plan in one transaction, printing
 /// either `label -> id` lines or a JSON envelope. Returns `(label, id)` pairs
 /// in submission order.
@@ -664,8 +688,9 @@ pub fn submit_graph_plan(
         ))
     })?;
     let roots = if allowed_roots.is_empty() {
-        vec![canonicalize_existing_dir(cwd)
-            .map_err(|e| FlowError::Usage(format!("invalid cwd '{}': {e}", cwd.display())))?]
+        canonicalize_existing_dir(cwd)
+            .map_err(|e| FlowError::Usage(format!("invalid cwd '{}': {e}", cwd.display())))?;
+        default_allowed_roots(cwd)
     } else {
         allowed_roots.to_vec()
     };
@@ -3286,5 +3311,93 @@ mod tests {
         assert_eq!(json["schema_version"], 1);
         assert_eq!(json["mapping"]["first"], first_id);
         assert_eq!(json["mapping"]["second"], second_id);
+    }
+
+    #[test]
+    fn default_allowed_roots_discovers_nested_monorepo_ancestor() {
+        let dir = TempDir::new().unwrap();
+        let monorepo = dir.path().join("gi4nks");
+        let nested = monorepo.join("flowstate").join("src");
+        fs::create_dir_all(monorepo.join("commons")).unwrap();
+        fs::create_dir_all(&nested).unwrap();
+
+        let roots = default_allowed_roots(&nested);
+        let mut expected = vec![
+            fs::canonicalize(&nested).unwrap(),
+            fs::canonicalize(&monorepo).unwrap(),
+        ];
+        expected.sort();
+        assert_eq!(roots, expected);
+
+        // AGENTS.md alone also marks the monorepo root.
+        let agents_dir = dir.path().join("agents-monorepo");
+        let agents_nested = agents_dir.join("repo");
+        fs::create_dir_all(&agents_nested).unwrap();
+        fs::write(agents_dir.join("AGENTS.md"), "monorepo\n").unwrap();
+        let mut expected = vec![
+            fs::canonicalize(&agents_nested).unwrap(),
+            fs::canonicalize(&agents_dir).unwrap(),
+        ];
+        expected.sort();
+        assert_eq!(default_allowed_roots(&agents_nested), expected);
+    }
+
+    #[test]
+    fn default_allowed_roots_deduplicates_when_cwd_is_monorepo_root() {
+        let dir = TempDir::new().unwrap();
+        fs::create_dir_all(dir.path().join("commons")).unwrap();
+
+        let roots = default_allowed_roots(dir.path());
+        assert_eq!(roots, vec![fs::canonicalize(dir.path()).unwrap()]);
+    }
+
+    #[test]
+    fn default_allowed_roots_falls_back_to_cwd_outside_monorepo() {
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("plain").join("repo");
+        fs::create_dir_all(&nested).unwrap();
+
+        assert_eq!(
+            default_allowed_roots(&nested),
+            vec![fs::canonicalize(&nested).unwrap()]
+        );
+    }
+
+    #[test]
+    fn submit_graph_plan_defaults_to_monorepo_ancestor_and_rejects_outside() {
+        let dir = TempDir::new().unwrap();
+        let config_path = test_config_path(dir.path());
+        let monorepo = dir.path().join("gi4nks");
+        fs::create_dir_all(monorepo.join("commons").join("ant")).unwrap();
+        let nested = monorepo.join("flowstate");
+        fs::create_dir_all(&nested).unwrap();
+        let outside = dir.path().join("elsewhere");
+        fs::create_dir_all(&outside).unwrap();
+
+        let plan_path = dir.path().join("plan.json");
+        let write_plan = |repo: &Path| {
+            fs::write(
+                &plan_path,
+                format!(
+                    r#"{{"schema_version": 1, "nodes": [
+                      {{"label": "one", "repo": "{}", "args": ["history"]}},
+                      {{"label": "two", "repo": "{}", "args": ["history"], "after": ["one"]}}
+                    ]}}"#,
+                    monorepo.join("commons").join("ant").display(),
+                    repo.display()
+                ),
+            )
+            .unwrap();
+        };
+
+        write_plan(&nested);
+        let mapping =
+            submit_graph_plan(Some(&config_path), &nested, &plan_path, &[], false).unwrap();
+        assert_eq!(mapping.len(), 2);
+
+        write_plan(&outside);
+        let err =
+            submit_graph_plan(Some(&config_path), &nested, &plan_path, &[], false).unwrap_err();
+        assert!(err.to_string().contains("outside allowed roots"));
     }
 }

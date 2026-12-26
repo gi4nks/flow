@@ -41,6 +41,14 @@ blocked job must never occupy a coordinator slot or stall unrelated repositories
    topological sort (BTreeSet/BTreeMap ordering), rejecting unknown references,
    self-references, and cycles with `dependency cycle detected in graph plan
    involving: <labels>`.
+   Allowed roots default to `default_allowed_roots(cwd)`: canonicalize `cwd`, walk up
+   to the nearest ancestor containing monorepo root markers (`commons/` directory,
+   `AGENTS.md`, or `/srv/data/Projects/github/gi4nks`), and deduplicate canonical
+   roots; when no marker matches, fall back to `cwd` only. Repeatable
+   `--allow-root <DIR>` on `flow queue graph` and `flow enqueue --graph` overrides
+   the defaults entirely. Paths are still canonicalized (`fs::canonicalize`) and must
+   stay within an allowed root, so arbitrary absolute paths and symlink escapes remain
+   rejected.
 4. **Atomic graph submission** — `submit_graph_jobs` resolves all `after` labels to
    precomputed new IDs and inserts every node in ONE `BEGIN IMMEDIATE` transaction,
    re-checking active label duplicates and terminal non-`done` existing dependencies,
@@ -74,9 +82,10 @@ blocked job must never occupy a coordinator slot or stall unrelated repositories
   `enqueue_job_with_deps`, `active_job_labels`, `submit_graph_jobs`,
   `claim_next_pending_job`, `propagate_failed_dependencies`, unit tests)
 - `src/cli/queue.rs` (`EnqueueOptions`, `enqueue_with_options`,
-  `submit_graph_plan`, graph validation/topological sort, retry, display, tests)
+  `default_allowed_roots`, `submit_graph_plan`, graph validation/topological sort,
+  retry, display, tests)
 - `src/cli/json_output.rs`, `src/main.rs` (`--label`, `--after`, `--graph`,
-  `QueueAction::Graph`, parse tests)
+  repeatable `--allow-root`, `QueueAction::Graph`, parse tests)
 - `tests/store_test.rs`, `tests/queue_cli_test.rs` (schema version 6,
   end-to-end dependency and graph contracts)
 - `CONTEXT.md` (architecture/invariant lines and ADR Index)

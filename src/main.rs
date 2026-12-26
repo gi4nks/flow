@@ -215,6 +215,9 @@ pub enum Commands {
         /// Atomically submit all nodes from a graph plan JSON file
         #[arg(long, value_name = "PLAN", conflicts_with_all = ["label", "after", "args"])]
         graph: Option<std::path::PathBuf>,
+        /// Additional allowed root for graph plan paths (repeatable)
+        #[arg(long = "allow-root")]
+        allow_root: Vec<std::path::PathBuf>,
         /// Raw arguments to pass to `flow` (use `--` before flags)
         #[arg(
             trailing_var_arg = true,
@@ -313,6 +316,9 @@ pub enum QueueAction {
     Graph {
         /// Path to the graph plan JSON file
         plan: std::path::PathBuf,
+        /// Additional allowed root for graph plan paths (repeatable)
+        #[arg(long = "allow-root")]
+        allow_root: Vec<std::path::PathBuf>,
         /// Print the label -> id mapping as JSON (no banner)
         #[arg(long)]
         json: bool,
@@ -393,10 +399,17 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
             label,
             after,
             graph,
+            allow_root,
             args,
         }) => {
             if let Some(plan) = graph {
-                cli::queue::submit_graph_plan(global_path.as_deref(), &cwd, &plan, &[], false)?;
+                cli::queue::submit_graph_plan(
+                    global_path.as_deref(),
+                    &cwd,
+                    &plan,
+                    &allow_root,
+                    false,
+                )?;
             } else {
                 cli::queue::enqueue_with_options(
                     global_path.as_deref(),
@@ -461,8 +474,18 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
                 cli::queue::cancel(global_path.as_deref(), &cwd, id)
             }
             Some(QueueAction::Stop { id }) => cli::queue::stop(global_path.as_deref(), &cwd, id),
-            Some(QueueAction::Graph { plan, json }) => {
-                cli::queue::submit_graph_plan(global_path.as_deref(), &cwd, &plan, &[], json)?;
+            Some(QueueAction::Graph {
+                plan,
+                allow_root,
+                json,
+            }) => {
+                cli::queue::submit_graph_plan(
+                    global_path.as_deref(),
+                    &cwd,
+                    &plan,
+                    &allow_root,
+                    json,
+                )?;
                 Ok(())
             }
             Some(QueueAction::Retry { id }) => {
@@ -768,11 +791,13 @@ mod tests {
                 label,
                 after,
                 graph,
+                allow_root,
                 args,
             }) => {
                 assert_eq!(label.as_deref(), Some("ship"));
                 assert_eq!(after.as_deref(), Some("1,base"));
                 assert!(graph.is_none());
+                assert!(allow_root.is_empty());
                 assert_eq!(args, vec!["--resume", "ship feature"]);
             }
             other => panic!("expected Enqueue, got {other:?}"),
@@ -784,13 +809,37 @@ mod tests {
                 label,
                 after,
                 graph,
+                allow_root,
                 args,
             }) => {
                 assert!(label.is_none());
                 assert!(after.is_none());
                 assert_eq!(graph.as_deref(), Some(std::path::Path::new("plan.json")));
+                assert!(allow_root.is_empty());
                 assert!(args.is_empty());
             }
+            other => panic!("expected Enqueue, got {other:?}"),
+        }
+
+        let enq_graph_roots = Cli::try_parse_from([
+            "flow",
+            "enqueue",
+            "--graph",
+            "plan.json",
+            "--allow-root",
+            "/srv/data/Projects/github/gi4nks",
+            "--allow-root",
+            "/tmp/opencode",
+        ])
+        .unwrap();
+        match enq_graph_roots.command {
+            Some(Commands::Enqueue { allow_root, .. }) => assert_eq!(
+                allow_root,
+                vec![
+                    std::path::PathBuf::from("/srv/data/Projects/github/gi4nks"),
+                    std::path::PathBuf::from("/tmp/opencode"),
+                ]
+            ),
             other => panic!("expected Enqueue, got {other:?}"),
         }
 
@@ -814,9 +863,15 @@ mod tests {
         ));
         match q_graph.command {
             Some(Commands::Queue {
-                action: Some(QueueAction::Graph { plan, .. }),
+                action:
+                    Some(QueueAction::Graph {
+                        plan, allow_root, ..
+                    }),
                 ..
-            }) => assert_eq!(plan, std::path::PathBuf::from("plan.json")),
+            }) => {
+                assert_eq!(plan, std::path::PathBuf::from("plan.json"));
+                assert!(allow_root.is_empty());
+            }
             other => panic!("expected QueueAction::Graph, got {other:?}"),
         }
 
@@ -824,10 +879,39 @@ mod tests {
         assert!(matches!(
             q_graph_default.command,
             Some(Commands::Queue {
-                action: Some(QueueAction::Graph { json: false, .. }),
+                action: Some(QueueAction::Graph {
+                    json: false,
+                    allow_root,
+                    ..
+                }),
                 ..
-            })
+            }) if allow_root.is_empty()
         ));
+
+        let q_graph_roots = Cli::try_parse_from([
+            "flow",
+            "queue",
+            "graph",
+            "plan.json",
+            "--allow-root",
+            "/srv/data/Projects/github/gi4nks",
+            "--allow-root",
+            "/tmp/opencode",
+        ])
+        .unwrap();
+        match q_graph_roots.command {
+            Some(Commands::Queue {
+                action: Some(QueueAction::Graph { allow_root, .. }),
+                ..
+            }) => assert_eq!(
+                allow_root,
+                vec![
+                    std::path::PathBuf::from("/srv/data/Projects/github/gi4nks"),
+                    std::path::PathBuf::from("/tmp/opencode"),
+                ]
+            ),
+            other => panic!("expected QueueAction::Graph, got {other:?}"),
+        }
     }
 
     #[test]
