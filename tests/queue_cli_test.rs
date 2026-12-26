@@ -2850,7 +2850,10 @@ fn queue_graph_explicit_allow_root_restricts_and_second_root_admits_sibling() {
             &mono.flowstate,
             &[subcmd, graph_flag, plan_str, "--allow-root", flowstate_str],
         );
-        assert!(!narrow.status.success(), "{subcmd} {graph_flag} ignored --allow-root restriction");
+        assert!(
+            !narrow.status.success(),
+            "{subcmd} {graph_flag} ignored --allow-root restriction"
+        );
         assert!(
             String::from_utf8_lossy(&narrow.stderr).contains("outside allowed roots"),
             "unexpected stderr: {}",
@@ -2862,7 +2865,10 @@ fn queue_graph_explicit_allow_root_restricts_and_second_root_admits_sibling() {
             &mono.flowstate,
             &[subcmd, graph_flag, plan_str, "--allow-root", mono_str],
         );
-        assert!(!one_root.status.success(), "{subcmd} {graph_flag} accepted sibling with one root");
+        assert!(
+            !one_root.status.success(),
+            "{subcmd} {graph_flag} accepted sibling with one root"
+        );
         assert!(
             String::from_utf8_lossy(&one_root.stderr).contains("outside allowed roots"),
             "unexpected stderr: {}",
@@ -2901,7 +2907,10 @@ fn queue_graph_explicit_allow_root_restricts_and_second_root_admits_sibling() {
         );
         assert_eq!(
             by_label["sibling"],
-            fs::canonicalize(&mono.sibling).unwrap().display().to_string()
+            fs::canonicalize(&mono.sibling)
+                .unwrap()
+                .display()
+                .to_string()
         );
     }
 }
