@@ -14,25 +14,25 @@ use tempfile::tempdir;
 const COLUMN_WIDTHS: [usize; 10] = [6, 7, 9, 7, 8, 8, 10, 10, 8, 9];
 
 const GLOBAL_CONFIG: &str = r#"
-[providers.local]
-model = "local-model"
-
 [providers.parmenide]
-model = "qwen4-35b"
+model = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
 
 [profiles.local-fast]
-runner = "native:local"
+runner = "pi-dev"
 
 [profiles.local-native]
 runner = "native:parmenide"
+
+[profiles.pi-dev]
+runner = "pi-dev"
 
 [profiles.opencode]
 runner = "opencode"
 model = "opencode-go/hy4-flash"
 
-[profiles.pi-dev]
-runner = "native:parmenide"
-model = "pi-dev-model"
+[profiles.agy]
+runner = "agy"
+model = "gemini-helium-medium"
 "#;
 
 struct StatsEnv {
@@ -84,17 +84,18 @@ impl StatsEnv {
 }
 
 /// Creates a v5 store via direct rusqlite calls with deterministic runs, queue
-/// entries and phase usage. Active profile is `local-fast` → `local-model`.
+/// entries and phase usage. Active profile is `local-fast` (runner `pi-dev`) →
+/// `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M`, shared with `local-native`.
 ///
 /// Recent runs (2h old):
 ///   r_phase_oc     completed  phases.runner=opencode; queue --profile local-native (phase wins)
 ///   r_queue_qwen   completed  empty phase runner; queue ["--profile","local-native"]
-///   r_default_fail failed     no phases, no queue (by_default → local-model)
-///   r_stalled      stalled    phases.runner=agy → unknown (agy)
+///   r_default_fail failed     no phases, no queue (by_default → parmenide model)
+///   r_stalled      stalled    phases.runner=agy → gemini-helium-medium
 ///   r_cancelled    cancelled  queue string "complete --profile opencode"
-///   r_running      running    no phases, no queue (by_default → local-model)
+///   r_running      running    no phases, no queue (by_default → parmenide model)
 /// Stale run (60 days old):
-///   stale_run      completed  phases.runner=pi-dev → pi-dev-model
+///   stale_run      completed  phases.runner=pi-dev → parmenide model
 fn seed_v5_db(db_path: &Path) {
     let conn = Connection::open(db_path).expect("open seed db");
     conn.execute_batch(include_str!("../src/store/schema.sql"))
@@ -410,27 +411,27 @@ struct ExpectedModel {
 fn expected_recent_models() -> Vec<ExpectedModel> {
     vec![
         ExpectedModel {
-            model: "local-model",
-            jobs: 2,
-            completed: 0,
+            model: "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
+            jobs: 3,
+            completed: 1,
             failed: 1,
             stalled: 0,
             cancelled: 0,
             running: 1,
-            success_rate: 0.0,
-            failure_rate: 0.5,
-            attribution: (0, 0, 2),
+            success_rate: 1.0 / 3.0,
+            failure_rate: 1.0 / 3.0,
+            attribution: (0, 1, 2),
             usage: ExpectedUsage {
-                prompt_tokens: 0,
-                cached_tokens: 0,
+                prompt_tokens: 1000,
+                cached_tokens: 8928,
                 uncached_prompt_tokens: 0,
-                cache_hit_ratio: 0.0,
-                completion_tokens: 0,
-                reasoning_tokens: 0,
-                total_tokens: 0,
-                output_tps: None,
-                total_tps: None,
-                avg_ttft_ms: 0.0,
+                cache_hit_ratio: 1.0,
+                completion_tokens: 300,
+                reasoning_tokens: 100,
+                total_tokens: 1400,
+                output_tps: Some(400_000.0 / 1200.0),
+                total_tps: Some(1_400_000.0 / 1500.0),
+                avg_ttft_ms: 300.0,
             },
         },
         ExpectedModel {
@@ -445,44 +446,20 @@ fn expected_recent_models() -> Vec<ExpectedModel> {
             failure_rate: 0.0,
             attribution: (1, 1, 0),
             usage: ExpectedUsage {
-                prompt_tokens: 3100,
-                cached_tokens: 710,
-                uncached_prompt_tokens: 2390,
-                cache_hit_ratio: 710.0 / 3100.0,
-                completion_tokens: 1900,
-                reasoning_tokens: 150,
-                total_tokens: 5150,
+                prompt_tokens: 3000,
+                cached_tokens: 700,
+                uncached_prompt_tokens: 2300,
+                cache_hit_ratio: 700.0 / 3000.0,
+                completion_tokens: 1000,
+                reasoning_tokens: 100,
+                total_tokens: 4100,
                 output_tps: Some(550.0),
                 total_tps: Some(4_100_000.0 / 2300.0),
                 avg_ttft_ms: 150.0,
             },
         },
         ExpectedModel {
-            model: "qwen4-35b",
-            jobs: 1,
-            completed: 1,
-            failed: 0,
-            stalled: 0,
-            cancelled: 0,
-            running: 0,
-            success_rate: 1.0,
-            failure_rate: 0.0,
-            attribution: (0, 1, 0),
-            usage: ExpectedUsage {
-                prompt_tokens: 1050,
-                cached_tokens: 9033,
-                uncached_prompt_tokens: 0,
-                cache_hit_ratio: 1.0,
-                completion_tokens: 700,
-                reasoning_tokens: 120,
-                total_tokens: 1870,
-                output_tps: Some(400_000.0 / 1200.0),
-                total_tps: Some(1_400_000.0 / 1500.0),
-                avg_ttft_ms: 300.0,
-            },
-        },
-        ExpectedModel {
-            model: "unknown (agy)",
+            model: "gemini-helium-medium",
             jobs: 1,
             completed: 0,
             failed: 0,
@@ -593,18 +570,19 @@ fn assert_recent_report(report: &Value, days: i64) {
     assert_eq!(total["cancelled"], 1);
     assert_eq!(total["running"], 1);
     assert_num(num(total, "success_rate"), 2.0 / 6.0, "total success_rate");
+    assert_num(num(total, "failure_rate"), 2.0 / 6.0, "total failure_rate");
     assert_eq!(total["phases_with_usage"], 3);
     assert_eq!(total["phase_count"], 7);
     assert_usage(
         total,
         &ExpectedUsage {
-            prompt_tokens: 4150,
-            cached_tokens: 9743,
+            prompt_tokens: 4000,
+            cached_tokens: 9628,
             uncached_prompt_tokens: 0,
             cache_hit_ratio: 1.0,
-            completion_tokens: 2600,
-            reasoning_tokens: 270,
-            total_tokens: 7020,
+            completion_tokens: 1300,
+            reasoning_tokens: 200,
+            total_tokens: 5500,
             output_tps: Some(1_500_000.0 / 3200.0),
             total_tps: Some(5_500_000.0 / 3800.0),
             avg_ttft_ms: 200.0,
@@ -722,9 +700,9 @@ fn assert_aligned_table(stdout: &str) {
     let header_ends = numeric_column_ends(header);
     assert_eq!(header_ends.len(), 10, "expected 10 numeric columns");
 
-    // 4 model rows + TOTAL row.
+    // 3 model rows + TOTAL row.
     let data_lines = &lines[header_idx + 1..];
-    assert_eq!(data_lines.len(), 5, "expected 4 models + TOTAL row");
+    assert_eq!(data_lines.len(), 4, "expected 3 models + TOTAL row");
     for line in data_lines {
         assert_eq!(
             numeric_column_ends(line),
@@ -792,11 +770,7 @@ fn stats_days_filter_includes_stale_runs_only_in_wider_window() {
 
     let narrow = parse_json(&env.flow(&["stats", "--days", "30", "--json"]));
     assert_recent_report(&narrow, 30);
-    assert!(!narrow["models"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|m| m["model"] == "pi-dev-model"));
+    assert_eq!(narrow["models"][0]["jobs"], 3);
 
     let wide = parse_json(&env.flow(&["stats", "--days", "90", "--json"]));
     assert_eq!(wide["schema_version"], 2);
@@ -808,21 +782,28 @@ fn stats_days_filter_includes_stale_runs_only_in_wider_window() {
         3.0 / 7.0,
         "wide success_rate",
     );
+    assert_num(
+        num(&wide["total"], "failure_rate"),
+        2.0 / 7.0,
+        "wide failure_rate",
+    );
     assert_eq!(wide["total"]["phase_count"], 8);
     assert_eq!(wide["total"]["phases_with_usage"], 4);
-    assert_eq!(wide["total"]["total_tokens"], 28017);
+    assert_eq!(wide["total"]["total_tokens"], 26497);
     assert_usage(
         &wide["total"],
         &ExpectedUsage {
-            prompt_tokens: 14149,
-            cached_tokens: 10742,
-            uncached_prompt_tokens: 3407,
-            cache_hit_ratio: 10742.0 / 14149.0,
-            completion_tokens: 12599,
-            reasoning_tokens: 1269,
-            total_tokens: 28017,
-            output_tps: Some(12_498_000.0 / 13_199.0),
-            total_tps: Some(26_497_000.0 / 13_799.0),
+            prompt_tokens: 13999,
+            cached_tokens: 10627,
+            uncached_prompt_tokens: 3372,
+            cache_hit_ratio: 10627.0 / 13999.0,
+            completion_tokens: 11299,
+            reasoning_tokens: 1199,
+            total_tokens: 26497,
+            // stale_run has max(9999-9999, 0) == 0 output denominator;
+            // aggregate sum(denom) stays 3200, so no fallback at total level.
+            output_tps: Some(12_498_000.0 / 3200.0),
+            total_tps: Some(26_497_000.0 / 13799.0),
             avg_ttft_ms: 10599.0 / 4.0,
         },
         "wide total",
@@ -834,35 +815,48 @@ fn stats_days_filter_includes_stale_runs_only_in_wider_window() {
     assert_eq!(wide["attribution"]["by_queue"], 2);
     assert_eq!(wide["attribution"]["by_default"], 2);
 
+    // The stale `pi-dev` run and `local-fast`/`local-native` runs all resolve to
+    // the same parmenide provider model, so their jobs aggregate in 90 days.
     let stale = wide["models"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["model"] == "pi-dev-model")
-        .expect("pi-dev-model present in 90-day window");
-    assert_eq!(stale["jobs"], 1);
-    assert_num(num(stale, "jobs_pct"), 1.0 / 7.0, "stale jobs_pct");
-    assert_eq!(stale["completed"], 1);
-    assert_num(num(stale, "success_rate"), 1.0, "stale success_rate");
-    assert_num(num(stale, "failure_rate"), 0.0, "stale failure_rate");
+        .find(|m| m["model"] == "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+        .expect("parmenide model present in 90-day window");
+    assert_eq!(stale["jobs"], 4);
+    assert_num(num(stale, "jobs_pct"), 4.0 / 7.0, "wide parmenide jobs_pct");
+    assert_eq!(stale["completed"], 2);
+    assert_eq!(stale["failed"], 1);
+    assert_eq!(stale["stalled"], 0);
+    assert_eq!(stale["running"], 1);
+    assert_num(
+        num(stale, "success_rate"),
+        0.5,
+        "wide parmenide success_rate",
+    );
+    assert_num(
+        num(stale, "failure_rate"),
+        0.25,
+        "wide parmenide failure_rate",
+    );
     assert_eq!(stale["attribution"]["by_phase"], 1);
-    assert_eq!(stale["attribution"]["by_queue"], 0);
-    assert_eq!(stale["attribution"]["by_default"], 0);
+    assert_eq!(stale["attribution"]["by_queue"], 1);
+    assert_eq!(stale["attribution"]["by_default"], 2);
     assert_usage(
         stale,
         &ExpectedUsage {
-            prompt_tokens: 9999,
-            cached_tokens: 999,
-            uncached_prompt_tokens: 9000,
-            cache_hit_ratio: 999.0 / 9999.0,
-            completion_tokens: 9999,
-            reasoning_tokens: 999,
-            total_tokens: 20997,
-            output_tps: Some(10_998_000.0 / 9999.0),
-            total_tps: Some(20_997_000.0 / 9999.0),
-            avg_ttft_ms: 9999.0,
+            prompt_tokens: 10999,
+            cached_tokens: 9927,
+            uncached_prompt_tokens: 1072,
+            cache_hit_ratio: 9927.0 / 10999.0,
+            completion_tokens: 10299,
+            reasoning_tokens: 1099,
+            total_tokens: 22397,
+            output_tps: Some(11_398_000.0 / 1200.0),
+            total_tps: Some(22_397_000.0 / 11499.0),
+            avg_ttft_ms: 10299.0 / 2.0,
         },
-        "stale pi-dev-model",
+        "wide parmenide model",
     );
     assert!(!wide.to_string().contains("SECRET_GOAL_STALE"));
 
@@ -911,13 +905,12 @@ fn stats_human_table_is_aligned_and_prints_schema_banner_on_stderr() {
         "By model",
         "MODEL",
         "TOTAL",
-        "local-model",
+        "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M",
         "opencode-go/hy4-flash",
-        "qwen4-35b",
-        "unknown (agy)",
+        "gemini-helium-medium",
         "550.0",
-        "22.9%",
-        "100.0%",
+        "23.3%",
+        "33.3%",
         " - ",
     ] {
         assert!(
@@ -974,15 +967,16 @@ fn stats_json_is_ansi_free_and_clamps_over_cache_ratio() {
 
     let report: Value = serde_json::from_str(&stdout).expect("valid JSON stdout");
     assert_eq!(report["schema_version"], 2);
-    // qwen4-35b has cached (9033) > prompt (1050) from Anthropic-style cache tokens.
+    // The parmenide model has cached (8928) > prompt (1000) from
+    // Anthropic-style cache tokens on its only eligible phase.
     let qwen = report["models"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["model"] == "qwen4-35b")
-        .expect("qwen4-35b row");
-    assert_eq!(qwen["cached_tokens"], 9033);
-    assert_eq!(qwen["prompt_tokens"], 1050);
+        .find(|m| m["model"] == "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M")
+        .expect("parmenide model row");
+    assert_eq!(qwen["cached_tokens"], 8928);
+    assert_eq!(qwen["prompt_tokens"], 1000);
     assert_eq!(qwen["uncached_prompt_tokens"], 0);
     assert_eq!(num(qwen, "cache_hit_ratio"), 1.0);
     assert!(report["models"]

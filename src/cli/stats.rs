@@ -95,7 +95,7 @@ pub struct StatsCoverage {
 
 /// Token usage and weighted throughput/TTFT metrics shared by totals and model rows.
 ///
-/// Throughput uses sum-of-numerators / sum-of-denominators over `completed`
+/// All token and throughput columns use the same eligible phase set: `completed`
 /// phases with `completion_tokens > 0 && llm_total_ms > 0`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct StatsUsageMetrics {
@@ -120,6 +120,7 @@ pub struct StatsTotal {
     pub cancelled: usize,
     pub running: usize,
     pub success_rate: f64,
+    pub failure_rate: f64,
     #[serde(flatten)]
     pub usage: StatsUsageMetrics,
     pub phases_with_usage: usize,
@@ -172,31 +173,28 @@ struct UsageAccumulator {
 
 impl UsageAccumulator {
     fn add_phase(&mut self, p: &StatsPhaseUsageRow) {
+        self.phase_count += 1;
+        let completion = p.completion_tokens.max(0) as u64;
+        let total_ms = p.llm_total_ms.max(0) as u64;
+        if p.status != "completed" || completion == 0 || total_ms == 0 {
+            return;
+        }
+
         let prompt = p.prompt_tokens.max(0) as u64;
         let cached = p.cached_tokens.max(0) as u64;
-        let completion = p.completion_tokens.max(0) as u64;
         let reasoning = p.reasoning_tokens.max(0) as u64;
         let ttft = p.llm_ttft_ms.max(0) as u64;
-        let total_ms = p.llm_total_ms.max(0) as u64;
 
         self.prompt_tokens += prompt;
         self.cached_tokens += cached;
         self.completion_tokens += completion;
         self.reasoning_tokens += reasoning;
-        self.phase_count += 1;
-
-        if p.status == "completed" && completion > 0 && total_ms > 0 {
-            self.output_tokens += completion + reasoning;
-            self.output_denominator_ms += if total_ms > ttft {
-                total_ms - ttft
-            } else {
-                total_ms
-            };
-            self.total_tps_numerator += prompt + completion + reasoning;
-            self.total_denominator_ms += total_ms;
-            self.ttft_sum_ms += ttft;
-            self.phases_with_usage += 1;
-        }
+        self.output_tokens += completion + reasoning;
+        self.output_denominator_ms += total_ms.saturating_sub(ttft);
+        self.total_tps_numerator += prompt + completion + reasoning;
+        self.total_denominator_ms += total_ms;
+        self.ttft_sum_ms += ttft;
+        self.phases_with_usage += 1;
     }
 
     fn merge(&mut self, other: &UsageAccumulator) {
@@ -214,8 +212,15 @@ impl UsageAccumulator {
     }
 
     fn into_metrics(self) -> (StatsUsageMetrics, usize, usize) {
-        let output_tps = (self.output_denominator_ms > 0)
-            .then(|| self.output_tokens as f64 * 1000.0 / self.output_denominator_ms as f64);
+        // Fall back to sum(llm_total_ms) when every eligible phase has
+        // llm_ttft_ms >= llm_total_ms (sum of max(total - ttft, 0) == 0).
+        let output_denominator = if self.output_denominator_ms > 0 {
+            self.output_denominator_ms
+        } else {
+            self.total_denominator_ms
+        };
+        let output_tps = (output_denominator > 0)
+            .then(|| self.output_tokens as f64 * 1000.0 / output_denominator as f64);
         let total_tps = (self.total_denominator_ms > 0)
             .then(|| self.total_tps_numerator as f64 * 1000.0 / self.total_denominator_ms as f64);
         let avg_ttft_ms = if self.phases_with_usage > 0 {
@@ -322,8 +327,9 @@ pub fn resolve_attribution(run: &StatsRunRow, active_profile_name: &str) -> (Str
 
 /// Resolve an attributed profile name to a model label from configuration.
 ///
-/// Uses `profiles[name].model`, then `providers[provider].model` when the
-/// profile runner (or the profile name itself) is a `native:<provider>` spec.
+/// Priority: `profiles[name].model`, then `providers.parmenide.model` when the
+/// profile runner is `pi-dev`, then `providers[provider].model` when the profile
+/// runner (or the profile name itself) is a `native:<provider>` spec.
 /// Unresolved profiles are labelled `unknown (<profile/runner>)`.
 pub fn profile_to_model<C: StatsConfig>(profile: &str, config: &C) -> String {
     let global = config.stats_global();
@@ -345,7 +351,20 @@ pub fn profile_to_model<C: StatsConfig>(profile: &str, config: &C) -> String {
         } else {
             profile
         });
-    if let Some(provider) = runner.strip_prefix("native:") {
+    if runner == "pi-dev" {
+        if let Some(model) = global
+            .providers
+            .get("parmenide")
+            .map(|p| p.model.trim())
+            .filter(|m| !m.is_empty())
+        {
+            return model.to_string();
+        }
+    }
+    let native_provider = runner
+        .strip_prefix("native:")
+        .or_else(|| profile.strip_prefix("native:"));
+    if let Some(provider) = native_provider {
         if let Some(model) = global
             .providers
             .get(provider)
@@ -464,6 +483,11 @@ pub fn build_report<C: StatsConfig>(
     } else {
         0.0
     };
+    total.failure_rate = if total_jobs > 0 {
+        (total.failed + total.stalled) as f64 / total_jobs as f64
+    } else {
+        0.0
+    };
     total.usage = usage;
     total.phases_with_usage = phases_with_usage;
     total.phase_count = phase_count;
@@ -548,11 +572,7 @@ pub fn render_human(report: &StatsReport) -> String {
         total.jobs,
         "100.0%",
         fmt_ratio(total.success_rate),
-        fmt_ratio(if total.jobs > 0 {
-            (total.failed + total.stalled) as f64 / total.jobs as f64
-        } else {
-            0.0
-        }),
+        fmt_ratio(total.failure_rate),
         fmt_tps(total.usage.output_tps),
         fmt_tps(total.usage.total_tps),
         total.usage.prompt_tokens,
@@ -638,6 +658,28 @@ mod tests {
                 ..crate::config::ProfileConfig::default()
             },
         );
+        config.profiles.insert(
+            "local-fast".into(),
+            crate::config::ProfileConfig {
+                runner: Some("pi-dev".into()),
+                ..crate::config::ProfileConfig::default()
+            },
+        );
+        config.profiles.insert(
+            "pi-dev".into(),
+            crate::config::ProfileConfig {
+                runner: Some("pi-dev".into()),
+                ..crate::config::ProfileConfig::default()
+            },
+        );
+        config.profiles.insert(
+            "agy".into(),
+            crate::config::ProfileConfig {
+                runner: Some("agy".into()),
+                model: Some("gemini-helium-medium".into()),
+                ..crate::config::ProfileConfig::default()
+            },
+        );
         config
     }
 
@@ -702,7 +744,9 @@ mod tests {
         );
         assert_eq!(profile_to_model("local-native", &config), "qwen4");
         assert_eq!(profile_to_model("native:parmenide", &config), "qwen4");
-        assert_eq!(profile_to_model("agy", &config), "unknown (agy)");
+        assert_eq!(profile_to_model("pi-dev", &config), "qwen4");
+        assert_eq!(profile_to_model("local-fast", &config), "qwen4");
+        assert_eq!(profile_to_model("agy", &config), "gemini-helium-medium");
         assert_eq!(
             profile_to_model("native:missing", &config),
             "unknown (native:missing)"
@@ -770,6 +814,7 @@ mod tests {
         assert_eq!(report.total.cancelled, 1);
         assert_eq!(report.total.running, 1);
         assert!((report.total.success_rate - 0.2).abs() < 1e-9);
+        assert!((report.total.failure_rate - 0.4).abs() < 1e-9);
 
         let qwen = &report.models[0];
         assert_eq!(qwen.jobs, 3);
@@ -780,13 +825,13 @@ mod tests {
         assert_eq!(qwen.attribution.by_phase, 1);
         assert_eq!(qwen.attribution.by_queue, 1);
         assert_eq!(qwen.attribution.by_default, 1);
-        assert_eq!(qwen.usage.prompt_tokens, 1300);
+        assert_eq!(qwen.usage.prompt_tokens, 300);
         assert_eq!(qwen.usage.cached_tokens, 300);
-        assert_eq!(qwen.usage.uncached_prompt_tokens, 1000);
-        assert!((qwen.usage.cache_hit_ratio - 300.0 / 1300.0).abs() < 1e-9);
+        assert_eq!(qwen.usage.uncached_prompt_tokens, 0);
+        assert_eq!(qwen.usage.cache_hit_ratio, 1.0);
         assert_eq!(qwen.usage.completion_tokens, 600);
         assert_eq!(qwen.usage.reasoning_tokens, 0);
-        assert_eq!(qwen.usage.total_tokens, 1900);
+        assert_eq!(qwen.usage.total_tokens, 900);
         approx(qwen.usage.output_tps, 600_000.0 / 1800.0);
         approx(qwen.usage.total_tps, 900_000.0 / 2000.0);
         assert!((qwen.usage.avg_ttft_ms - 200.0).abs() < 1e-9);
@@ -800,28 +845,28 @@ mod tests {
         assert_eq!(opencode.attribution.by_phase, 1);
         assert_eq!(opencode.attribution.by_queue, 1);
         assert_eq!(opencode.attribution.by_default, 0);
-        assert_eq!(opencode.usage.prompt_tokens, 350);
-        assert_eq!(opencode.usage.cached_tokens, 922);
-        assert_eq!(opencode.usage.uncached_prompt_tokens, 0);
-        assert_eq!(opencode.usage.cache_hit_ratio, 1.0);
-        assert_eq!(opencode.usage.completion_tokens, 900);
-        assert_eq!(opencode.usage.reasoning_tokens, 150);
-        assert_eq!(opencode.usage.total_tokens, 1400);
-        // weighted: (200+50 + 200) * 1000 / ((1000-100) + 500)
-        approx(opencode.usage.output_tps, 450_000.0 / 1400.0);
-        // weighted: (350 + 300) * 1000 / (1000 + 500)
+        assert_eq!(opencode.usage.prompt_tokens, 200);
+        assert_eq!(opencode.usage.cached_tokens, 20);
+        assert_eq!(opencode.usage.uncached_prompt_tokens, 180);
+        assert!((opencode.usage.cache_hit_ratio - 0.1).abs() < 1e-9);
+        assert_eq!(opencode.usage.completion_tokens, 400);
+        assert_eq!(opencode.usage.reasoning_tokens, 50);
+        assert_eq!(opencode.usage.total_tokens, 650);
+        // Eligible: (100,20,200,50,100,1000) and (100,0,200,0,600,500);
+        // second phase has max(500-600, 0) == 0 output denominator.
+        approx(opencode.usage.output_tps, 450_000.0 / 900.0);
         approx(opencode.usage.total_tps, 650_000.0 / 1500.0);
         assert!((opencode.usage.avg_ttft_ms - 350.0).abs() < 1e-9);
 
         // Aggregate weighted throughput, not mean of per-model ratios.
-        approx(report.total.usage.output_tps, 1_050_000.0 / 3200.0);
+        approx(report.total.usage.output_tps, 1_050_000.0 / 2700.0);
         approx(report.total.usage.total_tps, 1_550_000.0 / 3500.0);
         assert!((report.total.usage.avg_ttft_ms - 300.0).abs() < 1e-9);
-        assert_eq!(report.total.usage.prompt_tokens, 1650);
-        assert_eq!(report.total.usage.cached_tokens, 1222);
-        assert_eq!(report.total.usage.uncached_prompt_tokens, 428);
-        assert!((report.total.usage.cache_hit_ratio - 1222.0 / 1650.0).abs() < 1e-9);
-        assert_eq!(report.total.usage.total_tokens, 3300);
+        assert_eq!(report.total.usage.prompt_tokens, 500);
+        assert_eq!(report.total.usage.cached_tokens, 320);
+        assert_eq!(report.total.usage.uncached_prompt_tokens, 180);
+        assert!((report.total.usage.cache_hit_ratio - 320.0 / 500.0).abs() < 1e-9);
+        assert_eq!(report.total.usage.total_tokens, 1550);
         assert_eq!(report.total.phases_with_usage, 3);
         assert_eq!(report.total.phase_count, 6);
         assert_eq!(report.coverage.phases_with_usage, 3);
@@ -887,6 +932,7 @@ mod tests {
         assert_eq!(parsed["days"], 30);
         assert_eq!(parsed["generated_at"], "2026-12-26T00:00:00Z");
         assert_eq!(parsed["total"]["jobs"], 5);
+        assert!((parsed["total"]["failure_rate"].as_f64().unwrap() - 0.4).abs() < 1e-9);
         assert_eq!(parsed["models"][0]["model"], "qwen4");
         assert_eq!(parsed["coverage"]["coverage"], 0.5);
         assert_eq!(parsed["attribution"]["by_default"], 1);
@@ -915,6 +961,36 @@ mod tests {
     }
 
     #[test]
+    fn output_tps_falls_back_to_total_ms_when_ttft_consumes_all_eligible_time() {
+        let config = model_test_config();
+        let snapshot = StatsSnapshot {
+            runs: vec![run_row("r1", "completed", Some("opencode"), None)],
+            phases: vec![
+                usage_phase("r1", "completed", 100, 10, 200, 50, 500, 500),
+                usage_phase("r1", "completed", 300, 20, 0, 0, 100, 50),
+            ],
+        };
+        let report = build_report(
+            &snapshot,
+            &config,
+            "local-native",
+            30,
+            "2026-12-26T00:00:00Z".into(),
+        );
+        // Only the first phase is eligible (second has completion_tokens == 0):
+        // sum(max(total - ttft, 0)) == 0, so denominator falls back to 500ms.
+        assert_eq!(report.total.phases_with_usage, 1);
+        assert_eq!(report.total.phase_count, 2);
+        assert_eq!(report.total.usage.prompt_tokens, 100);
+        assert_eq!(report.total.usage.cached_tokens, 10);
+        assert_eq!(report.total.usage.completion_tokens, 200);
+        assert_eq!(report.total.usage.reasoning_tokens, 50);
+        approx(report.total.usage.output_tps, 250_000.0 / 500.0);
+        approx(report.total.usage.total_tps, 350_000.0 / 500.0);
+        assert!((report.total.usage.avg_ttft_ms - 500.0).abs() < 1e-9);
+    }
+
+    #[test]
     fn model_report_without_usage_has_none_throughput() {
         let config = model_test_config();
         let snapshot = StatsSnapshot {
@@ -929,7 +1005,7 @@ mod tests {
             "2026-12-26T00:00:00Z".into(),
         );
         assert_eq!(report.models.len(), 1);
-        assert_eq!(report.models[0].model, "unknown (agy)");
+        assert_eq!(report.models[0].model, "gemini-helium-medium");
         assert_eq!(report.total.usage.output_tps, None);
         assert_eq!(report.total.usage.total_tps, None);
         assert_eq!(report.total.usage.avg_ttft_ms, 0.0);
