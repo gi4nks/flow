@@ -973,8 +973,9 @@ pub fn run_queue_with_exe_options(
     )
 }
 
-/// Strict FIFO sequential coordinator: keeps the snapshot + `mark_queue_job_running`
-/// path in `execute_job` so single-slot output and ordering are unchanged.
+/// Strict FIFO sequential coordinator using the atomic `claim_next_pending_job`
+/// and `execute_claimed_job` path so dependency checks and failure propagation
+/// happen in the same `BEGIN IMMEDIATE` transaction.
 fn run_queue_sequential(
     store: &RunStore,
     logs_dir: &Path,
@@ -990,7 +991,7 @@ fn run_queue_sequential(
         if shutdown_requested() {
             break;
         }
-        let maybe_job = next_eligible_pending_job(store, &failed_repos)?;
+        let maybe_job = store.claim_next_pending_job(&failed_repos)?;
         let Some(job) = maybe_job else {
             if watch {
                 sleep_with_shutdown(poll_interval);
@@ -1005,7 +1006,7 @@ fn run_queue_sequential(
             break;
         };
 
-        let _ok = execute_job(store, logs_dir, exe, &job, quiet, job_timeout_secs)?;
+        let _ok = execute_claimed_job(store, logs_dir, exe, &job, quiet, job_timeout_secs)?;
         // An explicit stop/cancel is not a failure and must not trip --stop-on-fail.
         if stop_on_fail
             && store
@@ -1216,16 +1217,6 @@ fn run_queue_parallel(
             None => Ok(()),
         }
     })
-}
-
-fn next_eligible_pending_job(
-    store: &RunStore,
-    failed_repos: &HashSet<String>,
-) -> Result<Option<QueueJob>, FlowError> {
-    if failed_repos.is_empty() {
-        return store.next_pending_job();
-    }
-    store.next_pending_job_excluding_repos(failed_repos)
 }
 
 /// Remove ANSI CSI/OSC/escape sequences while passing all other bytes (including
