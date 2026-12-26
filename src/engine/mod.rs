@@ -1696,3 +1696,45 @@ pub async fn run_step_verify(
     let combined = format!("{stdout}\n{stderr}");
     (false, combined.trim().to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runners::native::split_system_user_prompt;
+
+    #[test]
+    fn build_repair_prompt_without_refs_places_diagnostic_in_user_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let diagnostic = "verify gate failed (exit 101)\nassertion `left == right` failed";
+        let prompt = build_repair_prompt(diagnostic, dir.path()).unwrap();
+
+        let (sys, user) = split_system_user_prompt(&prompt);
+        let sys = sys.expect("expected static system prefix");
+        assert!(sys.contains("Fix ONLY the root cause"));
+        assert!(sys.contains("re-run at least the targeted test/check that failed"));
+        assert!(!sys.contains("\n## Error Output\n```"));
+        assert!(!sys.contains(diagnostic));
+        assert!(user.starts_with("## Error Output\n```\n"));
+        assert!(user.contains(diagnostic));
+    }
+
+    #[test]
+    fn build_repair_prompt_with_refs_packs_snippets_and_keeps_error_in_user_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/failing.rs"), "pub fn broken() {}\n").unwrap();
+        let diagnostic = "error: src/failing.rs:3:5 assertion failed";
+        let prompt = build_repair_prompt(diagnostic, dir.path()).unwrap();
+
+        let (sys, user) = split_system_user_prompt(&prompt);
+        let sys = sys.expect("expected static system prefix");
+        assert!(sys.contains("Fix ONLY the root cause"));
+        assert!(sys.contains("re-run at least the targeted test/check that failed"));
+        assert!(sys.contains("## File: src/failing.rs"));
+        assert!(sys.contains("pub fn broken() {}"));
+        assert!(!sys.contains("\n## Error Output\n```"));
+        assert!(user.contains("## Active Task\n"));
+        assert!(user.contains("\n## Error Output\n```\n"));
+        assert!(user.contains(diagnostic));
+    }
+}
