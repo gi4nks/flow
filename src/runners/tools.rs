@@ -576,13 +576,18 @@ where
     let mut chunk = [0u8; 8192];
     loop {
         match p.read(&mut chunk).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => {
                 let remaining = cap.saturating_sub(buf.len());
                 if remaining > 0 {
                     buf.extend_from_slice(&chunk[..n.min(remaining)]);
                 }
             }
+            // SIGCHLD from spawned test processes can interrupt reads (Tokio's
+            // signal handlers do not set SA_RESTART). Retry instead of dropping
+            // the pipe early, which would send SIGPIPE/BrokenPipe to the child.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
     buf
@@ -946,6 +951,41 @@ mod tests {
             "got: {:?}",
             &out[..48]
         );
+    }
+
+    #[tokio::test]
+    async fn drain_limited_retries_interrupted_reads_instead_of_closing_pipe() {
+        use tokio::io::AsyncRead;
+
+        struct InterruptedThenData {
+            chunks: Vec<Result<Vec<u8>, std::io::Error>>,
+        }
+
+        impl AsyncRead for InterruptedThenData {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                match self.chunks.remove(0) {
+                    Ok(bytes) => {
+                        buf.put_slice(&bytes);
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                    Err(e) => std::task::Poll::Ready(Err(e)),
+                }
+            }
+        }
+
+        let reader = InterruptedThenData {
+            chunks: vec![
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+                Ok(b"hello".to_vec()),
+                Ok(Vec::new()),
+            ],
+        };
+        let drained = drain_limited(Some(reader), 64).await;
+        assert_eq!(drained, b"hello");
     }
 
     #[test]
