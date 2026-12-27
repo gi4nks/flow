@@ -1,4 +1,4 @@
-# ADR 023: Early inefficiency guardrails and local-profile turn budgets
+# ADR 023: Early inefficiency guardrails, local-profile turn budgets, and long-step tool-output compaction
 
 - **Status**: accepted
 - **Date**: 2026-12-27
@@ -63,6 +63,28 @@ producing findings. Two related inefficiencies remained:
    not recorded. The set is local to one `run` (step), so a new step/session
    may retry. Policy gates, allowlists and hook stdout are untouched.
 
+5. **Long-step tool-output compaction (G6)** — the T5 benchmark
+   (`local-native`, 38 turns, 157.3k cumulative prompt input tokens) showed the
+   old 60%-of-`max_prompt_tokens` pruning threshold (floor 4000) never fired on
+   long local steps, so every turn re-sent the full history. `native.rs` now
+   exposes `should_prune_tool_results_with_turns(messages, max_prompt_tokens,
+   assistant_tool_turns)`: pruning triggers when the estimated prompt size
+   exceeds `(max_prompt_tokens * 40 / 100).max(3000)` OR the step has
+   `assistant_tool_turns >= ASSISTANT_TOOL_TURN_PRUNE_THRESHOLD` (12). The old
+   `should_prune_tool_results` stays as a thin wrapper (turn count 0) for
+   backwards compatibility. `run()` counts assistant tool-call turns in the
+   rolling `messages` and calls the new helper. `prune_old_tool_results` keeps
+   the rolling recent window (`KEEP_RECENT_TOOL_TURNS = 6`, within 6..=8),
+   preserves EVERY `tool_call`/`tool_result` id pair (OpenAI protocol
+   invariant), and truncates oversized payloads (`> PRUNE_TOOL_OUTPUT_CHARS`)
+   of ANY tool — not just `run_cmd` — into `[output truncated: <label>, N
+   chars]` using the existing `tool_call_label` mapping. Messages whose content
+   starts with `ERROR:` or an existing stub marker (`[output truncated:`,
+   `[read_file deduplicated:`, `[tool rejected:`) are never compacted, so error
+   strings and policy/guardrail stubs stay visible to the model. Short steps
+   (<12 turns, under the token threshold) remain append-only to preserve KV
+   prefix cache hits.
+
 ## Consequences
 - Positive: the model receives a concrete `Previous attempt ...` nudge before
   burning the whole turn budget, without mutating prior messages or weakening
@@ -77,7 +99,11 @@ producing findings. Two related inefficiencies remained:
 - `src/engine/state.rs` — early guardrail constants, state, canonical read-path
   counting, `check_early_guardrail`, unit tests.
 - `src/runners/native.rs` — per-run control state and one-shot user-message
-  injection; `tests/native_runner_test.rs` scripted-mock tests.
+  injection; pruning trigger (`should_prune_tool_results_with_turns`,
+  `ASSISTANT_TOOL_TURN_PRUNE_THRESHOLD`, `KEEP_RECENT_TOOL_TURNS`,
+  `PRUNE_TOOL_OUTPUT_CHARS`) and `prune_old_tool_results` truncation;
+  `tests/native_runner_test.rs` scripted-mock tests and unit tests in the
+  `tests` module of `native.rs`.
 - `src/config/mod.rs`, `src/engine/router.rs`, `src/cli/mod.rs`,
   `src/engine/mod.rs` — G4 cap API, call-site migration, tests in
   `tests/config_test.rs`, `tests/cli_e2e_test.rs`, `src/cli/json_output.rs`.
