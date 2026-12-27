@@ -84,7 +84,7 @@ async fn assert_recorded_max_turns(
 
 #[tokio::test]
 async fn records_default_max_turns() {
-    assert_recorded_max_turns(4, None, 25).await;
+    assert_recorded_max_turns(4, None, 40).await;
 }
 
 #[tokio::test]
