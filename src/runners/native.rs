@@ -18,6 +18,7 @@ use crate::runners::usage::{OpenAiUsageAdapter, UsageAdapter};
 use crate::runners::{
     BoxFuture, PhaseKind, PhaseRequest, PhaseResult, PhaseRunner, RunEvent, ToolAccess,
 };
+use crate::ui::console::truncate_display_hint;
 
 /// Default tool-turn cap applied when no explicit cap is configured.
 pub const DEFAULT_MAX_TOOL_TURNS: usize = 25;
@@ -1354,6 +1355,11 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 RunEvent::ToolEnd {
                                     tool: name.clone(),
                                     is_error: *is_err,
+                                    message: if *is_err {
+                                        format_tool_error_message(output)
+                                    } else {
+                                        None
+                                    },
                                 },
                             )
                             .await;
@@ -1483,6 +1489,11 @@ impl PhaseRunner for NativeOpenAiRunner {
                                     RunEvent::ToolEnd {
                                         tool: tool_name,
                                         is_error: is_err,
+                                        message: if is_err {
+                                            format_tool_error_message(&out)
+                                        } else {
+                                            None
+                                        },
                                     },
                                 )
                                 .await;
@@ -1554,6 +1565,11 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 RunEvent::ToolEnd {
                                     tool: name.clone(),
                                     is_error: is_err,
+                                    message: if is_err {
+                                        format_tool_error_message(&tool_out)
+                                    } else {
+                                        None
+                                    },
                                 },
                             )
                             .await;
@@ -1698,6 +1714,22 @@ pub fn format_tool_hint(name: &str, args: &Value) -> Option<String> {
             .map(|s| s.replace('\n', " "))
             .filter(|s| !s.is_empty()),
     }
+}
+
+/// Extracts a short, single-line console message from tool error output:
+/// first non-empty line, trimmed, with the `ERROR: ` prefix removed and capped
+/// at 160 characters so raw file content or secrets cannot flood the console.
+pub fn format_tool_error_message(output: &str) -> Option<String> {
+    let first = output.lines().find(|line| !line.trim().is_empty())?;
+    let cleaned = first
+        .trim()
+        .strip_prefix("ERROR:")
+        .unwrap_or(first.trim())
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(truncate_display_hint(cleaned, 160).into_owned())
 }
 
 #[cfg(test)]
@@ -2070,6 +2102,26 @@ mod usage_tests {
             Some("a/b.md")
         );
         assert_eq!(format_tool_hint("run_cmd", &json!({})), None);
+    }
+
+    #[test]
+    fn formats_first_line_of_tool_error_output() {
+        assert_eq!(
+            format_tool_error_message(
+                "ERROR: invalid JSON arguments for tool 'write_file': bad\nmore details"
+            ),
+            Some("invalid JSON arguments for tool 'write_file': bad".into())
+        );
+        assert_eq!(
+            format_tool_error_message("\n   \nERROR:   boom \n"),
+            Some("boom".into())
+        );
+        assert_eq!(format_tool_error_message("ERROR:"), None);
+        assert_eq!(format_tool_error_message(""), None);
+        let long = format!("ERROR: {}", "x".repeat(300));
+        let short = format_tool_error_message(&long).expect("message");
+        assert_eq!(short.chars().count(), 160);
+        assert!(short.ends_with("..."));
     }
 }
 

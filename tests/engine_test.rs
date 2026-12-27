@@ -1071,6 +1071,7 @@ async fn guardrail_abort_skips_auto_verify_and_stalls_after_retries() {
                             .send(RunEvent::ToolEnd {
                                 tool: "read_file".into(),
                                 is_error: false,
+                                message: None,
                             })
                             .await;
                     }

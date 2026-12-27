@@ -89,6 +89,8 @@ pub enum RunEvent {
     ToolEnd {
         tool: String,
         is_error: bool,
+        /// First line of the tool error message, when available.
+        message: Option<String>,
     },
     TextDelta(String),
     Error(String),
