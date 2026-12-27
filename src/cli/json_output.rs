@@ -193,7 +193,10 @@ mod tests {
         let out = ConfigJsonOutput::from(&resolved);
         assert_eq!(out.schema_version, 1);
         assert_eq!(out.available_names.providers, vec!["local"]);
-        assert_eq!(out.available_names.profiles, vec!["agy", "local-fast"]);
+        assert_eq!(
+            out.available_names.profiles,
+            vec!["agy", "local-fast", "local-native"]
+        );
         assert_eq!(
             out.available_names.workflows,
             vec!["agy", "hybrid", "local"]

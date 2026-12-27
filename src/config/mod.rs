@@ -28,6 +28,15 @@ impl Default for Config {
             "local-fast".to_string(),
             ProfileConfig {
                 runner: Some("native:local".to_string()),
+                max_turns_per_step: Some(LOCAL_PROFILE_MAX_TURNS_PER_STEP),
+                ..ProfileConfig::default()
+            },
+        );
+        profiles.insert(
+            "local-native".to_string(),
+            ProfileConfig {
+                runner: Some("native:local".to_string()),
+                max_turns_per_step: Some(LOCAL_PROFILE_MAX_TURNS_PER_STEP),
                 ..ProfileConfig::default()
             },
         );
@@ -176,6 +185,9 @@ pub struct ProfileConfig {
     /// passes `--dangerously-skip-permissions`). Defaults to `false`.
     #[serde(default)]
     pub allow_skip_permissions: bool,
+    /// Optional per-step tool-turn cap for this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns_per_step: Option<usize>,
 }
 
 /// Default `max_files_per_step`; a profile left at this value adopts the derived budget.
@@ -183,6 +195,10 @@ pub const DEFAULT_MAX_FILES_PER_STEP: usize = 3;
 
 /// Default runner spec used when a profile does not set `runner`.
 pub const DEFAULT_RUNNER: &str = "native:local";
+
+/// Per-step tool-turn budget for the local profiles (`local-fast`,
+/// `local-native`), aligned with the native runner cap.
+pub const LOCAL_PROFILE_MAX_TURNS_PER_STEP: usize = 40;
 
 impl ProfileConfig {
     /// Effective runner spec of the profile: the single `runner` field, or
@@ -205,6 +221,7 @@ impl Default for ProfileConfig {
             model: None,
             step_thinking: "minimal".to_string(),
             allow_skip_permissions: false,
+            max_turns_per_step: None,
         }
     }
 }
@@ -641,6 +658,22 @@ pub fn apply_phase_profile_overrides(
 /// so runner stop and handoff stop stay aligned. Clamped to the safety cap.
 pub fn effective_max_turns_per_step(project: &ProjectConfig) -> usize {
     crate::runners::native::resolve_max_tool_turns(project.max_turns_per_step)
+}
+
+/// Effective per-step turn cap for a named profile. An explicit
+/// `ProjectConfig::max_turns_per_step` override wins; otherwise the local
+/// profiles get [`LOCAL_PROFILE_MAX_TURNS_PER_STEP`] and other profiles fall
+/// back to [`effective_max_turns_per_step`]. Always clamped by the runner's
+/// safety cap.
+pub fn effective_max_turns_for_profile(profile: Option<&str>, project: &ProjectConfig) -> usize {
+    let cap = crate::runners::native::MAX_TOOL_TURNS_SAFETY_CAP;
+    if let Some(override_cap) = project.max_turns_per_step {
+        return override_cap.min(cap);
+    }
+    match profile {
+        Some("local-fast" | "local-native") => LOCAL_PROFILE_MAX_TURNS_PER_STEP.min(cap),
+        _ => effective_max_turns_per_step(project),
+    }
 }
 
 /// The profile that drives the given phase under the active workflow/profile:

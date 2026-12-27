@@ -457,7 +457,10 @@ max_steps = 10
     }
     assert_eq!(config_json["active_profile_name"], "local-fast");
     let names = &config_json["available_names"];
-    assert_eq!(names["profiles"], serde_json::json!(["agy", "local-fast"]));
+    assert_eq!(
+        names["profiles"],
+        serde_json::json!(["agy", "local-fast", "local-native"])
+    );
     assert_eq!(
         names["workflows"],
         serde_json::json!(["agy", "hybrid", "local"])
