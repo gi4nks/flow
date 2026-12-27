@@ -1643,6 +1643,15 @@ fn run_native_step(
     repo_dir: std::path::PathBuf,
     events: mpsc::Sender<RunEvent>,
 ) -> impl std::future::Future<Output = Result<flow::runners::PhaseResult, FlowError>> {
+    run_native_step_with_cap(base_url, repo_dir, events, None)
+}
+
+fn run_native_step_with_cap(
+    base_url: String,
+    repo_dir: std::path::PathBuf,
+    events: mpsc::Sender<RunEvent>,
+    max_turns: Option<usize>,
+) -> impl std::future::Future<Output = Result<flow::runners::PhaseResult, FlowError>> {
     let mut cfg = ProviderConfig::default_local();
     cfg.base_url = base_url;
     let runner = NativeOpenAiRunner::new("native:mock", cfg);
@@ -1660,12 +1669,53 @@ fn run_native_step(
                     tool_access: ToolAccess::Full,
                     thinking: None,
                     timeout_sec: 5,
-                    max_turns: None,
+                    max_turns,
                 },
                 events,
             )
             .await
     }
+}
+
+fn spawn_event_collector(
+    mut rx: mpsc::Receiver<RunEvent>,
+) -> (
+    Arc<tokio::sync::Mutex<Vec<RunEvent>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let collected = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&collected);
+    let task = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            sink.lock().await.push(ev);
+        }
+    });
+    (collected, task)
+}
+
+fn early_guardrail_messages(body: &Value) -> Vec<&str> {
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|m| {
+            m.get("role").and_then(Value::as_str) == Some("user")
+                && m.get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.starts_with("Previous attempt stalled:"))
+        })
+        .filter_map(|m| m["content"].as_str())
+        .collect()
+}
+
+fn early_guardrail_hints(events: &[RunEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Info(s) if s.starts_with("early guardrail:") => Some(s.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
@@ -1851,5 +1901,167 @@ async fn native_runner_invalidates_read_ledger_on_run_cmd() {
             |e| !matches!(e, RunEvent::Info(s) if s.contains("repeated read_file calls detected"))
         ),
         "fresh read must not trigger guardrail hint"
+    );
+}
+
+#[tokio::test]
+async fn early_guardrail_injects_one_shot_diagnostic_after_four_same_path_reads() {
+    let dir = tempdir().expect("tempdir");
+    let lines: Vec<String> = (1..=80).map(|i| format!("line_{i:03}")).collect();
+    std::fs::write(dir.path().join("big.txt"), lines.join("\n")).expect("write big.txt");
+
+    // Four distinct ranges on the same canonical path (no G2 duplicate reads),
+    // then one extra same-path read to prove the injection stays one-shot.
+    let reads = [
+        json!({ "path": "./big.txt", "limit": 5 }),
+        json!({ "path": "big.txt", "offset": 11, "limit": 5 }),
+        json!({ "path": "././big.txt", "offset": 21, "limit": 5 }),
+        json!({ "path": "big.txt", "offset": 31, "limit": 5 }),
+        json!({ "path": "big.txt", "offset": 41, "limit": 5 }),
+    ];
+    let mut responses: Vec<Value> = reads
+        .into_iter()
+        .map(|args| assistant_tool_calls(vec![("read_file", args)]))
+        .collect();
+    responses.push(json!({
+        "choices": [{ "message": { "role": "assistant", "content": "Done" } }]
+    }));
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    let (tx, rx) = mpsc::channel(64);
+    let (events, collector) = spawn_event_collector(rx);
+    assert_eq!(
+        run_native_step(url, dir.path().to_path_buf(), tx)
+            .await
+            .expect("step should succeed")
+            .output_text,
+        "Done"
+    );
+    collector.await.expect("collector");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 6);
+    for (turn, body) in bodies.iter().enumerate() {
+        let injected = early_guardrail_messages(body);
+        if turn < 4 {
+            assert!(
+                injected.is_empty(),
+                "no injection before the 4th same-path read (turn {turn})"
+            );
+        } else {
+            assert_eq!(
+                injected,
+                vec!["Previous attempt stalled: stop re-reading big.txt; write the remaining report/code now"],
+                "one-shot injection on turn {turn}"
+            );
+        }
+    }
+    let ev_guard = events.lock().await;
+    let hints = early_guardrail_hints(&ev_guard);
+    assert_eq!(hints.len(), 1, "exactly one early guardrail Info hint");
+    assert!(
+        hints[0].contains("stop re-reading big.txt"),
+        "hint should name the re-read path: {}",
+        hints[0]
+    );
+}
+
+#[tokio::test]
+async fn early_guardrail_injects_near_seventy_percent_turns_with_low_edit_output() {
+    let dir = tempdir().expect("tempdir");
+    // 7 distinct files -> 7 turns, 0 edits; with max_turns=10 the 7th
+    // starting turn is 70% of the budget and triggers the early diagnostic.
+    let mut responses: Vec<Value> = (0..7)
+        .map(|i| {
+            std::fs::write(
+                dir.path().join(format!("f{i}.txt")),
+                format!("content {i}\n"),
+            )
+            .expect("write fixture");
+            assistant_tool_calls(vec![("read_file", json!({ "path": format!("f{i}.txt") }))])
+        })
+        .collect();
+    responses.push(json!({
+        "choices": [{ "message": { "role": "assistant", "content": "Done" } }]
+    }));
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    let (tx, rx) = mpsc::channel(64);
+    let (events, collector) = spawn_event_collector(rx);
+    assert_eq!(
+        run_native_step_with_cap(url, dir.path().to_path_buf(), tx, Some(10))
+            .await
+            .expect("step should succeed")
+            .output_text,
+        "Done"
+    );
+    collector.await.expect("collector");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 8);
+    for (turn, body) in bodies.iter().enumerate() {
+        let injected = early_guardrail_messages(body);
+        if turn < 6 {
+            assert!(injected.is_empty(), "no injection before 70% (turn {turn})");
+        } else {
+            assert_eq!(
+                injected,
+                vec![
+                    "Previous attempt stalled: stop exploring; write the remaining report/code now"
+                ],
+                "one-shot budget-threshold injection on turn {turn}"
+            );
+        }
+    }
+    let ev_guard = events.lock().await;
+    let hints = early_guardrail_hints(&ev_guard);
+    assert_eq!(hints.len(), 1, "exactly one early guardrail Info hint");
+    assert!(hints[0].contains("stop exploring"), "hint: {}", hints[0]);
+}
+
+#[tokio::test]
+async fn early_guardrail_does_not_inject_on_normal_multi_file_reading_and_editing() {
+    let dir = tempdir().expect("tempdir");
+    let mut responses: Vec<Value> = (0..6)
+        .map(|i| {
+            std::fs::write(
+                dir.path().join(format!("m{i}.txt")),
+                format!("content {i}\n"),
+            )
+            .expect("write fixture");
+            assistant_tool_calls(vec![("read_file", json!({ "path": format!("m{i}.txt") }))])
+        })
+        .collect();
+    responses.push(assistant_tool_calls(vec![(
+        "write_file",
+        json!({ "path": "report.md", "content": "# Report\n" }),
+    )]));
+    responses.push(json!({
+        "choices": [{ "message": { "role": "assistant", "content": "Done" } }]
+    }));
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    let (tx, rx) = mpsc::channel(64);
+    let (events, collector) = spawn_event_collector(rx);
+    assert_eq!(
+        run_native_step(url, dir.path().to_path_buf(), tx)
+            .await
+            .expect("step should succeed")
+            .output_text,
+        "Done"
+    );
+    collector.await.expect("collector");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 8);
+    assert!(
+        bodies
+            .iter()
+            .all(|b| early_guardrail_messages(b).is_empty()),
+        "normal multi-file reading plus an edit must not inject the early diagnostic"
+    );
+    assert!(
+        early_guardrail_hints(&events.lock().await).is_empty(),
+        "normal progress must not emit an early guardrail Info hint"
     );
 }

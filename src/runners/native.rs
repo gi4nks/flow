@@ -8,6 +8,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{HookConfig, ProviderConfig};
 use crate::context::packer::chars_to_tokens;
+use crate::engine::state::RunControlState;
 use crate::error::FlowError;
 use crate::runners::tools::{
     execute_tool_with_ledger, safe_resolve_path, tool_definitions_json, ReadLedger,
@@ -1098,6 +1099,17 @@ impl PhaseRunner for NativeOpenAiRunner {
             let mut read_cache: HashMap<ReadFileCacheKey, ReadCacheEntry> = HashMap::new();
             let read_ledger = ReadLedger::new();
             let mut guardrail_hint_emitted = false;
+            // G3: one run-scoped control state, updated through the local emit
+            // helper below for every runner-level event.
+            let mut control = RunControlState::default();
+            async fn emit(
+                events: &mpsc::Sender<RunEvent>,
+                control: &mut RunControlState,
+                ev: RunEvent,
+            ) {
+                control.on_event(&ev);
+                let _ = events.send(ev).await;
+            }
             let reasoning_effort =
                 resolve_reasoning_effort(req.thinking.as_deref(), &self.provider.reasoning_effort);
 
@@ -1119,7 +1131,18 @@ impl PhaseRunner for NativeOpenAiRunner {
                     }
                 }
 
-                let _ = events.send(RunEvent::TurnStart).await;
+                emit(&events, &mut control, RunEvent::TurnStart).await;
+                // G3: one-shot early diagnostic as an append-only user message
+                // (KV-cache friendly), before the turn request is built.
+                if let Some(diagnostic) = control.check_early_guardrail(max_turns) {
+                    messages.push(json!({ "role": "user", "content": diagnostic }));
+                    emit(
+                        &events,
+                        &mut control,
+                        RunEvent::Info(format!("early guardrail: {diagnostic}")),
+                    )
+                    .await;
+                }
                 // `PERF-V2-03`: serialize messages/tools by reference instead of
                 // deep-cloning the full vectors into a fresh body every turn.
                 let mut body = TurnRequestBody {
@@ -1139,12 +1162,15 @@ impl PhaseRunner for NativeOpenAiRunner {
                     .post_turn_with_fallback(&client, &url, &mut body, turn_timeout, &events)
                     .await?;
                 if let Some(ttft_ms) = completion.ttft_ms {
-                    let _ = events
-                        .send(RunEvent::Info(format!("llm_ttft_ms={ttft_ms}")))
-                        .await;
+                    emit(
+                        &events,
+                        &mut control,
+                        RunEvent::Info(format!("llm_ttft_ms={ttft_ms}")),
+                    )
+                    .await;
                 }
                 if let Some(usage) = completion.usage {
-                    let _ = events.send(usage).await;
+                    emit(&events, &mut control, usage).await;
                 }
                 let finish_reason = completion.finish_reason.as_str();
                 let msg = &completion.message;
@@ -1153,14 +1179,19 @@ impl PhaseRunner for NativeOpenAiRunner {
                     if !content.is_empty() {
                         final_text.push_str(content);
                         if !completion.streamed {
-                            let _ = events.send(RunEvent::TextDelta(content.to_string())).await;
+                            emit(
+                                &events,
+                                &mut control,
+                                RunEvent::TextDelta(content.to_string()),
+                            )
+                            .await;
                         }
                     }
                 }
                 if !completion.streamed {
                     if let Some(rc) = msg.get("reasoning_content").and_then(Value::as_str) {
                         if !rc.is_empty() {
-                            let _ = events.send(RunEvent::Thinking).await;
+                            emit(&events, &mut control, RunEvent::Thinking).await;
                         }
                     }
                 }
@@ -1304,18 +1335,24 @@ impl PhaseRunner for NativeOpenAiRunner {
                             output,
                             is_err,
                         } => {
-                            let _ = events
-                                .send(RunEvent::ToolStart {
+                            emit(
+                                &events,
+                                &mut control,
+                                RunEvent::ToolStart {
                                     tool: name.clone(),
                                     hint: hint.clone(),
-                                })
-                                .await;
-                            let _ = events
-                                .send(RunEvent::ToolEnd {
+                                },
+                            )
+                            .await;
+                            emit(
+                                &events,
+                                &mut control,
+                                RunEvent::ToolEnd {
                                     tool: name.clone(),
                                     is_error: *is_err,
-                                })
-                                .await;
+                                },
+                            )
+                            .await;
                             results.push((id.clone(), output.clone(), false));
                             i += 1;
                         }
@@ -1358,12 +1395,15 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 else {
                                     continue;
                                 };
-                                let _ = events
-                                    .send(RunEvent::ToolStart {
+                                emit(
+                                    &events,
+                                    &mut control,
+                                    RunEvent::ToolStart {
                                         tool: name.clone(),
                                         hint: hint.clone(),
-                                    })
-                                    .await;
+                                    },
+                                )
+                                .await;
 
                                 // Deduplicate identical read_file calls within a step when unmodified.
                                 if let Some(key) = &*read_key {
@@ -1433,12 +1473,15 @@ impl PhaseRunner for NativeOpenAiRunner {
                                     PlannedCall::Execute { name, .. } => name.clone(),
                                     PlannedCall::Immediate { name, .. } => name.clone(),
                                 };
-                                let _ = events
-                                    .send(RunEvent::ToolEnd {
+                                emit(
+                                    &events,
+                                    &mut control,
+                                    RunEvent::ToolEnd {
                                         tool: tool_name,
                                         is_error: is_err,
-                                    })
-                                    .await;
+                                    },
+                                )
+                                .await;
                                 if !is_err {
                                     if let Some(key) = rk {
                                         read_cache.insert(
@@ -1461,12 +1504,15 @@ impl PhaseRunner for NativeOpenAiRunner {
                             is_read_only: false,
                             ..
                         } => {
-                            let _ = events
-                                .send(RunEvent::ToolStart {
+                            emit(
+                                &events,
+                                &mut control,
+                                RunEvent::ToolStart {
                                     tool: name.clone(),
                                     hint: hint.clone(),
-                                })
-                                .await;
+                                },
+                            )
+                            .await;
 
                             let (tool_out, is_err) = match execute_tool_with_ledger(
                                 &canonical_repo_dir,
@@ -1498,12 +1544,15 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 read_ledger.clear();
                             }
 
-                            let _ = events
-                                .send(RunEvent::ToolEnd {
+                            emit(
+                                &events,
+                                &mut control,
+                                RunEvent::ToolEnd {
                                     tool: name.clone(),
                                     is_error: is_err,
-                                })
-                                .await;
+                                },
+                            )
+                            .await;
 
                             results.push((id.clone(), tool_out, name == "run_cmd"));
                             i += 1;
@@ -1515,12 +1564,15 @@ impl PhaseRunner for NativeOpenAiRunner {
                 // without touching stdout or hook protocols.
                 if !guardrail_hint_emitted && read_ledger.duplicate_reads() > MAX_DUPLICATE_READS {
                     guardrail_hint_emitted = true;
-                    let _ = events
-                        .send(RunEvent::Info(
+                    emit(
+                        &events,
+                        &mut control,
+                        RunEvent::Info(
                             "repeated read_file calls detected; stop reading and write findings now"
                                 .into(),
-                        ))
-                        .await;
+                        ),
+                    )
+                    .await;
                 }
 
                 for (call_id, tool_out, is_run_cmd) in results {
@@ -1543,7 +1595,12 @@ impl PhaseRunner for NativeOpenAiRunner {
             // the engine can still run the task's Verify: command. All other
             // phases keep the fail-closed error behavior.
             if req.phase == PhaseKind::Step {
-                let _ = events.send(RunEvent::MaxTurnsReached { max_turns }).await;
+                emit(
+                    &events,
+                    &mut control,
+                    RunEvent::MaxTurnsReached { max_turns },
+                )
+                .await;
                 return Ok(PhaseResult {
                     exit_code: 0,
                     output_text: format!("native runner exceeded max_tool_turns ({max_turns})"),
