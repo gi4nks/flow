@@ -35,6 +35,25 @@ impl ReadLedger {
     pub fn duplicate_reads(&self) -> usize {
         self.duplicate_reads.load(Ordering::Relaxed)
     }
+
+    /// Record a suppressed duplicate read and return the updated per-session count.
+    pub fn record_duplicate_read(&self) -> usize {
+        self.duplicate_reads.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Drop recorded ranges for a canonical path after the file is modified.
+    pub fn invalidate(&self, canonical_path: &str) {
+        let mut guard = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(canonical_path);
+    }
+
+    /// Drop all recorded ranges (e.g. after a shell command may have modified files).
+    /// The per-session duplicate counter is kept monotonic so the guardrail cannot
+    /// be reset by interleaving `run_cmd`.
+    pub fn clear(&self) {
+        let mut guard = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
 }
 
 /// Sort and merge overlapping (but not merely adjacent) inclusive line ranges.
@@ -396,7 +415,7 @@ pub async fn execute_tool_with_ledger(
                             highest_end.saturating_add(1)
                         );
                         drop(guard);
-                        let dup_count = ledger.duplicate_reads.fetch_add(1, Ordering::Relaxed) + 1;
+                        let dup_count = ledger.record_duplicate_read();
                         return Ok(if dup_count > MAX_DUPLICATE_READS {
                             format!("repeated read of {rel}; stop reading and write findings now")
                         } else {
