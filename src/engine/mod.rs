@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
 
-use crate::config::{effective_max_turns_per_step, HookConfig, HooksConfig, ProjectConfig};
+use crate::config::{effective_max_turns_for_profile, HookConfig, HooksConfig, ProjectConfig};
 use crate::context::packer::{pack_context, PackRequest};
 use crate::context::skills::{select_skills, stage_selected_skills, SkillIndex};
 use crate::engine::plan::{parse_plan, validate_plan, PlanDocument, PlanTask};
@@ -262,6 +262,8 @@ async fn run_plan_phase(
         FlowError::Usage("provide a goal or use 'loop' with an existing PLAN.md".into())
     })?;
     let phase_id = start_phase_row(ctx_opts, "plan");
+    let max_turns =
+        effective_max_turns_for_profile(ctx_opts.profile_name.as_deref(), &ctx_opts.project_config);
     let mut timings = PhaseTimings::default();
     let mode_label = ctx_opts
         .project_config
@@ -350,7 +352,7 @@ async fn run_plan_phase(
         skills_path.clone(),
         disable_defaults,
         &ctx_opts.step_thinking,
-        ctx_opts.project_config.max_turns_per_step,
+        Some(max_turns),
     )
     .await?;
     timings.llm_total_ms += llm_started.elapsed().as_millis() as u64;
@@ -395,7 +397,7 @@ async fn run_plan_phase(
             skills_path,
             disable_defaults,
             &ctx_opts.step_thinking,
-            ctx_opts.project_config.max_turns_per_step,
+            Some(max_turns),
         )
         .await?;
         timings.llm_total_ms += retry_llm_started.elapsed().as_millis() as u64;
@@ -529,6 +531,8 @@ async fn run_loop_and_handoff(
         )));
     }
 
+    let max_turns =
+        effective_max_turns_for_profile(ctx_opts.profile_name.as_deref(), &ctx_opts.project_config);
     let step_prompt = prompts::load_prompt("step")?;
     let mut stalled = false;
     let mut steps_run = 0;
@@ -716,7 +720,7 @@ async fn run_loop_and_handoff(
             skills_path,
             disable_defaults,
             &ctx_opts.step_thinking,
-            ctx_opts.project_config.max_turns_per_step,
+            Some(max_turns),
         )
         .await?;
         step_timings.llm_total_ms += llm_started.elapsed().as_millis() as u64;
@@ -749,7 +753,6 @@ async fn run_loop_and_handoff(
             );
         }
 
-        let max_turns = effective_max_turns_per_step(&ctx_opts.project_config);
         let exceeded_turn_cap = stats.turns > max_turns;
         // Re-read PLAN.md only after agent execution (external mutation boundary).
         let plan_path_owned = plan_path.to_path_buf();
@@ -1191,6 +1194,8 @@ async fn run_complete_phase(
         ))
     );
     let complete_started = Instant::now();
+    let max_turns =
+        effective_max_turns_for_profile(ctx_opts.profile_name.as_deref(), &ctx_opts.project_config);
     let complete_phase_id = start_phase_row(ctx_opts, "complete");
     let mut complete_timings = PhaseTimings::default();
     let mut total_stats = RunControlState::default();
@@ -1269,7 +1274,7 @@ async fn run_complete_phase(
                             None,
                             true,
                             &ctx_opts.step_thinking,
-                            ctx_opts.project_config.max_turns_per_step,
+                            Some(max_turns),
                         )
                         .await?;
                         complete_timings.llm_total_ms += llm_started.elapsed().as_millis() as u64;
@@ -1305,7 +1310,7 @@ async fn run_complete_phase(
             None,
             true,
             &ctx_opts.step_thinking,
-            ctx_opts.project_config.max_turns_per_step,
+            Some(max_turns),
         )
         .await?;
         complete_timings.llm_total_ms += llm_started.elapsed().as_millis() as u64;

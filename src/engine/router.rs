@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::config::ResolvedConfig;
+use crate::config::{effective_max_turns_for_profile, ResolvedConfig};
 use crate::error::FlowError;
 use crate::runners::cli::GenericCliAdapter;
 use crate::runners::native::NativeOpenAiRunner;
@@ -143,9 +143,11 @@ pub fn resolve_runner_with_model(
                     "unknown provider '{prov_name}' in runner spec '{spec}'"
                 ))
             })?;
+        let max_turns =
+            effective_max_turns_for_profile(Some(&cfg.active_profile_name), &cfg.project);
         return Ok(Arc::new(
             NativeOpenAiRunner::new(spec, provider)
-                .with_max_turns(cfg.project.max_turns_per_step)
+                .with_max_turns(Some(max_turns))
                 .with_pre_exec(cfg.global.hooks.pre_exec.clone()),
         ));
     }

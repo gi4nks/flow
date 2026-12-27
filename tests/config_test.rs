@@ -3,10 +3,12 @@ use std::fs;
 use flow::cli::context_options_from;
 use flow::config::{
     apply_phase_profile_overrides, apply_profile_override, apply_workflow_override,
-    effective_max_turns_per_step, init_project_config, load_resolved_config,
-    max_prompt_tokens_for_phase, provider_for_phase, setup_global_config, startup_details,
-    timeout_sec_for_phase, upgrade_global_config, ContextConfig, HookMode,
+    effective_max_turns_for_profile, effective_max_turns_per_step, init_project_config,
+    load_resolved_config, max_prompt_tokens_for_phase, provider_for_phase, setup_global_config,
+    startup_details, timeout_sec_for_phase, upgrade_global_config, Config, ContextConfig, HookMode,
+    ProjectConfig, LOCAL_PROFILE_MAX_TURNS_PER_STEP,
 };
+use flow::runners::native::MAX_TOOL_TURNS_SAFETY_CAP;
 use flow::runners::PhaseKind;
 use flow::ui::format_startup_header_with_details;
 
@@ -989,8 +991,9 @@ fn setup_global_config_has_no_misleading_project_level_guardrails() {
     setup_global_config(&cfg_path, false).expect("setup");
     let raw = fs::read_to_string(&cfg_path).expect("read config");
 
+    let root_section = raw.split('[').next().unwrap_or("");
     assert!(
-        !raw.contains("max_turns_per_step") && !raw.contains("plan_gate_mode"),
+        !root_section.contains("max_turns_per_step") && !root_section.contains("plan_gate_mode"),
         "global config must not carry project-level root guardrails:\n{raw}"
     );
     load_resolved_config(Some(&cfg_path), dir.path()).expect("should parse");
@@ -1254,5 +1257,138 @@ complete = "opencode"
     assert_eq!(
         opts.startup_details.as_deref(),
         Some("step: opencode · opencode/hy4-flash-free | plan: pi-dev")
+    );
+}
+
+#[test]
+fn local_profile_turn_budget_defaults() {
+    assert_eq!(LOCAL_PROFILE_MAX_TURNS_PER_STEP, 40);
+    let defaults = Config::default();
+    for name in ["local-fast", "local-native"] {
+        let profile = defaults.profiles.get(name).expect("default profile");
+        assert_eq!(profile.runner.as_deref(), Some("native:local"));
+        assert_eq!(profile.max_turns_per_step, Some(40));
+    }
+    assert_eq!(defaults.profiles["agy"].max_turns_per_step, None);
+
+    let project = ProjectConfig::default();
+    assert_eq!(
+        effective_max_turns_for_profile(Some("local-fast"), &project),
+        40
+    );
+    assert_eq!(
+        effective_max_turns_for_profile(Some("local-native"), &project),
+        40
+    );
+    assert_eq!(effective_max_turns_for_profile(Some("agy"), &project), 25);
+    assert_eq!(effective_max_turns_for_profile(None, &project), 25);
+
+    // Serialized default config must round-trip the new field.
+    let dir = tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("flow").join("config.toml");
+    setup_global_config(&cfg_path, false).expect("setup global");
+    let resolved = load_resolved_config(Some(&cfg_path), dir.path()).expect("load");
+    assert_eq!(
+        resolved.global.profiles["local-fast"].max_turns_per_step,
+        Some(40)
+    );
+    assert_eq!(
+        resolved.global.profiles["local-native"].max_turns_per_step,
+        Some(40)
+    );
+
+    // JSON config contract must expose the new profile and its default turn budget.
+    let json = serde_json::to_value(flow::cli::json_output::ConfigJsonOutput::from(&resolved))
+        .expect("serialize config json");
+    assert_eq!(
+        json["available_names"]["profiles"],
+        serde_json::json!(["agy", "local-fast", "local-native"])
+    );
+    assert_eq!(json["profiles"]["local-fast"]["max_turns_per_step"], 40);
+    assert_eq!(json["profiles"]["local-native"]["max_turns_per_step"], 40);
+}
+
+#[test]
+fn local_profile_turn_budget_override_precedence() {
+    let dir = tempdir().expect("tempdir");
+    let global_path = dir.path().join("config.toml");
+    fs::write(
+        &global_path,
+        r#"
+[profiles.custom]
+runner = "pi-dev"
+max_turns_per_step = 7
+
+[workflows.custom]
+plan = "custom"
+step = "custom"
+triage = "custom"
+handoff = "custom"
+complete = "custom"
+"#,
+    )
+    .expect("write global");
+
+    // No project override: local profiles get 40, other profiles fall back to 25.
+    fs::write(
+        dir.path().join(".flow.toml"),
+        "project = \"turns\"\nworkflow = \"custom\"\n",
+    )
+    .expect("write project");
+    let resolved = load_resolved_config(Some(&global_path), dir.path()).expect("load");
+    assert_eq!(
+        resolved.global.profiles["custom"].max_turns_per_step,
+        Some(7)
+    );
+    assert_eq!(
+        effective_max_turns_for_profile(Some("local-fast"), &resolved.project),
+        40
+    );
+    assert_eq!(
+        effective_max_turns_for_profile(Some("custom"), &resolved.project),
+        25
+    );
+
+    // Explicit project override wins over every profile budget.
+    fs::write(
+        dir.path().join(".flow.toml"),
+        "project = \"turns\"\nworkflow = \"custom\"\nmax_turns_per_step = 12\n",
+    )
+    .expect("rewrite project");
+    let resolved = load_resolved_config(Some(&global_path), dir.path()).expect("load override");
+    for profile in [
+        Some("local-fast"),
+        Some("local-native"),
+        Some("custom"),
+        None,
+    ] {
+        assert_eq!(
+            effective_max_turns_for_profile(profile, &resolved.project),
+            12,
+            "profile {profile:?}"
+        );
+    }
+}
+
+#[test]
+fn local_profile_turn_budget_safety_clamp() {
+    const { assert!(LOCAL_PROFILE_MAX_TURNS_PER_STEP <= MAX_TOOL_TURNS_SAFETY_CAP) };
+    let dir = tempdir().expect("tempdir");
+    let global_path = dir.path().join("config.toml");
+    fs::write(&global_path, "").expect("write global");
+    fs::write(
+        dir.path().join(".flow.toml"),
+        "project = \"turns\"\nmax_turns_per_step = 500\n",
+    )
+    .expect("write project");
+
+    let resolved = load_resolved_config(Some(&global_path), dir.path()).expect("load");
+    assert_eq!(
+        effective_max_turns_for_profile(Some("local-fast"), &resolved.project),
+        MAX_TOOL_TURNS_SAFETY_CAP
+    );
+    assert_eq!(
+        effective_max_turns_for_profile(Some("local-native"), &resolved.project),
+        MAX_TOOL_TURNS_SAFETY_CAP
     );
 }

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::config::{
-    effective_max_turns_per_step, expand_tilde, max_prompt_tokens_for_phase, provider_for_phase,
+    effective_max_turns_for_profile, expand_tilde, max_prompt_tokens_for_phase, provider_for_phase,
     startup_details, ResolvedConfig, DEFAULT_MAX_FILES_PER_STEP,
 };
 use crate::context::budget::ContextBudget;
@@ -96,7 +96,10 @@ pub async fn execute_workflow_with_bump(
             max_tokens: provider.map(|p| p.max_tokens as i64),
             thinking_token_budget: None,
             stream: None,
-            max_turns: Some(effective_max_turns_per_step(&resolved.project) as i64),
+            max_turns: Some(effective_max_turns_for_profile(
+                Some(&resolved.active_profile_name),
+                &resolved.project,
+            ) as i64),
             time_budget_seconds: opts.time_budget_sec.map(|v| v as i64),
             token_budget: opts.token_budget.map(|v| v as i64),
             token_budget_seconds: None,

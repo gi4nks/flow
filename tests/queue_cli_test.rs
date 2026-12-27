@@ -1888,7 +1888,10 @@ fn json_read_commands_emit_schema_v1_stable_fields_without_banner() {
         assert!(config_json.get(key).is_some(), "missing config field {key}");
     }
     let names = &config_json["available_names"];
-    assert_eq!(names["profiles"], serde_json::json!(["agy", "local-fast"]));
+    assert_eq!(
+        names["profiles"],
+        serde_json::json!(["agy", "local-fast", "local-native"])
+    );
     assert_eq!(
         names["workflows"],
         serde_json::json!(["agy", "hybrid", "local"])
