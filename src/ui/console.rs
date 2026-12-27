@@ -25,6 +25,15 @@ pub fn bash_matches_verify(bash_cmd: &str, verify_cmd: &str) -> bool {
 const RESPONSE_RULE: &str =
     "────────────────────────────────────────────────────────────────────────";
 
+/// Formats a ToolEnd error line, appending the short error message when present.
+pub fn format_tool_error_line(tool: &str, message: Option<&str>) -> String {
+    let base = format!("  ! [{tool}] error");
+    match message.map(str::trim).filter(|m| !m.is_empty()) {
+        Some(msg) => format!("{base}: {}", truncate_display_hint(msg, 160)),
+        None => base,
+    }
+}
+
 fn format_inline_segment(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -276,10 +285,17 @@ pub fn spawn_console_renderer(mut rx: mpsc::Receiver<RunEvent>) -> JoinHandle<()
                     }
                     let _ = io::stdout().flush();
                 }
-                RunEvent::ToolEnd { tool, is_error } => {
+                RunEvent::ToolEnd {
+                    tool,
+                    is_error,
+                    message,
+                } => {
                     if is_error {
                         end_thinking(&mut in_thinking, &mut think_count);
-                        eprintln!("{}", color::err(&format!("  ! [{tool}] error")));
+                        eprintln!(
+                            "{}",
+                            color::err(&format_tool_error_line(&tool, message.as_deref()))
+                        );
                     }
                 }
                 RunEvent::Error(msg) => {
@@ -382,5 +398,29 @@ mod tests {
         assert!(is_internal_info_line("llm_ttft_ms=456 extra"));
         assert!(!is_internal_info_line("tool started"));
         assert!(!is_internal_info_line("x llm_ttft_ms=1"));
+    }
+
+    #[test]
+    fn formats_tool_error_line_with_message_absence_and_truncation() {
+        assert_eq!(
+            format_tool_error_line("write_file", None),
+            "  ! [write_file] error"
+        );
+        assert_eq!(
+            format_tool_error_line("write_file", Some("   ")),
+            "  ! [write_file] error"
+        );
+        assert_eq!(
+            format_tool_error_line(
+                "write_file",
+                Some("invalid JSON arguments for tool 'write_file': trailing characters")
+            ),
+            "  ! [write_file] error: invalid JSON arguments for tool 'write_file': trailing characters"
+        );
+        let long_msg = "x".repeat(300);
+        let line = format_tool_error_line("run_cmd", Some(&long_msg));
+        assert!(line.starts_with("  ! [run_cmd] error: "));
+        assert!(line.ends_with("..."));
+        assert_eq!(line.chars().count(), "  ! [run_cmd] error: ".len() + 160);
     }
 }

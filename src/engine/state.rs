@@ -128,7 +128,7 @@ impl RunControlState {
         match ev {
             RunEvent::TurnStart => self.on_turn_start(),
             RunEvent::ToolStart { tool, hint } => self.on_tool_start(tool, hint.as_deref()),
-            RunEvent::ToolEnd { tool, is_error } => self.on_tool_end(tool, *is_error),
+            RunEvent::ToolEnd { tool, is_error, .. } => self.on_tool_end(tool, *is_error),
             RunEvent::Usage {
                 prompt_tokens,
                 cached_tokens,
@@ -397,6 +397,7 @@ mod tests {
             s.on_event(&RunEvent::ToolEnd {
                 tool: "bash".into(),
                 is_error: false,
+                message: None,
             });
             assert!(is_already_verified(&s, "cargo test"));
             assert!(!s.edited_after_bash);
@@ -408,6 +409,7 @@ mod tests {
             s.on_event(&RunEvent::ToolEnd {
                 tool: edit_tool.into(),
                 is_error: false,
+                message: None,
             });
             assert!(s.edited_after_bash);
             assert!(!is_already_verified(&s, "cargo test"));
@@ -420,6 +422,7 @@ mod tests {
             s.on_event(&RunEvent::ToolEnd {
                 tool: "bash".into(),
                 is_error: false,
+                message: None,
             });
             assert!(!s.edited_after_bash);
             assert!(is_already_verified(&s, "cargo test"));
@@ -452,6 +455,7 @@ mod tests {
         s.on_event(&RunEvent::ToolEnd {
             tool: "bash".into(),
             is_error: false,
+            message: None,
         });
         assert!(
             s.tools_ms >= 5,
@@ -485,6 +489,7 @@ mod tests {
             s.on_event(&RunEvent::ToolEnd {
                 tool: "run_cmd".into(),
                 is_error: false,
+                message: None,
             });
             s.on_event(&RunEvent::Usage {
                 prompt_tokens: 100,
@@ -507,6 +512,7 @@ mod tests {
             s.on_event(&RunEvent::ToolEnd {
                 tool: edit_tool.into(),
                 is_error: false,
+                message: None,
             });
             assert!(s.edited_after_bash);
             assert!(!is_already_verified(&s, "cargo test"));
@@ -519,6 +525,7 @@ mod tests {
             s.on_event(&RunEvent::ToolEnd {
                 tool: "run_cmd".into(),
                 is_error: true,
+                message: None,
             });
             assert_eq!(s.last_bash_ok_cmd, None);
             assert!(!is_already_verified(&s, "cargo test"));

@@ -337,6 +337,7 @@ fn parse_opencode_json_line(line: &str) -> Option<(Option<String>, Vec<RunEvent>
                     events.push(RunEvent::ToolEnd {
                         tool,
                         is_error: status == "error",
+                        message: None,
                     });
                 }
             }
@@ -408,6 +409,7 @@ mod tests {
                 RunEvent::ToolEnd {
                     tool: "read".into(),
                     is_error: false,
+                    message: None,
                 },
             ]
         );

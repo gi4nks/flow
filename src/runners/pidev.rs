@@ -275,7 +275,11 @@ fn parse_ndjson_line_with_prefixes(
                 .unwrap_or("tool")
                 .to_string();
             let is_error = val.get("isError").and_then(Value::as_bool).unwrap_or(false);
-            Some(RunEvent::ToolEnd { tool, is_error })
+            Some(RunEvent::ToolEnd {
+                tool,
+                is_error,
+                message: None,
+            })
         }
         "error" => {
             let msg = val

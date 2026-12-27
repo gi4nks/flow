@@ -18,6 +18,7 @@ use crate::runners::usage::{OpenAiUsageAdapter, UsageAdapter};
 use crate::runners::{
     BoxFuture, PhaseKind, PhaseRequest, PhaseResult, PhaseRunner, RunEvent, ToolAccess,
 };
+use crate::ui::console::truncate_display_hint;
 
 /// Default tool-turn cap applied when no explicit cap is configured.
 pub const DEFAULT_MAX_TOOL_TURNS: usize = 25;
@@ -479,8 +480,12 @@ async fn process_sse_line(
         if !tcs.is_empty() && ttft_ms.is_none() {
             *ttft_ms = Some(start.elapsed().as_millis() as u64);
         }
-        for tc_delta in tcs {
-            let idx = tc_delta.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+        for (pos, tc_delta) in tcs.iter().enumerate() {
+            let idx = tc_delta
+                .get("index")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(pos);
             let entry = tool_calls_by_index.entry(idx).or_default();
             if let Some(id) = tc_delta
                 .get("id")
@@ -1350,6 +1355,11 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 RunEvent::ToolEnd {
                                     tool: name.clone(),
                                     is_error: *is_err,
+                                    message: if *is_err {
+                                        format_tool_error_message(output)
+                                    } else {
+                                        None
+                                    },
                                 },
                             )
                             .await;
@@ -1479,6 +1489,11 @@ impl PhaseRunner for NativeOpenAiRunner {
                                     RunEvent::ToolEnd {
                                         tool: tool_name,
                                         is_error: is_err,
+                                        message: if is_err {
+                                            format_tool_error_message(&out)
+                                        } else {
+                                            None
+                                        },
                                     },
                                 )
                                 .await;
@@ -1550,6 +1565,11 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 RunEvent::ToolEnd {
                                     tool: name.clone(),
                                     is_error: is_err,
+                                    message: if is_err {
+                                        format_tool_error_message(&tool_out)
+                                    } else {
+                                        None
+                                    },
                                 },
                             )
                             .await;
@@ -1694,6 +1714,22 @@ pub fn format_tool_hint(name: &str, args: &Value) -> Option<String> {
             .map(|s| s.replace('\n', " "))
             .filter(|s| !s.is_empty()),
     }
+}
+
+/// Extracts a short, single-line console message from tool error output:
+/// first non-empty line, trimmed, with the `ERROR: ` prefix removed and capped
+/// at 160 characters so raw file content or secrets cannot flood the console.
+pub fn format_tool_error_message(output: &str) -> Option<String> {
+    let first = output.lines().find(|line| !line.trim().is_empty())?;
+    let cleaned = first
+        .trim()
+        .strip_prefix("ERROR:")
+        .unwrap_or(first.trim())
+        .trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    Some(truncate_display_hint(cleaned, 160).into_owned())
 }
 
 #[cfg(test)]
@@ -2066,5 +2102,127 @@ mod usage_tests {
             Some("a/b.md")
         );
         assert_eq!(format_tool_hint("run_cmd", &json!({})), None);
+    }
+
+    #[test]
+    fn formats_first_line_of_tool_error_output() {
+        assert_eq!(
+            format_tool_error_message(
+                "ERROR: invalid JSON arguments for tool 'write_file': bad\nmore details"
+            ),
+            Some("invalid JSON arguments for tool 'write_file': bad".into())
+        );
+        assert_eq!(
+            format_tool_error_message("\n   \nERROR:   boom \n"),
+            Some("boom".into())
+        );
+        assert_eq!(format_tool_error_message("ERROR:"), None);
+        assert_eq!(format_tool_error_message(""), None);
+        let long = format!("ERROR: {}", "x".repeat(300));
+        let short = format_tool_error_message(&long).expect("message");
+        assert_eq!(short.chars().count(), 160);
+        assert!(short.ends_with("..."));
+    }
+}
+
+#[cfg(test)]
+mod sse_parser_test {
+    use super::*;
+
+    async fn parse_line(line: &str) -> BTreeMap<usize, AssembledToolCall> {
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let mut tool_calls_by_index = BTreeMap::new();
+        let _ = process_sse_line(
+            line,
+            Instant::now(),
+            &mut String::new(),
+            &mut String::new(),
+            &mut RepetitionGuard::new(REPETITION_GUARD_MIN_CHARS, REPETITION_GUARD_MAX_REPEATS),
+            &mut RepetitionGuard::new(REPETITION_GUARD_MIN_CHARS, REPETITION_GUARD_MAX_REPEATS),
+            &mut tool_calls_by_index,
+            &mut String::new(),
+            &mut None,
+            &mut None,
+            &mut false,
+            &mut false,
+            &mut false,
+            &events_tx,
+        )
+        .await;
+        tool_calls_by_index
+    }
+
+    #[tokio::test]
+    async fn missing_index_falls_back_to_array_position() {
+        let args_a = r#"{"path":"a.txt","content":"hello"}"#;
+        let args_b = r#"{"path":"b.txt","content":"world"}"#;
+        let delta = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {"id": "call_a", "type": "function", "function": {"name": "write_file", "arguments": args_a}},
+                        {"id": "call_b", "type": "function", "function": {"name": "write_file", "arguments": args_b}}
+                    ]
+                }
+            }]
+        });
+        let line = format!("data: {delta}");
+
+        let by_index = parse_line(&line).await;
+        assert_eq!(by_index.len(), 2);
+        assert_eq!(by_index[&0].id, "call_a");
+        assert_eq!(by_index[&0].name, "write_file");
+        assert_eq!(by_index[&0].arguments, args_a);
+        assert_eq!(by_index[&1].id, "call_b");
+        assert_eq!(by_index[&1].name, "write_file");
+        assert_eq!(by_index[&1].arguments, args_b);
+
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let completion = parse_sse_payload_str(&line, Instant::now(), &events_tx).await;
+        let calls = completion.message["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["function"]["name"], "write_file");
+        assert_eq!(calls[0]["function"]["arguments"].as_str().unwrap(), args_a);
+        assert_eq!(calls[1]["function"]["name"], "write_file");
+        assert_eq!(calls[1]["function"]["arguments"].as_str().unwrap(), args_b);
+    }
+
+    #[tokio::test]
+    async fn explicit_indices_are_preserved_verbatim() {
+        let first = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {"index": 3, "id": "call_three", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":"}},
+                        {"index": 7, "id": "call_seven", "type": "function", "function": {"name": "write_file", "arguments": "{\"path\":"}}
+                    ]
+                }
+            }]
+        });
+        let second = json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [
+                        {"index": 3, "function": {"arguments": "\"a.txt\"}"}},
+                        {"index": 7, "function": {"arguments": "\"b.txt\"}"}}
+                    ]
+                }
+            }]
+        });
+        let payload = format!("data: {first}\ndata: {second}\ndata: [DONE]");
+
+        let by_index = parse_line(&format!("data: {first}")).await;
+        assert_eq!(by_index.len(), 2);
+        assert!(by_index.contains_key(&3));
+        assert!(by_index.contains_key(&7));
+
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let completion = parse_sse_payload_str(&payload, Instant::now(), &events_tx).await;
+        let calls = completion.message["tool_calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["id"], "call_three");
+        assert_eq!(calls[0]["function"]["arguments"], r#"{"path":"a.txt"}"#);
+        assert_eq!(calls[1]["id"], "call_seven");
+        assert_eq!(calls[1]["function"]["arguments"], r#"{"path":"b.txt"}"#);
     }
 }

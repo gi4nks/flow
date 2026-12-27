@@ -83,7 +83,8 @@ echo '{{"type":"message_update","assistantMessageEvent":{{"type":"text_delta","d
     }));
     assert!(events.contains(&RunEvent::ToolEnd {
         tool: "read".into(),
-        is_error: false
+        is_error: false,
+        message: None
     }));
     assert!(events.contains(&RunEvent::Info("plain debug line".into())));
 }
