@@ -1085,7 +1085,7 @@ impl PhaseRunner for NativeOpenAiRunner {
             // for streaming (floored so short inter-token gaps are safe), not
             // as a hard wall-clock budget for the whole SSE stream.
             let turn_timeout = (raw_timeout > 0)
-                .then(|| Duration::from_secs(raw_timeout).max(SSE_READ_IDLE_FLOOR));
+                .then_some(Duration::from_secs(raw_timeout).max(SSE_READ_IDLE_FLOOR));
 
             let url = format!(
                 "{}/chat/completions",
@@ -1104,6 +1104,11 @@ impl PhaseRunner for NativeOpenAiRunner {
             let mut read_cache: HashMap<ReadFileCacheKey, ReadCacheEntry> = HashMap::new();
             let read_ledger = ReadLedger::new();
             let mut guardrail_hint_emitted = false;
+            // P1a: per-step failed tool-call signature set (tool name + canonical
+            // args -> turn of first failure). Local to `run`, so it resets on
+            // every new step/session.
+            let mut failed_calls: HashMap<String, usize> = HashMap::new();
+            let mut repeat_failed_hint_emitted = false;
             // G3: one run-scoped control state, updated through the local emit
             // helper below for every runner-level event.
             let mut control = RunControlState::default();
@@ -1438,6 +1443,29 @@ impl PhaseRunner for NativeOpenAiRunner {
                                     }
                                 }
 
+                                let sig = failed_call_signature(name, parsed_args);
+                                // P1a: reject identical failed calls within this step.
+                                if let Some(failed_turn) = failed_calls.get(&sig).copied() {
+                                    let stub = format!(
+                                        "[tool rejected: identical failed call already attempted at turn {}; change arguments or strategy]",
+                                        failed_turn + 1
+                                    );
+                                    if !repeat_failed_hint_emitted {
+                                        repeat_failed_hint_emitted = true;
+                                        emit(
+                                            &events,
+                                            &mut control,
+                                            RunEvent::Info(format!(
+                                                "Repeated failed tool call '{name}'; stop retrying identical arguments and change approach."
+                                            )),
+                                        )
+                                        .await;
+                                    }
+                                    // ToolEnd is emitted by the shared post-join loop below.
+                                    batch_outputs[offset] = Some((id.clone(), stub, true, None));
+                                    continue;
+                                }
+
                                 let tool_name = name.clone();
                                 // `PERF-V2-09`: move the parsed args out instead of
                                 // cloning them for the spawned task.
@@ -1460,13 +1488,16 @@ impl PhaseRunner for NativeOpenAiRunner {
                                         Ok(out) => (out, false),
                                         Err(e) => (format!("ERROR: {e}"), true),
                                     };
-                                    (offset, call_id, tool_name, out, is_err, rk)
+                                    (offset, call_id, tool_name, out, is_err, rk, sig)
                                 });
                             }
 
                             while let Some(joined) = join_set.join_next().await {
                                 match joined {
-                                    Ok((offset, call_id, _tool_name, out, is_err, rk)) => {
+                                    Ok((offset, call_id, _tool_name, out, is_err, rk, sig)) => {
+                                        if is_err {
+                                            failed_calls.insert(sig, turn);
+                                        }
                                         batch_outputs[offset] = Some((call_id, out, is_err, rk));
                                     }
                                     Err(e) => {
@@ -1529,6 +1560,39 @@ impl PhaseRunner for NativeOpenAiRunner {
                             )
                             .await;
 
+                            // P1a: reject identical failed calls within this step.
+                            let sig = failed_call_signature(name, parsed_args);
+                            if let Some(failed_turn) = failed_calls.get(&sig).copied() {
+                                let stub = format!(
+                                    "[tool rejected: identical failed call already attempted at turn {}; change arguments or strategy]",
+                                    failed_turn + 1
+                                );
+                                if !repeat_failed_hint_emitted {
+                                    repeat_failed_hint_emitted = true;
+                                    emit(
+                                        &events,
+                                        &mut control,
+                                        RunEvent::Info(format!(
+                                            "Repeated failed tool call '{name}'; stop retrying identical arguments and change approach."
+                                        )),
+                                    )
+                                    .await;
+                                }
+                                emit(
+                                    &events,
+                                    &mut control,
+                                    RunEvent::ToolEnd {
+                                        tool: name.clone(),
+                                        is_error: true,
+                                        message: format_tool_error_message(&stub),
+                                    },
+                                )
+                                .await;
+                                results.push((id.clone(), stub, false));
+                                i += 1;
+                                continue;
+                            }
+
                             let (tool_out, is_err) = match execute_tool_with_ledger(
                                 &canonical_repo_dir,
                                 name,
@@ -1541,6 +1605,9 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 Ok(out) => (out, false),
                                 Err(e) => (format!("ERROR: {e}"), true),
                             };
+                            if is_err {
+                                failed_calls.insert(sig, turn);
+                            }
 
                             // Invalidate read_file cache and ledger in lockstep on
                             // mutating/shell tool calls so post-edit reads see fresh content.
@@ -1716,6 +1783,31 @@ pub fn format_tool_hint(name: &str, args: &Value) -> Option<String> {
     }
 }
 
+/// Recursively sorts object keys in place so argument JSON canonicalizes
+/// independently of key insertion order.
+fn sort_json_keys(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(sort_json_keys),
+        Value::Object(map) => {
+            let mut entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            *map = entries.into_iter().collect();
+        }
+        _ => {}
+    }
+}
+
+/// Builds a bounded canonical signature for a tool call: the tool name plus
+/// sorted-JSON arguments (capped at 2048 chars) so the per-step failed-call
+/// set is robust to key order and cannot grow unbounded.
+pub fn failed_call_signature(name: &str, args: &Value) -> String {
+    let mut value = args.clone();
+    sort_json_keys(&mut value);
+    let canonical = serde_json::to_string(&value).unwrap_or_default();
+    let bounded: String = canonical.chars().take(2048).collect();
+    format!("{name}\u{1}{bounded}")
+}
+
 /// Extracts a short, single-line console message from tool error output:
 /// first non-empty line, trimmed, with the `ERROR: ` prefix removed and capped
 /// at 160 characters so raw file content or secrets cannot flood the console.
@@ -1873,6 +1965,42 @@ mod native_runner_test {
         clone.set_streaming_flags(false, false);
         let cached = r.streaming_flags.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!cached.use_streaming);
+    }
+
+    #[test]
+    fn failed_call_signature_is_key_order_independent() {
+        let a = json!({"path": "src/main.rs", "content": "x"});
+        let b = json!({"content": "x", "path": "src/main.rs"});
+        assert_eq!(
+            failed_call_signature("write_file", &a),
+            failed_call_signature("write_file", &b)
+        );
+        let c = json!({"path": "src/other.rs", "content": "x"});
+        assert_ne!(
+            failed_call_signature("write_file", &a),
+            failed_call_signature("write_file", &c)
+        );
+        assert_ne!(
+            failed_call_signature("edit_file", &a),
+            failed_call_signature("write_file", &a)
+        );
+    }
+
+    #[test]
+    fn failed_call_signature_is_length_bounded() {
+        let big = json!({"content": "z".repeat(10_000)});
+        assert!(failed_call_signature("write_file", &big).chars().count() < 2100);
+    }
+
+    #[test]
+    fn failed_call_set_resets_per_step() {
+        // The failed-call set is local to `run`, so a fresh map allows retries.
+        let mut failed: HashMap<String, usize> = HashMap::new();
+        let sig = failed_call_signature("write_file", &json!({"path": "a.txt"}));
+        failed.insert(sig.clone(), 3);
+        assert!(failed.contains_key(&sig));
+        failed.clear(); // simulates a new step
+        assert!(!failed.contains_key(&sig));
     }
 
     #[test]
