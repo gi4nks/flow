@@ -821,6 +821,14 @@ pub fn prune_old_tool_results(
             pruned_ids.insert(id);
             continue;
         }
+        // Never hide error strings or existing policy/guardrail stubs: only
+        // genuine tool output payloads are compacted into truncation stubs.
+        if content.starts_with("ERROR:")
+            || content.starts_with("[read_file deduplicated:")
+            || content.starts_with("[tool rejected:")
+        {
+            continue;
+        }
         let char_len = content.chars().count();
         if char_len > max_chars {
             let label = &old_calls[&id];
