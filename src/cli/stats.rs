@@ -218,9 +218,9 @@ impl UsageAccumulator {
             self.total_denominator_ms
         };
         let output_tps = (output_denominator > 0)
-            .then(|| self.output_tokens as f64 * 1000.0 / output_denominator as f64);
+            .then_some(self.output_tokens as f64 * 1000.0 / output_denominator as f64);
         let total_tps = (self.total_denominator_ms > 0)
-            .then(|| self.total_tps_numerator as f64 * 1000.0 / self.total_denominator_ms as f64);
+            .then_some(self.total_tps_numerator as f64 * 1000.0 / self.total_denominator_ms as f64);
         let avg_ttft_ms = if self.phases_with_usage > 0 {
             self.ttft_sum_ms as f64 / self.phases_with_usage as f64
         } else {
