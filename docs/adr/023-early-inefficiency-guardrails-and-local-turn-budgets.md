@@ -47,6 +47,22 @@ producing findings. Two related inefficiencies remained:
    stop and handoff stop stay aligned (`invoke_phase` receives `Some(cap)`).
    `flow config show --json` exposes `local-fast` and `local-native` at 40.
 
+4. **Per-step failed tool-call rejection (G5)** — `NativeOpenAiRunner::run`
+   keeps a per-step `failed_calls: HashMap<String, usize>` (signature → turn).
+   `failed_call_signature(name, args)` canonicalizes arguments via
+   `serde_json::Value` sorted-key serialization with a length bound (hash
+   fallback for oversized payloads). Before dispatch in both the batch
+   `PlannedCall::Execute` path and the sequential single-tool path, an exact
+   signature match is rejected without executing the tool: the result is the
+   stub `[tool rejected: identical failed call already attempted at turn N;
+   change arguments or strategy]` with `is_error = true` and a ≤160-char
+   first-line `ToolEnd.message`; the first repeat per step emits one
+   `RunEvent::Info` hint ("Repeated failed tool call '<tool>'; stop retrying
+   identical arguments and change approach."). `Err(e)` from
+   `execute_tool_with_ledger` records `(signature, turn)`; successful calls are
+   not recorded. The set is local to one `run` (step), so a new step/session
+   may retry. Policy gates, allowlists and hook stdout are untouched.
+
 ## Consequences
 - Positive: the model receives a concrete `Previous attempt ...` nudge before
   burning the whole turn budget, without mutating prior messages or weakening

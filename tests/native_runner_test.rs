@@ -2065,3 +2065,226 @@ async fn early_guardrail_does_not_inject_on_normal_multi_file_reading_and_editin
         "normal progress must not emit an early guardrail Info hint"
     );
 }
+// ---------------------------------------------------------------------------
+// P1a: per-step failed tool-call signature set.
+// ---------------------------------------------------------------------------
+
+/// Deterministic failing tool call: `write_file` with a traversal path is
+/// rejected by `safe_resolve_path` with `PolicyDenied`, so the underlying
+/// tool always errors without touching the filesystem.
+fn failing_write_file_call() -> (&'static str, Value) {
+    (
+        "write_file",
+        json!({ "path": "../escape.txt", "content": "x" }),
+    )
+}
+
+fn repeat_failed_hints(events: &[RunEvent]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Info(s) if s.starts_with("Repeated failed tool call") => Some(s.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_end_errors<'a>(events: &'a [RunEvent], tool: &str) -> Vec<(bool, Option<&'a str>)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::ToolEnd {
+                tool: t,
+                is_error,
+                message,
+            } if t == tool => Some((*is_error, message.as_deref())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn repeated_identical_failed_tool_call_is_rejected_with_stub_and_one_shot_hint() {
+    let dir = tempdir().expect("tempdir");
+    // Turn 0: failing write_file (traversal path). Turn 1: the model retries
+    // the exact same arguments. Turn 2: final text.
+    let responses = vec![
+        assistant_tool_calls(vec![failing_write_file_call()]),
+        assistant_tool_calls(vec![failing_write_file_call()]),
+        json!({ "choices": [{ "message": { "role": "assistant", "content": "Done" } }] }),
+    ];
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    let (tx, rx) = mpsc::channel(64);
+    let (events, collector) = spawn_event_collector(rx);
+    let res = run_native_step(url, dir.path().to_path_buf(), tx)
+        .await
+        .expect("step should succeed");
+    collector.await.expect("collector");
+    assert_eq!(res.output_text, "Done");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 3);
+
+    // First attempt actually executed and failed with the real tool error.
+    let first = tool_messages(&bodies[1]);
+    let first = first.last().expect("tool message present");
+    assert!(
+        first.1.starts_with("ERROR:"),
+        "first attempt must carry the real tool error, got: {}",
+        first.1
+    );
+    assert!(
+        !first.1.contains("[tool rejected"),
+        "first attempt must not be rejected"
+    );
+
+    // Second identical attempt is rejected with the compact stub, and the
+    // underlying tool is NOT executed again (no real ERROR in the result).
+    let second = tool_messages(&bodies[2]);
+    let second = second.last().expect("tool message present");
+    assert!(
+        second.1.starts_with("[tool rejected: identical failed call already attempted at turn 1; change arguments or strategy]"),
+        "second identical attempt must receive the rejection stub, got: {}",
+        second.1
+    );
+    assert!(
+        !second.1.contains("ERROR:"),
+        "rejected call must not re-run the tool: {}",
+        second.1
+    );
+
+    // Exactly one one-shot Info hint for the first repeat in this step.
+    let ev_guard = events.lock().await;
+    let hints = repeat_failed_hints(&ev_guard);
+    assert_eq!(hints.len(), 1, "exactly one repeat-failed hint");
+    assert_eq!(
+        hints[0],
+        "Repeated failed tool call 'write_file'; stop retrying identical arguments and change approach."
+    );
+
+    // Both the real failure and the rejection surface as ToolEnd errors for
+    // `write_file`, with a short diagnostic message on each.
+    let ends = tool_end_errors(&ev_guard, "write_file");
+    assert_eq!(ends.len(), 2, "one ToolEnd per dispatch attempt");
+    assert!(ends.iter().all(|(is_error, _)| *is_error));
+    assert!(
+        ends.iter().all(|(_, msg)| msg.is_some()),
+        "ToolEnd.message diagnostics must be present"
+    );
+}
+
+#[tokio::test]
+async fn different_arguments_for_same_tool_still_execute() {
+    let dir = tempdir().expect("tempdir");
+    // Two failing write_file calls with DIFFERENT arguments: both must reach
+    // the underlying tool (real ERROR results, no rejection stub, no hint).
+    let responses = vec![
+        assistant_tool_calls(vec![failing_write_file_call()]),
+        assistant_tool_calls(vec![(
+            "write_file",
+            json!({ "path": "../other.txt", "content": "y" }),
+        )]),
+        json!({ "choices": [{ "message": { "role": "assistant", "content": "Done" } }] }),
+    ];
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    let (tx, rx) = mpsc::channel(64);
+    let (events, collector) = spawn_event_collector(rx);
+    let res = run_native_step(url, dir.path().to_path_buf(), tx)
+        .await
+        .expect("step should succeed");
+    collector.await.expect("collector");
+    assert_eq!(res.output_text, "Done");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 3);
+
+    // Second attempt has different arguments, so it executes for real.
+    let second = tool_messages(&bodies[2]);
+    let second = second.last().expect("tool message present");
+    assert!(
+        second.1.starts_with("ERROR:"),
+        "different arguments must still execute the tool, got: {}",
+        second.1
+    );
+    assert!(
+        !second.1.contains("[tool rejected"),
+        "different arguments must not be rejected as a repeat"
+    );
+
+    let ev_guard = events.lock().await;
+    assert!(
+        repeat_failed_hints(&ev_guard).is_empty(),
+        "no repeat hint when arguments differ"
+    );
+}
+
+#[tokio::test]
+async fn failed_call_set_resets_in_a_new_run() {
+    let dir = tempdir().expect("tempdir");
+    // Scripted across two runs:
+    //   run 1: turn 0 failing call, turn 1 identical retry (rejected), turn 2 final.
+    //   run 2: turn 3 the SAME failing call again (must be allowed), turn 4 final.
+    let responses = vec![
+        assistant_tool_calls(vec![failing_write_file_call()]),
+        assistant_tool_calls(vec![failing_write_file_call()]),
+        json!({ "choices": [{ "message": { "role": "assistant", "content": "First done" } }] }),
+        assistant_tool_calls(vec![failing_write_file_call()]),
+        json!({ "choices": [{ "message": { "role": "assistant", "content": "Second done" } }] }),
+    ];
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    // Run 1: the retry within the same step is rejected.
+    let (tx1, rx1) = mpsc::channel(64);
+    let (events1, collector1) = spawn_event_collector(rx1);
+    let res1 = run_native_step(url.clone(), dir.path().to_path_buf(), tx1)
+        .await
+        .expect("first run should succeed");
+    collector1.await.expect("collector");
+    assert_eq!(res1.output_text, "First done");
+
+    // Run 2 (fresh step/session): the previously failed call is allowed again.
+    let (tx2, rx2) = mpsc::channel(64);
+    let (events2, collector2) = spawn_event_collector(rx2);
+    let res2 = run_native_step(url, dir.path().to_path_buf(), tx2)
+        .await
+        .expect("second run should succeed");
+    collector2.await.expect("collector");
+    assert_eq!(res2.output_text, "Second done");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 5);
+
+    // Run 1, request after the retry: the identical retry was rejected.
+    let run1_retry = tool_messages(&bodies[2]);
+    let run1_retry = run1_retry.last().expect("tool message present");
+    assert!(
+        run1_retry.1.starts_with("[tool rejected"),
+        "run 1 retry must be rejected, got: {}",
+        run1_retry.1
+    );
+    assert_eq!(
+        repeat_failed_hints(&events1.lock().await).len(),
+        1,
+        "run 1 emits exactly one repeat hint"
+    );
+
+    // Run 2, request after its first tool call: the same failing call
+    // executes for real again (failure set reset in the new run).
+    let run2_first = tool_messages(&bodies[4]);
+    let run2_first = run2_first.last().expect("tool message present");
+    assert!(
+        run2_first.1.starts_with("ERROR:"),
+        "new run must allow the previously failed call, got: {}",
+        run2_first.1
+    );
+    assert!(
+        !run2_first.1.contains("[tool rejected"),
+        "failure set must reset between runs"
+    );
+    assert!(
+        repeat_failed_hints(&events2.lock().await).is_empty(),
+        "run 2 must not emit a repeat hint"
+    );
+}
