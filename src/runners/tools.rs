@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -8,6 +10,91 @@ use serde_json::{json, Value};
 use crate::config::HookConfig;
 use crate::error::FlowError;
 use crate::hooks::{run_hook_with_context, HookContext};
+
+/// Maximum number of suppressed duplicate `read_file` calls per agent session.
+/// Exceeding this limit returns a terminal diagnostic telling the model to stop
+/// reading and produce its findings.
+pub const MAX_DUPLICATE_READS: usize = 3;
+
+/// Already-read inclusive line ranges per canonical file path.
+type ReadRanges = HashMap<String, Vec<(usize, usize)>>;
+
+/// Session-scoped ledger of line ranges already returned by `read_file`, keyed
+/// by canonical path, plus the count of suppressed duplicate reads.
+#[derive(Clone, Default)]
+pub struct ReadLedger {
+    ranges: Arc<Mutex<ReadRanges>>,
+    duplicate_reads: Arc<AtomicUsize>,
+}
+
+impl ReadLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn duplicate_reads(&self) -> usize {
+        self.duplicate_reads.load(Ordering::Relaxed)
+    }
+
+    /// Record a suppressed duplicate read and return the updated per-session count.
+    pub fn record_duplicate_read(&self) -> usize {
+        self.duplicate_reads.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// Drop recorded ranges for a canonical path after the file is modified.
+    pub fn invalidate(&self, canonical_path: &str) {
+        let mut guard = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(canonical_path);
+    }
+
+    /// Drop all recorded ranges (e.g. after a shell command may have modified files).
+    /// The per-session duplicate counter is kept monotonic so the guardrail cannot
+    /// be reset by interleaving `run_cmd`.
+    pub fn clear(&self) {
+        let mut guard = self.ranges.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
+
+/// Sort and merge overlapping (but not merely adjacent) inclusive line ranges.
+fn merge_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn format_ranges(ranges: &[(usize, usize)]) -> String {
+    ranges
+        .iter()
+        .map(|(start, end)| format!("{start}-{end}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Detect a redundant read: >50% of the requested lines already returned for
+/// this path, or a restart at line 1 after higher offsets were already read.
+fn is_duplicate_read(ranges: &[(usize, usize)], offset: usize, end_line: usize) -> bool {
+    let requested = end_line.saturating_sub(offset).saturating_add(1);
+    let mut overlap = 0usize;
+    for &(start, end) in ranges {
+        let lo = offset.max(start);
+        let hi = end_line.min(end);
+        if lo <= hi {
+            overlap += hi - lo + 1;
+        }
+    }
+    let restart_at_one = offset == 1 && ranges.iter().any(|&(start, _)| start > 1);
+    restart_at_one || overlap.saturating_mul(2) > requested
+}
 
 /// Return the native tool schemas in a deterministic, stable order.
 ///
@@ -265,6 +352,18 @@ pub async fn execute_tool_with_pre_exec(
     args: &Value,
     pre_exec: Option<&HookConfig>,
 ) -> Result<String, FlowError> {
+    execute_tool_with_ledger(repo_dir, name, args, pre_exec, None).await
+}
+
+/// Dispatch a tool with an optional session-scoped [`ReadLedger`] that suppresses
+/// redundant `read_file` calls and reports already-read ranges in the header.
+pub async fn execute_tool_with_ledger(
+    repo_dir: &Path,
+    name: &str,
+    args: &Value,
+    pre_exec: Option<&HookConfig>,
+    ledger: Option<&ReadLedger>,
+) -> Result<String, FlowError> {
     match name {
         "read_file" => {
             let rel = args
@@ -286,6 +385,7 @@ pub async fn execute_tool_with_pre_exec(
                 .and_then(Value::as_u64)
                 .map(|v| v as usize);
             let repo = repo_dir.to_path_buf();
+            let ledger = ledger.cloned();
             tokio::task::spawn_blocking(move || {
                 let path = safe_resolve_path(&repo, &rel)?;
                 let content = fs::read_to_string(&path)?;
@@ -301,11 +401,42 @@ pub async fn execute_tool_with_pre_exec(
                     };
                     &all_lines[start_idx..end_idx]
                 };
+                let mut recorded_ranges: Option<Vec<(usize, usize)>> = None;
+                if let (Some(ledger), false) = (&ledger, slice.is_empty()) {
+                    let end_line = start_idx + slice.len();
+                    let key = path.display().to_string();
+                    let mut guard = ledger.ranges.lock().unwrap_or_else(|e| e.into_inner());
+                    let ranges = merge_ranges(guard.get(&key).cloned().unwrap_or_default());
+                    if is_duplicate_read(&ranges, offset, end_line) {
+                        let highest_end = ranges.last().map(|&(_, e)| e).unwrap_or(0);
+                        let stub = format!(
+                            "[already read lines {} of {total_lines}; highest read end={highest_end}; next offset={}]",
+                            format_ranges(&ranges),
+                            highest_end.saturating_add(1)
+                        );
+                        drop(guard);
+                        let dup_count = ledger.record_duplicate_read();
+                        return Ok(if dup_count > MAX_DUPLICATE_READS {
+                            format!("repeated read of {rel}; stop reading and write findings now")
+                        } else {
+                            stub
+                        });
+                    }
+                    let entry = guard.entry(key).or_default();
+                    entry.push((offset, end_line));
+                    *entry = merge_ranges(std::mem::take(entry));
+                    recorded_ranges = Some(entry.clone());
+                }
                 let header = if slice.is_empty() {
                     format!("[lines 0-0 of {total_lines}]\n")
                 } else {
                     let end_line = start_idx + slice.len();
-                    format!("[lines {offset}-{end_line} of {total_lines}]\n")
+                    let ranges = recorded_ranges.unwrap_or_else(|| vec![(offset, end_line)]);
+                    format!(
+                        "[lines {offset}-{end_line} of {total_lines} · next offset={} · already-read: {}]\n",
+                        end_line.saturating_add(1),
+                        format_ranges(&ranges)
+                    )
                 };
                 let body = slice.join("\n");
                 let mut truncated = false;
@@ -1081,7 +1212,10 @@ mod tests {
             &json!({ "path": "sample.txt", "offset": 2, "limit": 2 }),
         )
         .expect("read_file");
-        assert!(out.starts_with("[lines 2-3 of 5]\n"), "got: {out}");
+        assert!(
+            out.starts_with("[lines 2-3 of 5 · next offset=4 · already-read: 2-3]\n"),
+            "got: {out}"
+        );
         assert!(out.contains("line2\nline3"));
         assert!(!out.contains("line1"));
         assert!(!out.contains("line4"));
@@ -1093,6 +1227,172 @@ mod tests {
         )
         .expect("read_file past end");
         assert_eq!(past_end, "[lines 0-0 of 5]\n");
+    }
+
+    #[tokio::test]
+    async fn read_file_overlapping_range_returns_compact_stub() {
+        let dir = tempdir().expect("tempdir");
+        let content = (1..=20)
+            .map(|i| format!("body-line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.path().join("sample.txt"), content).expect("write");
+        let ledger = ReadLedger::new();
+
+        let first = execute_tool_with_ledger(
+            dir.path(),
+            "read_file",
+            &json!({ "path": "sample.txt", "offset": 1, "limit": 10 }),
+            None,
+            Some(&ledger),
+        )
+        .await
+        .expect("first read");
+        assert!(
+            first.starts_with("[lines 1-10 of 20 · next offset=11 · already-read: 1-10]\n"),
+            "got: {first}"
+        );
+        assert!(first.contains("body-line-10"));
+        assert_eq!(ledger.duplicate_reads(), 0);
+
+        // 6 of 10 requested lines already returned (>50% overlap).
+        let stub = execute_tool_with_ledger(
+            dir.path(),
+            "read_file",
+            &json!({ "path": "sample.txt", "offset": 5, "limit": 10 }),
+            None,
+            Some(&ledger),
+        )
+        .await
+        .expect("duplicate read");
+        assert_eq!(
+            stub,
+            "[already read lines 1-10 of 20; highest read end=10; next offset=11]"
+        );
+        assert!(!stub.contains("body-line-"));
+        assert_eq!(ledger.duplicate_reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_file_fresh_non_overlapping_range_returns_body_and_updated_header() {
+        let dir = tempdir().expect("tempdir");
+        let content = (1..=20)
+            .map(|i| format!("body-line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.path().join("sample.txt"), content).expect("write");
+        let ledger = ReadLedger::new();
+
+        let first = execute_tool_with_ledger(
+            dir.path(),
+            "read_file",
+            &json!({ "path": "sample.txt", "offset": 1, "limit": 10 }),
+            None,
+            Some(&ledger),
+        )
+        .await
+        .expect("first read");
+        assert!(first.contains("body-line-1\n"));
+        assert!(!first.contains("body-line-11"));
+
+        let second = execute_tool_with_ledger(
+            dir.path(),
+            "read_file",
+            &json!({ "path": "sample.txt", "offset": 11, "limit": 10 }),
+            None,
+            Some(&ledger),
+        )
+        .await
+        .expect("second read");
+        assert!(
+            second.starts_with("[lines 11-20 of 20 · next offset=21 · already-read: 1-10,11-20]\n"),
+            "got: {second}"
+        );
+        assert!(second.contains("body-line-11\nbody-line-12"));
+        assert!(second.contains("body-line-20"));
+        assert!(!second.contains("body-line-1\n"));
+        assert_eq!(ledger.duplicate_reads(), 0);
+    }
+
+    #[tokio::test]
+    async fn read_file_offset_one_restart_after_higher_offsets_suppressed() {
+        let dir = tempdir().expect("tempdir");
+        let content = (1..=50)
+            .map(|i| format!("body-line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(dir.path().join("sample.txt"), content).expect("write");
+        let ledger = ReadLedger::new();
+
+        let first = execute_tool_with_ledger(
+            dir.path(),
+            "read_file",
+            &json!({ "path": "sample.txt", "offset": 20, "limit": 10 }),
+            None,
+            Some(&ledger),
+        )
+        .await
+        .expect("first read");
+        assert!(
+            first.starts_with("[lines 20-29 of 50 · next offset=30 · already-read: 20-29]\n"),
+            "got: {first}"
+        );
+
+        let stub = execute_tool_with_ledger(
+            dir.path(),
+            "read_file",
+            &json!({ "path": "sample.txt", "offset": 1, "limit": 10 }),
+            None,
+            Some(&ledger),
+        )
+        .await
+        .expect("restart read");
+        assert_eq!(
+            stub,
+            "[already read lines 20-29 of 50; highest read end=29; next offset=30]"
+        );
+        assert_eq!(ledger.duplicate_reads(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_file_max_duplicate_reads_returns_diagnostic() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("sample.txt"),
+            (1..=20)
+                .map(|i| format!("body-line-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .expect("write");
+        let ledger = ReadLedger::new();
+        let args = json!({ "path": "sample.txt", "offset": 1, "limit": 10 });
+
+        execute_tool_with_ledger(dir.path(), "read_file", &args, None, Some(&ledger))
+            .await
+            .expect("first read");
+
+        for expected_dups in 1..=MAX_DUPLICATE_READS {
+            let out = execute_tool_with_ledger(dir.path(), "read_file", &args, None, Some(&ledger))
+                .await
+                .expect("duplicate read");
+            assert!(
+                out.starts_with("[already read lines"),
+                "duplicate {expected_dups} should return stub, got: {out}"
+            );
+            assert_eq!(ledger.duplicate_reads(), expected_dups);
+        }
+
+        let diagnostic =
+            execute_tool_with_ledger(dir.path(), "read_file", &args, None, Some(&ledger))
+                .await
+                .expect("terminal diagnostic");
+        assert_eq!(
+            diagnostic,
+            "repeated read of sample.txt; stop reading and write findings now"
+        );
+        assert!(!diagnostic.contains("body-line-"));
+        assert_eq!(ledger.duplicate_reads(), MAX_DUPLICATE_READS + 1);
     }
 
     #[test]

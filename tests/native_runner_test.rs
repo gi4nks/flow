@@ -1569,3 +1569,287 @@ fn idle_gap_sse_stream(
         Ok(axum::body::Bytes::from("data: [DONE]\n\n")),
     ])
 }
+
+#[derive(Clone)]
+struct ScriptedState {
+    turn: Arc<AtomicUsize>,
+    bodies: Arc<tokio::sync::Mutex<Vec<Value>>>,
+    responses: Vec<Value>,
+}
+
+async fn scripted_handler(
+    State(state): State<ScriptedState>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    state.bodies.lock().await.push(body);
+    let t = state.turn.fetch_add(1, Ordering::SeqCst);
+    Json(state.responses.get(t).cloned().unwrap_or_else(
+        || json!({ "choices": [{ "message": { "role": "assistant", "content": "Done" } }] }),
+    ))
+}
+
+fn assistant_tool_calls(calls: Vec<(&str, Value)>) -> Value {
+    let tool_calls: Vec<Value> = calls
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, arguments))| {
+            json!({
+                "id": format!("call_{i}"),
+                "type": "function",
+                "function": { "name": name, "arguments": arguments.to_string() }
+            })
+        })
+        .collect();
+    json!({ "choices": [{ "message": { "role": "assistant", "content": "", "tool_calls": tool_calls } }] })
+}
+
+async fn spawn_scripted_openai(
+    responses: Vec<Value>,
+) -> (String, Arc<tokio::sync::Mutex<Vec<Value>>>) {
+    let bodies = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let state = ScriptedState {
+        turn: Arc::new(AtomicUsize::new(0)),
+        bodies: Arc::clone(&bodies),
+        responses,
+    };
+    let app = Router::new()
+        .route("/chat/completions", post(scripted_handler))
+        .with_state(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://{addr}"), bodies)
+}
+
+fn tool_messages(body: &Value) -> Vec<(String, String)> {
+    body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .map(|m| {
+            (
+                m["tool_call_id"].as_str().unwrap().to_string(),
+                m["content"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn run_native_step(
+    base_url: String,
+    repo_dir: std::path::PathBuf,
+    events: mpsc::Sender<RunEvent>,
+) -> impl std::future::Future<Output = Result<flow::runners::PhaseResult, FlowError>> {
+    let mut cfg = ProviderConfig::default_local();
+    cfg.base_url = base_url;
+    let runner = NativeOpenAiRunner::new("native:mock", cfg);
+    async move {
+        runner
+            .run(
+                PhaseRequest {
+                    phase: PhaseKind::Step,
+                    prompt: "read".into(),
+                    repo_dir,
+                    skills_dir: None,
+                    disable_default_skills: false,
+                    disable_extensions: false,
+                    disable_mcp: false,
+                    tool_access: ToolAccess::Full,
+                    thinking: None,
+                    timeout_sec: 5,
+                    max_turns: None,
+                },
+                events,
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn native_runner_read_ledger_suppresses_duplicates_and_emits_single_hint() {
+    let dir = tempdir().expect("tempdir");
+    let body_lines: Vec<String> = (1..=40).map(|i| format!("line_{i:03}")).collect();
+    std::fs::write(dir.path().join("big.txt"), body_lines.join("\n")).expect("write big.txt");
+
+    // Five overlapping reads on sequential turns (deterministic ledger ordering).
+    let mut responses: Vec<Value> = (1..=5)
+        .map(|offset| {
+            assistant_tool_calls(vec![(
+                "read_file",
+                json!({ "path": "big.txt", "offset": offset, "limit": 10 }),
+            )])
+        })
+        .collect();
+    responses.push(json!({
+        "choices": [{ "message": { "role": "assistant", "content": "Done" } }]
+    }));
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let collected = Arc::clone(&events);
+    let collector = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            collected.lock().await.push(ev);
+        }
+    });
+    let res = run_native_step(url, dir.path().to_path_buf(), tx)
+        .await
+        .expect("step should succeed");
+    assert_eq!(res.output_text, "Done");
+    collector.await.expect("collector");
+
+    let bodies = bodies.lock().await;
+    let msgs = tool_messages(bodies.last().expect("last body"));
+    assert_eq!(msgs.len(), 5);
+    assert!(
+        msgs[0].1.contains("line_001"),
+        "first read must return body"
+    );
+    assert!(
+        msgs[0].1.contains("already-read: 1-10"),
+        "first read header: {}",
+        msgs[0].1
+    );
+    for (i, msg) in msgs[1..4].iter().enumerate() {
+        assert!(
+            msg.1.contains("already read lines"),
+            "overlapping read {} must return compact stub, got: {}",
+            i + 1,
+            msg.1
+        );
+        assert!(
+            !msg.1.contains("line_001"),
+            "overlapping read {} must not resend body",
+            i + 1
+        );
+    }
+    assert_eq!(
+        msgs[4].1, "repeated read of big.txt; stop reading and write findings now",
+        "4th duplicate must return terminal diagnostic"
+    );
+
+    let events = events.lock().await;
+    let hints: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match e {
+            RunEvent::Info(s) if s.contains("repeated read_file calls detected") => {
+                Some(s.as_str())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hints.len(), 1, "exactly one guardrail hint, got: {hints:?}");
+}
+
+#[tokio::test]
+async fn native_runner_exact_key_read_cache_hits_count_as_duplicates() {
+    let dir = tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("big.txt"),
+        (1..=40)
+            .map(|i| format!("line_{i:03}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .expect("write big.txt");
+
+    let call = assistant_tool_calls(vec![(
+        "read_file",
+        json!({ "path": "big.txt", "offset": 1, "limit": 10 }),
+    )]);
+    let mut responses = vec![call; 5];
+    responses.push(json!({
+        "choices": [{ "message": { "role": "assistant", "content": "Done" } }]
+    }));
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let collected = Arc::clone(&events);
+    let collector = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            collected.lock().await.push(ev);
+        }
+    });
+    assert_eq!(
+        run_native_step(url, dir.path().to_path_buf(), tx)
+            .await
+            .expect("step should succeed")
+            .output_text,
+        "Done"
+    );
+    collector.await.expect("collector");
+
+    let bodies = bodies.lock().await;
+    let msgs = tool_messages(bodies.last().expect("last body"));
+    assert_eq!(msgs.len(), 5);
+    assert!(msgs[0].1.contains("line_001"));
+    assert!(
+        msgs[1..].iter().all(|(_, c)| c.contains("deduplicated")),
+        "exact-key hits must use cache stub: {msgs:?}"
+    );
+
+    let events = events.lock().await;
+    let hints = events
+        .iter()
+        .filter(
+            |e| matches!(e, RunEvent::Info(s) if s.contains("repeated read_file calls detected")),
+        )
+        .count();
+    assert_eq!(hints, 1, "4 dedup hits must trigger exactly one hint");
+}
+
+#[tokio::test]
+async fn native_runner_invalidates_read_ledger_on_run_cmd() {
+    let dir = tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("a.txt"), "alpha\n").expect("write a.txt");
+
+    let responses = vec![
+        assistant_tool_calls(vec![("read_file", json!({ "path": "a.txt" }))]),
+        assistant_tool_calls(vec![(
+            "run_cmd",
+            json!({ "command": "printf 'beta\\n' > a.txt" }),
+        )]),
+        assistant_tool_calls(vec![("read_file", json!({ "path": "a.txt" }))]),
+        json!({ "choices": [{ "message": { "role": "assistant", "content": "Done" } }] }),
+    ];
+    let (url, bodies) = spawn_scripted_openai(responses).await;
+
+    let (tx, mut rx) = mpsc::channel(32);
+    let events = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let collected = Arc::clone(&events);
+    let collector = tokio::spawn(async move {
+        while let Some(ev) = rx.recv().await {
+            collected.lock().await.push(ev);
+        }
+    });
+    assert_eq!(
+        run_native_step(url, dir.path().to_path_buf(), tx)
+            .await
+            .expect("step should succeed")
+            .output_text,
+        "Done"
+    );
+    collector.await.expect("collector");
+
+    let bodies = bodies.lock().await;
+    let msgs = tool_messages(bodies.last().expect("last body"));
+    assert_eq!(msgs.len(), 3);
+    assert!(msgs[0].1.contains("alpha"), "first read: {}", msgs[0].1);
+    assert!(msgs[1].1.contains("exit=0"), "run_cmd: {}", msgs[1].1);
+    assert!(
+        msgs[2].1.contains("beta") && !msgs[2].1.contains("already read lines"),
+        "post-run_cmd read must see fresh content, got: {}",
+        msgs[2].1
+    );
+    assert!(
+        events.lock().await.iter().all(
+            |e| !matches!(e, RunEvent::Info(s) if s.contains("repeated read_file calls detected"))
+        ),
+        "fresh read must not trigger guardrail hint"
+    );
+}

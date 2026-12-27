@@ -9,7 +9,10 @@ use tokio::task::JoinSet;
 use crate::config::{HookConfig, ProviderConfig};
 use crate::context::packer::chars_to_tokens;
 use crate::error::FlowError;
-use crate::runners::tools::{execute_tool_with_pre_exec, tool_definitions_json};
+use crate::runners::tools::{
+    execute_tool_with_ledger, safe_resolve_path, tool_definitions_json, ReadLedger,
+    MAX_DUPLICATE_READS,
+};
 use crate::runners::usage::{OpenAiUsageAdapter, UsageAdapter};
 use crate::runners::{
     BoxFuture, PhaseKind, PhaseRequest, PhaseResult, PhaseRunner, RunEvent, ToolAccess,
@@ -1093,6 +1096,8 @@ impl PhaseRunner for NativeOpenAiRunner {
             let tools = filter_tool_definitions(tool_definitions_json(), req.tool_access);
             let mut final_text = String::new();
             let mut read_cache: HashMap<ReadFileCacheKey, ReadCacheEntry> = HashMap::new();
+            let read_ledger = ReadLedger::new();
+            let mut guardrail_hint_emitted = false;
             let reasoning_effort =
                 resolve_reasoning_effort(req.thinking.as_deref(), &self.provider.reasoning_effort);
 
@@ -1376,6 +1381,7 @@ impl PhaseRunner for NativeOpenAiRunner {
                                             key.0,
                                             prev.turn + 1
                                         );
+                                        read_ledger.record_duplicate_read();
                                         batch_outputs[offset] =
                                             Some((id.clone(), stub, false, None));
                                         continue;
@@ -1390,12 +1396,14 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 let rk = read_key.clone();
                                 let task_repo = Arc::clone(&repo_dir);
                                 let task_pre_exec = Arc::clone(&pre_exec);
+                                let task_ledger = read_ledger.clone();
                                 join_set.spawn(async move {
-                                    let (out, is_err) = match execute_tool_with_pre_exec(
+                                    let (out, is_err) = match execute_tool_with_ledger(
                                         &task_repo,
                                         &tool_name,
                                         &args,
                                         Some(&task_pre_exec),
+                                        Some(&task_ledger),
                                     )
                                     .await
                                     {
@@ -1460,11 +1468,12 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 })
                                 .await;
 
-                            let (tool_out, is_err) = match execute_tool_with_pre_exec(
+                            let (tool_out, is_err) = match execute_tool_with_ledger(
                                 &canonical_repo_dir,
                                 name,
                                 parsed_args,
                                 Some(&self.pre_exec),
+                                Some(&read_ledger),
                             )
                             .await
                             {
@@ -1472,15 +1481,21 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 Err(e) => (format!("ERROR: {e}"), true),
                             };
 
-                            // Invalidate read_file cache on mutating/shell tool calls.
+                            // Invalidate read_file cache and ledger in lockstep on
+                            // mutating/shell tool calls so post-edit reads see fresh content.
                             if name == "run_cmd" {
                                 read_cache.clear();
+                                read_ledger.clear();
                             } else if let Some(p) = parsed_args.get("path").and_then(Value::as_str)
                             {
                                 let norm = normalize_cache_path(p);
                                 read_cache.retain(|(cached_path, _, _), _| cached_path != &norm);
+                                if let Ok(canonical) = safe_resolve_path(&canonical_repo_dir, p) {
+                                    read_ledger.invalidate(&canonical.display().to_string());
+                                }
                             } else {
                                 read_cache.clear();
+                                read_ledger.clear();
                             }
 
                             let _ = events
@@ -1494,6 +1509,18 @@ impl PhaseRunner for NativeOpenAiRunner {
                             i += 1;
                         }
                     }
+                }
+
+                // Emit a single guardrail hint once duplicate reads exceed the cap,
+                // without touching stdout or hook protocols.
+                if !guardrail_hint_emitted && read_ledger.duplicate_reads() > MAX_DUPLICATE_READS {
+                    guardrail_hint_emitted = true;
+                    let _ = events
+                        .send(RunEvent::Info(
+                            "repeated read_file calls detected; stop reading and write findings now"
+                                .into(),
+                        ))
+                        .await;
                 }
 
                 for (call_id, tool_out, is_run_cmd) in results {
