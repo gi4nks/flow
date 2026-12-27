@@ -456,6 +456,14 @@ max_steps = 10
         assert!(config_json.get(key).is_some(), "missing config field {key}");
     }
     assert_eq!(config_json["active_profile_name"], "local-fast");
+    assert_eq!(
+        config_json["profiles"]["local-fast"]["max_turns_per_step"],
+        40
+    );
+    assert_eq!(
+        config_json["profiles"]["local-native"]["max_turns_per_step"],
+        40
+    );
     let names = &config_json["available_names"];
     assert_eq!(
         names["profiles"],

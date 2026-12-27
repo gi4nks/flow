@@ -1296,6 +1296,16 @@ fn local_profile_turn_budget_defaults() {
         resolved.global.profiles["local-native"].max_turns_per_step,
         Some(40)
     );
+
+    // JSON config contract must expose the new profile and its default turn budget.
+    let json = serde_json::to_value(flow::cli::json_output::ConfigJsonOutput::from(&resolved))
+        .expect("serialize config json");
+    assert_eq!(
+        json["available_names"]["profiles"],
+        serde_json::json!(["agy", "local-fast", "local-native"])
+    );
+    assert_eq!(json["profiles"]["local-fast"]["max_turns_per_step"], 40);
+    assert_eq!(json["profiles"]["local-native"]["max_turns_per_step"], 40);
 }
 
 #[test]

@@ -201,6 +201,8 @@ mod tests {
             out.available_names.workflows,
             vec!["agy", "hybrid", "local"]
         );
+        assert_eq!(out.profiles["local-fast"].max_turns_per_step, Some(40));
+        assert_eq!(out.profiles["local-native"].max_turns_per_step, Some(40));
         assert_eq!(out.active_workflow_name.as_deref(), Some("local"));
         assert_eq!(out.active_profile_name, "local-fast");
     }
