@@ -285,6 +285,34 @@ pub fn validate_plan(doc: &PlanDocument, max_files_per_step: usize) -> Vec<Strin
     warnings
 }
 
+/// Decide whether the PLAN should be rewritten once (post-PLAN re-split gate).
+///
+/// Returns `true` only when there are gate warnings and the mode does not
+/// explicitly request `"block"` (case-insensitive). In `"block"` mode the
+/// caller must deny immediately instead of re-splitting.
+pub fn should_resplit_plan(gate_warnings: &[String], plan_gate_mode: Option<&str>) -> bool {
+    if gate_warnings.is_empty() {
+        return false;
+    }
+    !matches!(plan_gate_mode, Some(mode) if mode.eq_ignore_ascii_case("block"))
+}
+
+/// Build the deterministic feedback prompt injected into the single extra
+/// PLAN round, asking the planner to rewrite `PLAN.md` into atomic tasks.
+pub fn format_plan_resplit_feedback(gate_warnings: &[String], max_files_per_step: usize) -> String {
+    let mut out = String::new();
+    out.push_str("PLAN GATE FEEDBACK: the current PLAN.md failed the automatic re-split gate. Rewrite PLAN.md so every task is atomic and respects the profile limits. Do not add new files, commands, or documentation.\n\n");
+    out.push_str(&format!(
+        "Constraints:\n- At most {max_files_per_step} concrete files per task\n- Concrete paths only (no wildcards, no '..', no absolute paths)\n- Each task must carry a fast, module-targeted `Verify:` command in backticks (no whole-repo `make check` or `-D warnings`)\n\nGate warnings to fix:\n"
+    ));
+    for w in gate_warnings {
+        out.push_str("- ");
+        out.push_str(w);
+        out.push('\n');
+    }
+    out
+}
+
 /// Language-agnostic heuristic detecting tasks that mix a public contract/concurrency
 /// change with call-site migration and test updates in the same micro-task.
 fn looks_like_combined_signature_migration(task: &PlanTask) -> bool {
@@ -675,5 +703,48 @@ Implement modular runner
             .to_string_lossy()
             .to_string();
         assert!(name2.ends_with("-02-fix-navbar.md"), "got {name2}");
+    }
+}
+
+#[cfg(test)]
+mod resplit_gate_tests {
+    use super::{format_plan_resplit_feedback, should_resplit_plan};
+
+    fn warnings() -> Vec<String> {
+        vec!["T1: lists 9 files (max_files_per_step = 3)".to_string()]
+    }
+
+    #[test]
+    fn resplits_with_warnings_and_default_mode() {
+        assert!(should_resplit_plan(&warnings(), None));
+    }
+
+    #[test]
+    fn resplits_with_warnings_and_warn_mode() {
+        assert!(should_resplit_plan(&warnings(), Some("warn")));
+    }
+
+    #[test]
+    fn does_not_resplit_with_warnings_and_block_mode() {
+        assert!(!should_resplit_plan(&warnings(), Some("block")));
+        assert!(!should_resplit_plan(&warnings(), Some("BLOCK")));
+        assert!(!should_resplit_plan(&warnings(), Some("Block")));
+    }
+
+    #[test]
+    fn does_not_resplit_without_warnings() {
+        assert!(!should_resplit_plan(&[], None));
+        assert!(!should_resplit_plan(&[], Some("warn")));
+        assert!(!should_resplit_plan(&[], Some("block")));
+    }
+
+    #[test]
+    fn feedback_lists_warnings_and_limit_deterministically() {
+        let ws = warnings();
+        let fb = format_plan_resplit_feedback(&ws, 3);
+        assert!(fb.contains("PLAN GATE FEEDBACK"));
+        assert!(fb.contains("At most 3 concrete files per task"));
+        assert!(fb.contains(&ws[0]));
+        assert_eq!(fb, format_plan_resplit_feedback(&ws, 3));
     }
 }
