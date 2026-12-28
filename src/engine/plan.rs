@@ -290,11 +290,23 @@ pub fn validate_plan(doc: &PlanDocument, max_files_per_step: usize) -> Vec<Strin
 /// Returns `true` only when there are gate warnings and the mode does not
 /// explicitly request `"block"` (case-insensitive). In `"block"` mode the
 /// caller must deny immediately instead of re-splitting.
-pub fn should_resplit_plan(gate_warnings: &[String], plan_gate_mode: Option<&str>) -> bool {
-    if gate_warnings.is_empty() {
-        return false;
-    }
-    !matches!(plan_gate_mode, Some(mode) if mode.eq_ignore_ascii_case("block"))
+/// Warnings that a single automatic PLAN re-split can actually resolve:
+/// profile file-budget violations and whole-repo strict `Verify:` commands.
+/// Per-task details such as a missing `Verify:` stay as ordinary gate warnings.
+pub fn resplit_warnings(gate_warnings: &[String]) -> Vec<String> {
+    gate_warnings
+        .iter()
+        .filter(|w| w.contains("max_files_per_step") || w.contains("whole-repo strict"))
+        .cloned()
+        .collect()
+}
+
+/// Decide whether to run the single automatic post-PLAN re-split round.
+/// Always retry once on actionable density warnings, including under
+/// `plan_gate_mode = "block"`: block is applied only if warnings persist
+/// after that one re-split attempt.
+pub fn should_resplit_plan(gate_warnings: &[String], _plan_gate_mode: Option<&str>) -> bool {
+    !resplit_warnings(gate_warnings).is_empty()
 }
 
 /// Build the deterministic feedback prompt injected into the single extra
@@ -725,10 +737,10 @@ mod resplit_gate_tests {
     }
 
     #[test]
-    fn does_not_resplit_with_warnings_and_block_mode() {
-        assert!(!should_resplit_plan(&warnings(), Some("block")));
-        assert!(!should_resplit_plan(&warnings(), Some("BLOCK")));
-        assert!(!should_resplit_plan(&warnings(), Some("Block")));
+    fn resplits_with_warnings_even_in_block_mode() {
+        assert!(should_resplit_plan(&warnings(), Some("block")));
+        assert!(should_resplit_plan(&warnings(), Some("BLOCK")));
+        assert!(should_resplit_plan(&warnings(), Some("Block")));
     }
 
     #[test]

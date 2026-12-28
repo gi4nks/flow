@@ -450,22 +450,23 @@ async fn run_plan_phase(
     }
     let mut gate_warnings = validate_plan(&doc, ctx_opts.max_files_per_step);
     let gate_mode = ctx_opts.project_config.plan_gate_mode.as_deref();
-    let initial_warning_count = gate_warnings.len();
+    let actionable_warnings = plan::resplit_warnings(&gate_warnings);
+    let initial_warning_count = actionable_warnings.len();
 
     // Post-PLAN re-split gate (G5): at most ONE extra PLAN round that feeds
-    // the gate warnings back to the planner so it can rewrite PLAN.md into
-    // atomic tasks. No loops, no extra files, no new user-facing command.
+    // actionable density warnings back to the planner so it can rewrite
+    // PLAN.md into atomic tasks. No loops, no extra files, no new command.
     if should_resplit_plan(&gate_warnings, gate_mode) {
         eprintln!(
             "{}",
             color::warn(&format!(
                 "Plan Gate: {} warning(s) — requesting one automatic re-split round",
-                gate_warnings.len()
+                actionable_warnings.len()
             ))
         );
         let resplit_prompt = format!(
             "{prompt}\n\n{}",
-            format_plan_resplit_feedback(&gate_warnings, ctx_opts.max_files_per_step)
+            format_plan_resplit_feedback(&actionable_warnings, ctx_opts.max_files_per_step)
         );
         let resplit_started = Instant::now();
         let resplit_stats = invoke_phase(
@@ -1891,15 +1892,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn plan_gate_block_mode_denies_without_resplit() {
+    async fn plan_gate_block_mode_denies_after_one_resplit() {
         let dir = tempfile::tempdir().unwrap();
         let runner = MockPlanRunner {
-            plans: Mutex::new(vec![dense_plan()]),
+            plans: Mutex::new(vec![dense_plan(), dense_plan()]),
             calls: AtomicUsize::new(0),
         };
         let outcome = run_plan_phase_with(&runner, dir.path(), Some("BLOCK")).await;
         assert!(matches!(outcome, Err(FlowError::PolicyDenied(_))));
-        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn plan_gate_block_mode_succeeds_when_resplit_cleans_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = MockPlanRunner {
+            plans: Mutex::new(vec![dense_plan(), clean_plan()]),
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = run_plan_phase_with(&runner, dir.path(), Some("BLOCK"))
+            .await
+            .expect("block mode should pass after a clean re-split");
+        assert!(matches!(
+            outcome,
+            Some(WorkflowOutcome::PlanOnly { remaining: 1 })
+        ));
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
