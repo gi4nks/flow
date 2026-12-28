@@ -68,12 +68,15 @@ producing findings. Two related inefficiencies remained:
    old 60%-of-`max_prompt_tokens` pruning threshold (floor 4000) never fired on
    long local steps, so every turn re-sent the full history. `native.rs` now
    exposes `should_prune_tool_results_with_turns(messages, max_prompt_tokens,
-   assistant_tool_turns)`: pruning triggers when the estimated prompt size
-   exceeds `(max_prompt_tokens * 40 / 100).max(3000)` OR the step has
-   `assistant_tool_turns >= ASSISTANT_TOOL_TURN_PRUNE_THRESHOLD` (12). The old
+   assistant_tool_turns)`: pruning triggers **only** when the estimated prompt
+   size exceeds `(max_prompt_tokens * 40 / 100).max(3000)`. The earlier turn-count
+   trigger (`assistant_tool_turns >= 12`) was removed after the aristotele
+   benchmark (#182): on a 512K-context provider with ~99% KV cache hit, pruning
+   one old tool result on every turn after 12 invalidated the prefix from ~4k
+   onward and cost ~1m17s of re-prefill even for a 43-token reply. The old
    `should_prune_tool_results` stays as a thin wrapper (turn count 0) for
-   backwards compatibility. `run()` counts assistant tool-call turns in the
-   rolling `messages` and calls the new helper. `prune_old_tool_results` keeps
+   backwards compatibility. `run()` calls the new helper with the counted
+   assistant tool-call turns (reserved for future hysteresis). `prune_old_tool_results` keeps
    the rolling recent window (`KEEP_RECENT_TOOL_TURNS = 6`, within 6..=8),
    preserves EVERY `tool_call`/`tool_result` id pair (OpenAI protocol
    invariant), and truncates oversized payloads (`> PRUNE_TOOL_OUTPUT_CHARS`)
@@ -83,7 +86,7 @@ producing findings. Two related inefficiencies remained:
    `[read_file deduplicated:`, `[tool rejected:`) are never compacted, so error
    strings and policy/guardrail stubs stay visible to the model. Short steps
    (<12 turns, under the token threshold) remain append-only to preserve KV
-   prefix cache hits.
+   prefix cache hits, including long steps below the token threshold.
 
 6. **Post-PLAN automatic re-split gate (G5)** — a local step profile must not be
    handed an over-dense `PLAN.md` produced by its own planner (job #167: a
@@ -123,7 +126,7 @@ producing findings. Two related inefficiencies remained:
   counting, `check_early_guardrail`, unit tests.
 - `src/runners/native.rs` — per-run control state and one-shot user-message
   injection; pruning trigger (`should_prune_tool_results_with_turns`,
-  `ASSISTANT_TOOL_TURN_PRUNE_THRESHOLD`, `KEEP_RECENT_TOOL_TURNS`,
+  `KEEP_RECENT_TOOL_TURNS`,
   `PRUNE_TOOL_OUTPUT_CHARS`) and `prune_old_tool_results` truncation;
   `tests/native_runner_test.rs` scripted-mock tests and unit tests in the
   `tests` module of `native.rs`.

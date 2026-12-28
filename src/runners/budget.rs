@@ -71,25 +71,15 @@ pub fn estimate_messages_tokens(messages: &[Value]) -> usize {
     chars_to_tokens(chars)
 }
 
-/// Turn-count trigger: once a step has accumulated at least this many
-/// assistant tool-call turns, pruning is enabled even below the token
-/// threshold (long-step compaction).
-pub const ASSISTANT_TOOL_TURN_PRUNE_THRESHOLD: usize = 12;
-
 /// Returns `true` when pruning old tool results is warranted: the estimated
 /// prompt size exceeds 40% of `max_prompt_tokens` (bounded absolute floor of
-/// 3000 tokens), or the step has accumulated at least
-/// `ASSISTANT_TOOL_TURN_PRUNE_THRESHOLD` assistant tool-call turns. Below
-/// both thresholds the message list stays append-only to preserve KV prefix
-/// cache hits in short steps.
+/// 3000 tokens). Below the token threshold the message list stays append-only
+/// to preserve KV prefix cache hits on high-context servers even on long steps.
 pub fn should_prune_tool_results_with_turns(
     messages: &[Value],
     max_prompt_tokens: usize,
-    assistant_tool_turns: usize,
+    _assistant_tool_turns: usize,
 ) -> bool {
-    if assistant_tool_turns >= ASSISTANT_TOOL_TURN_PRUNE_THRESHOLD {
-        return true;
-    }
     let threshold = (max_prompt_tokens * 40 / 100).max(3000);
     estimate_messages_tokens(messages) > threshold
 }
@@ -247,9 +237,10 @@ mod budget_tests {
     }
 
     #[test]
-    fn should_prune_turn_count_trigger_enables_pruning_below_token_threshold() {
+    fn should_prune_preserves_kv_cache_below_token_threshold_even_on_long_steps() {
         // 15 assistant tool-call turns with modest outputs: well under the
-        // 40% token threshold, but the turn-count rule must trigger pruning.
+        // 40% token threshold. Stay append-only so KV prefix cache is not
+        // invalidated on every turn on high-context providers.
         let mut messages = vec![json!({"role": "user", "content": "task"})];
         for i in 0..15 {
             messages.push(json!({
@@ -271,11 +262,20 @@ mod budget_tests {
         // tokens -> 16_000 chars).
         assert!(estimate_messages_tokens(&messages) < 4000);
         assert!(!should_prune_tool_results(&messages, 10_000));
-        assert!(should_prune_tool_results_with_turns(&messages, 10_000, 15));
-
-        // Exactly at the threshold boundary: 11 turns -> no trigger.
         assert!(!should_prune_tool_results_with_turns(&messages, 10_000, 11));
-        assert!(should_prune_tool_results_with_turns(&messages, 10_000, 12));
+        assert!(!should_prune_tool_results_with_turns(&messages, 10_000, 12));
+        assert!(!should_prune_tool_results_with_turns(&messages, 10_000, 15));
+
+        // Once the prompt crosses the absolute floor token threshold, pruning enables.
+        if let Some(last) = messages
+            .iter_mut()
+            .rev()
+            .find(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
+        {
+            last["content"] = Value::String("x".repeat(20_000));
+        }
+        assert!(estimate_messages_tokens(&messages) > 3000);
+        assert!(should_prune_tool_results_with_turns(&messages, 2_000, 15));
 
         // Every tool_call / tool_result pair stays balanced after pruning.
         let mut pruned = messages.clone();

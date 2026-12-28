@@ -4,7 +4,8 @@ All notable changes to `pi-flow` are documented in this file using [Semantic Ver
 
 ## [2.4.1] - 2026-12-28
 
-- Architecture deepening (C1-C5 from the architecture review): extracted `cli/graph.rs` (graph-plan Seam), split `runners/native.rs` into `sse.rs` / `budget.rs` / `tool_policy.rs`, decomposed `store/mod.rs` into `runs.rs` / `queue.rs` / `stats.rs` behind the unchanged `RunStore` facade, moved the clap surface to `cli/args.rs` (main.rs now pure wiring), and unified queue shutdown polling. No behavior change; 459 tests green.
+- Architecture deepening (C1-C5 from the architecture review): extracted `cli/graph.rs` (graph-plan Seam), split `runners/native.rs` into `sse.rs` / `budget.rs` / `tool_policy.rs`, decomposed `store/mod.rs` into `runs.rs` / `queue.rs` / `stats.rs` behind the unchanged `RunStore` facade, moved the clap surface to `cli/args.rs` (main.rs now pure wiring), and unified queue shutdown polling.
+- Preserve KV prefix cache on high-context native runs: `should_prune_tool_results_with_turns` now triggers compaction strictly on the token threshold (`max(40% of max_prompt_tokens, 3000)`) instead of unconditionally on every turn after `assistant_tool_turns >= 12`.
 
 ## [2.4.0] - 2026-12-28
 
