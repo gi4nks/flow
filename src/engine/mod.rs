@@ -16,7 +16,10 @@ use tokio::sync::mpsc;
 use crate::config::{effective_max_turns_for_profile, HookConfig, HooksConfig, ProjectConfig};
 use crate::context::packer::{pack_context, PackRequest};
 use crate::context::skills::{select_skills, stage_selected_skills, SkillIndex};
-use crate::engine::plan::{parse_plan, validate_plan, PlanDocument, PlanTask};
+use crate::engine::plan::{
+    format_plan_resplit_feedback, parse_plan, should_resplit_plan, validate_plan, PlanDocument,
+    PlanTask,
+};
 use crate::engine::router::PhaseRouter;
 use crate::engine::state::RunControlState;
 use crate::error::FlowError;
@@ -394,7 +397,7 @@ async fn run_plan_phase(
             PhaseKind::Plan,
             retry_prompt,
             opts,
-            skills_path,
+            skills_path.clone(),
             disable_defaults,
             &ctx_opts.step_thinking,
             Some(max_turns),
@@ -409,7 +412,6 @@ async fn run_plan_phase(
         total_stats.completion_tokens += retry_stats.completion_tokens;
         total_stats.reasoning_tokens += retry_stats.reasoning_tokens;
     }
-    drop(staged_dir);
     println!(
         "{}",
         color::dim(&format!(
@@ -424,8 +426,8 @@ async fn run_plan_phase(
             "/plan did not produce PLAN.md in repository".into(),
         ));
     }
-    let doc = plan_io::read_plan(plan_path)?;
-    let remaining = doc.count_remaining();
+    let mut doc = plan_io::read_plan(plan_path)?;
+    let mut remaining = doc.count_remaining();
     if remaining == 0 {
         finish_phase_row(ctx_opts, phase_id, &total_stats, &timings, "failed", 1);
         let message = if reverted_plan_edits {
@@ -446,22 +448,72 @@ async fn run_plan_phase(
     for task in doc.tasks.iter().filter(|t| !t.done) {
         println!("{}", format_task_line(&task.raw_line));
     }
-    let gate_warnings = validate_plan(&doc, ctx_opts.max_files_per_step);
-    if gate_warnings.is_empty() {
-        println!(
+    let mut gate_warnings = validate_plan(&doc, ctx_opts.max_files_per_step);
+    let gate_mode = ctx_opts.project_config.plan_gate_mode.as_deref();
+    let initial_warning_count = gate_warnings.len();
+
+    // Post-PLAN re-split gate (G5): at most ONE extra PLAN round that feeds
+    // the gate warnings back to the planner so it can rewrite PLAN.md into
+    // atomic tasks. No loops, no extra files, no new user-facing command.
+    if should_resplit_plan(&gate_warnings, gate_mode) {
+        eprintln!(
             "{}",
-            color::ok("✓ Plan Gate: all tasks concrete & verifiable")
+            color::warn(&format!(
+                "Plan Gate: {} warning(s) — requesting one automatic re-split round",
+                gate_warnings.len()
+            ))
         );
+        let resplit_prompt = format!(
+            "{prompt}\n\n{}",
+            format_plan_resplit_feedback(&gate_warnings, ctx_opts.max_files_per_step)
+        );
+        let resplit_started = Instant::now();
+        let resplit_stats = invoke_phase(
+            plan_runner,
+            PhaseKind::Plan,
+            resplit_prompt,
+            opts,
+            skills_path.clone(),
+            disable_defaults,
+            &ctx_opts.step_thinking,
+            Some(max_turns),
+        )
+        .await?;
+        timings.llm_total_ms += resplit_started.elapsed().as_millis() as u64;
+        timings.llm_ttft_ms += resplit_stats.llm_ttft_ms;
+        timings.tools_ms += resplit_stats.tools_ms;
+        record_usage(ctx_opts, &resplit_stats);
+        total_stats.prompt_tokens += resplit_stats.prompt_tokens;
+        total_stats.cached_tokens += resplit_stats.cached_tokens;
+        total_stats.completion_tokens += resplit_stats.completion_tokens;
+        total_stats.reasoning_tokens += resplit_stats.reasoning_tokens;
+
+        // Re-parse and re-validate exactly once.
+        doc = plan_io::read_plan(plan_path)?;
+        remaining = doc.count_remaining();
+        gate_warnings = validate_plan(&doc, ctx_opts.max_files_per_step);
+        if gate_warnings.is_empty() {
+            println!(
+                "{}",
+                color::ok(&format!(
+                    "✓ Plan Gate: re-split resolved {initial_warning_count} warning(s)"
+                ))
+            );
+        }
+    }
+
+    if gate_warnings.is_empty() {
+        if initial_warning_count == 0 {
+            println!(
+                "{}",
+                color::ok("✓ Plan Gate: all tasks concrete & verifiable")
+            );
+        }
     } else {
         for w in &gate_warnings {
             eprintln!("{}", color::warn(&format!("Plan Gate warning: {w}")));
         }
-        if ctx_opts
-            .project_config
-            .plan_gate_mode
-            .as_deref()
-            .is_some_and(|m| m.eq_ignore_ascii_case("block"))
-        {
+        if gate_mode.is_some_and(|m| m.eq_ignore_ascii_case("block")) {
             finish_phase_row(ctx_opts, phase_id, &total_stats, &timings, "failed", 1);
             return Err(FlowError::PolicyDenied(format!(
                 "Plan Gate blocked plan with {} warning(s) (plan_gate_mode = \"block\")",
@@ -469,6 +521,7 @@ async fn run_plan_phase(
             )));
         }
     }
+    drop(staged_dir);
     println!();
 
     let post_plan_ctx = HookContext {
@@ -1708,6 +1761,9 @@ pub async fn run_step_verify(
 mod tests {
     use super::*;
     use crate::runners::native::split_system_user_prompt;
+    use crate::runners::{BoxFuture, PhaseResult};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
 
     #[test]
     fn build_repair_prompt_without_refs_places_diagnostic_in_user_turn() {
@@ -1743,5 +1799,140 @@ mod tests {
         assert!(user.contains("## Active Task\n"));
         assert!(user.contains("\n## Error Output\n```\n"));
         assert!(user.contains(diagnostic));
+    }
+
+    struct MockPlanRunner {
+        plans: Mutex<Vec<String>>,
+        calls: AtomicUsize,
+    }
+
+    impl PhaseRunner for MockPlanRunner {
+        fn name(&self) -> &str {
+            "mock-plan"
+        }
+
+        fn run<'a>(
+            &'a self,
+            req: PhaseRequest,
+            _events: mpsc::Sender<RunEvent>,
+        ) -> BoxFuture<'a, Result<PhaseResult, FlowError>> {
+            Box::pin(async move {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let plans = self.plans.lock().unwrap();
+                let plan = plans[n.min(plans.len() - 1)].clone();
+                std::fs::write(req.repo_dir.join("PLAN.md"), plan).unwrap();
+                Ok(PhaseResult {
+                    exit_code: 0,
+                    output_text: String::new(),
+                })
+            })
+        }
+    }
+
+    fn dense_plan() -> String {
+        "# Plan\n\n## Goal\nTest goal\n\n## Tasks\n\n- [ ] **T1**: Dense task | Files: src/a.rs, src/b.rs, src/c.rs, src/d.rs | Verify: cargo test --lib\n".to_string()
+    }
+
+    fn clean_plan() -> String {
+        "# Plan\n\n## Goal\nTest goal\n\n## Tasks\n\n- [ ] **T1**: Small task | Files: src/a.rs | Verify: cargo test --lib\n".to_string()
+    }
+
+    async fn run_plan_phase_with(
+        runner: &MockPlanRunner,
+        repo_dir: &Path,
+        plan_gate_mode: Option<&str>,
+    ) -> Result<Option<WorkflowOutcome>, FlowError> {
+        let project_config = ProjectConfig {
+            plan_gate_mode: plan_gate_mode.map(str::to_string),
+            ..ProjectConfig::default()
+        };
+        let opts = WorkflowOptions {
+            mode: WorkflowMode::PlanAndLoop,
+            goal: Some("Test goal".to_string()),
+            plan_only: true,
+            yes: true,
+            run_complete: false,
+            max_steps: 5,
+            repo_dir: repo_dir.to_path_buf(),
+            timeout_sec: 60,
+            time_budget_sec: None,
+            token_budget: None,
+        };
+        let ctx_opts = ContextOptions {
+            project_config,
+            ..ContextOptions::default()
+        };
+        run_plan_phase(
+            &opts,
+            &ctx_opts,
+            runner,
+            &repo_dir.join("PLAN.md"),
+            false,
+            &mut SkillIndex::new(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn plan_gate_resplits_once_when_warnings_and_default_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = MockPlanRunner {
+            plans: Mutex::new(vec![dense_plan(), clean_plan()]),
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = run_plan_phase_with(&runner, dir.path(), None)
+            .await
+            .expect("default mode should not block");
+        assert!(matches!(
+            outcome,
+            Some(WorkflowOutcome::PlanOnly { remaining: 1 })
+        ));
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn plan_gate_block_mode_denies_without_resplit() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = MockPlanRunner {
+            plans: Mutex::new(vec![dense_plan()]),
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = run_plan_phase_with(&runner, dir.path(), Some("BLOCK")).await;
+        assert!(matches!(outcome, Err(FlowError::PolicyDenied(_))));
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn plan_gate_no_resplit_when_plan_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = MockPlanRunner {
+            plans: Mutex::new(vec![clean_plan()]),
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = run_plan_phase_with(&runner, dir.path(), None)
+            .await
+            .expect("clean plan should succeed");
+        assert!(matches!(
+            outcome,
+            Some(WorkflowOutcome::PlanOnly { remaining: 1 })
+        ));
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn plan_gate_resplit_bounded_to_one_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = MockPlanRunner {
+            plans: Mutex::new(vec![dense_plan()]),
+            calls: AtomicUsize::new(0),
+        };
+        let outcome = run_plan_phase_with(&runner, dir.path(), None)
+            .await
+            .expect("default mode should not block");
+        assert!(matches!(
+            outcome,
+            Some(WorkflowOutcome::PlanOnly { remaining: 1 })
+        ));
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
     }
 }
