@@ -4,3 +4,4 @@ target/
 dist/
 PLAN.md
 PROGRESS.md
+bench-*.json
