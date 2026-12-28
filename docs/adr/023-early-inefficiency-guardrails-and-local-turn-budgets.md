@@ -85,6 +85,29 @@ producing findings. Two related inefficiencies remained:
    (<12 turns, under the token threshold) remain append-only to preserve KV
    prefix cache hits.
 
+6. **Post-PLAN automatic re-split gate (G5)** — a local step profile must not be
+   handed an over-dense `PLAN.md` produced by its own planner (job #167: a
+   cross-cutting goal planned by `local-native` produced a single 40-turn /
+   33-minute task referencing too many files). `src/engine/plan.rs` gains two
+   pure helpers: `should_resplit_plan(gate_warnings, plan_gate_mode)` returns
+   `true` only when warnings exist and the mode is not explicitly `"block"`
+   (case-insensitive), and `format_plan_resplit_feedback(gate_warnings,
+   max_files_per_step)` builds a deterministic feedback prompt (atomic tasks,
+   ≤`max_files_per_step` concrete files per task, concrete paths only, fast
+   module-targeted `Verify:` commands, no new files/commands/docs). In
+   `run_plan_phase` (`src/engine/mod.rs`), immediately after
+   `validate_plan(&doc, ctx_opts.max_files_per_step)` — which uses the **step
+   profile's** limit (3 for `local-native` under `hybrid-native`, not the
+   planner profile's 10) — a non-empty warning set triggers **at most ONE**
+   extra PLAN round in every mode, including `"block"`: the same plan phase is
+   re-invoked with the original prompt plus the gate feedback, timings/usage
+   are accumulated into the run totals, `PLAN.md` is re-parsed and re-validated
+   exactly once, and a clean second pass prints
+   `✓ Plan Gate: re-split resolved N warning(s)`. Only after that single retry
+   is `plan_gate_mode` applied (`"block"` → `PolicyDenied` if warnings persist,
+   default `"warn"` → print warnings and proceed). No loops, no new
+   user-facing command, no spec-check command or template file.
+
 ## Consequences
 - Positive: the model receives a concrete `Previous attempt ...` nudge before
   burning the whole turn budget, without mutating prior messages or weakening
@@ -104,6 +127,10 @@ producing findings. Two related inefficiencies remained:
   `PRUNE_TOOL_OUTPUT_CHARS`) and `prune_old_tool_results` truncation;
   `tests/native_runner_test.rs` scripted-mock tests and unit tests in the
   `tests` module of `native.rs`.
+- `src/engine/plan.rs` — `should_resplit_plan`, `format_plan_resplit_feedback`,
+  `resplit_gate_tests` unit tests.
+- `src/engine/mod.rs` — single automatic post-PLAN re-split pass in
+  `run_plan_phase` and mock-runner gate tests.
 - `src/config/mod.rs`, `src/engine/router.rs`, `src/cli/mod.rs`,
   `src/engine/mod.rs` — G4 cap API, call-site migration, tests in
   `tests/config_test.rs`, `tests/cli_e2e_test.rs`, `src/cli/json_output.rs`.
