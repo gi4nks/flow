@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>pi-flow — Architecture Review</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
+<style>
+  body { font-family: ui-sans-serif, system-ui, sans-serif; }
+  h1, h2, h3, .serif { font-family: Georgia, Cambria, "Times New Roman", serif; }
+  .module-box { border: 2px solid #0f766e; border-radius: 0.5rem; padding: 0.75rem 1rem; background: #f0fdfa; }
+  .module-box.leak { border-color: #e11d48; background: #fff1f2; border-style: dashed; }
+  .module-box.deep { background: #134e4a; color: #f0fdfa; border-color: #134e4a; }
+  .seam-line { border-top: 2px dashed #f59e0b; margin: 1rem 0; position: relative; }
+  .seam-line::after { content: "SEAM"; position: absolute; top: -0.7em; left: 50%; transform: translateX(-50%); background: white; padding: 0 0.5rem; color: #b45309; font-size: 0.7rem; letter-spacing: 0.15em; }
+  .diagram-arrow { color: #64748b; font-weight: bold; }
+  .mermaid .deepModule { fill: #134e4a; stroke: #134e4a; color: #f0fdfa; }
+  .mermaid .leakModule { fill: #fff1f2; stroke: #e11d48; stroke-dasharray: 6 4; color: #9f1239; }
+</style>
+</head>
+<body class="bg-slate-50 text-slate-800">
+<div class="max-w-5xl mx-auto px-6 py-10">
+
+<!-- ============ HEADER ============ -->
+<header class="mb-12">
+  <p class="text-sm uppercase tracking-widest text-teal-700 mb-2">Architecture Review</p>
+  <h1 class="text-4xl font-bold text-slate-900 mb-1">pi-flow <span class="text-slate-400 font-normal text-2xl">v2.4.0</span></h1>
+  <p class="text-slate-500 mb-6">Deterministic Rust orchestrator for local LLM coding workflows · 2026-12-28 · branch <code>main</code> · working tree clean</p>
+  <div class="border-l-4 border-teal-600 pl-4 py-2 bg-white rounded-r-lg shadow-sm">
+    <p class="text-lg font-semibold text-slate-900">Strength: an unusually disciplined seam discipline — the CLI/Engine/Runner/Store split (ADR 012) plus 23 ADRs encode every architectural decision, and 459 tests guard deterministic invariants.</p>
+    <p class="text-lg font-semibold text-rose-700">Flaw: three god-files (<code>cli/queue.rs</code> 3,403 lines, <code>runners/native.rs</code> 2,566, <code>store/mod.rs</code> 2,365) concentrate queue scheduling, SSE streaming, and schema/queue/stats logic behind interfaces that have grown far past their original depth.</p>
+  </div>
+  <div class="mt-6 flex flex-wrap gap-4 text-sm">
+    <span class="px-3 py-1 rounded-full bg-teal-800 text-teal-50">■ Deep Module</span>
+    <span class="px-3 py-1 rounded-full border-2 border-amber-500 text-amber-700">┄ Seam</span>
+    <span class="px-3 py-1 rounded-full border-2 border-dashed border-rose-600 text-rose-700">▢ Leakage</span>
+    <span class="px-3 py-1 rounded-full bg-slate-200 text-slate-700">■ Plain module</span>
+  </div>
+</header>
+
+<!-- ============ CURRENT POSTURE ============ -->
+<section class="mb-12">
+  <h2 class="text-2xl font-bold mb-4 text-slate-900">Current Posture</h2>
+  <p class="mb-4 leading-relaxed">pi-flow is a single-binary Rust CLI that orchestrates multi-phase LLM coding workflows (plan → step loop → handoff → complete). The core loop lives in <code>src/engine/</code>: <code>run_workflow</code> drives phase execution through a <code>PhaseRouter</code>, dispatches to pluggable <code>PhaseRunner</code> adapters (<code>runners/native.rs</code>, <code>pidev.rs</code>, <code>cli.rs</code>), persists state in SQLite (<code>store/</code>), and enforces deterministic guardrails (fail-closed verify, read ledger, tool-output compaction, turn budgets). Architecture rules the system already respects:</p>
+  <ul class="list-disc pl-6 space-y-2 mb-6 leading-relaxed">
+    <li><strong>Stack-agnostic, zero-bloat</strong> — no TUI, one binary, deterministic rules over magic (ADR 002/003).</li>
+    <li><strong>CLI/Engine split</strong> — handlers in <code>src/cli/</code>, orchestration in <code>src/engine/</code>, exact plan I/O contract (ADR 012).</li>
+    <li><strong>Runner seam via traits</strong> — <code>PhaseRunner</code>, <code>UsageAdapter</code>, semantic <code>ToolAccess</code> + <code>RunControlState</code> (ADR 007/010/011).</li>
+    <li><strong>Documented decisions</strong> — 23 ADRs in <code>docs/adr/</code>; CONTEXT.md is the invariant source of truth.</li>
+    <li><strong>Verification gate</strong> — <code>make check</code> (fmt + clippy <code>-D warnings</code> + test) is the merge bar. Verified green on 2026-12-28: 459 tests, 0 failures.</li>
+  </ul>
+  <div class="grid grid-cols-1 sm:grid-cols-3 gap-4">
+    <div class="module-box deep"><p class="text-3xl font-bold">1,956</p><p class="text-sm opacity-80">lines in the core engine loop (<code>src/engine/mod.rs</code>)</p></div>
+    <div class="module-box"><p class="text-3xl font-bold">26,598</p><p class="text-sm text-slate-600">non-test implementation lines (<code>src/</code>)</p></div>
+    <div class="module-box"><p class="text-3xl font-bold">459</p><p class="text-sm text-slate-600">test functions across 21 test files (29,210 lines)</p></div>
+  </div>
+</section>
+
+<!-- ============ RUNTIME MAP ============ -->
+<section class="mb-12">
+  <h2 class="text-2xl font-bold mb-4 text-slate-900">Runtime Map</h2>
+  <p class="mb-4">Actual execution path of <code>flow</code>. Dark solid boxes are Deep Modules; red dashed boxes carry leakage or cross-seam reach.</p>
+  <div class="mermaid bg-white rounded-lg shadow-sm p-4">
+flowchart LR
+  CLI["CLI dispatch&lt;br/&gt;src/main.rs"]:::plain
+  ENG["Engine Orchestrator&lt;br/&gt;plan · loop · handoff · complete&lt;br/&gt;src/engine/"]:::deep
+  RT["PhaseRouter&lt;br/&gt;profile → runner"]:::plain
+  NAT["Native Runner&lt;br/&gt;SSE · tools · read ledger&lt;br/&gt;runners/native.rs"]:::leak
+  PID["pi-dev Runner&lt;br/&gt;runners/pidev.rs"]:::plain
+  CLIR["CLI Runner&lt;br/&gt;runners/cli.rs"]:::plain
+  STORE["RunStore (SQLite)&lt;br/&gt;runs · queue · stats · artifacts&lt;br/&gt;src/store/"]:::leak
+  Q["Queue Scheduler&lt;br/&gt;slots · deps · graph&lt;br/&gt;cli/queue.rs"]:::leak
+  CTX["Context Layer&lt;br/&gt;budget · packer · skills&lt;br/&gt;src/context/"]:::deep
+  INT["Integrations&lt;br/&gt;git · deploy · SemVer&lt;br/&gt;src/integrations/"]:::plain
+  UI["ANSI UI / logs&lt;br/&gt;src/ui/"]:::plain
+  DB[("runs.db")]
+  LLM["Local / cloud LLM"]
+
+  CLI --> ENG
+  CLI --> Q
+  CLI --> INT
+  ENG --> RT
+  RT --> NAT
+  RT --> PID
+  RT --> CLIR
+  NAT --> LLM
+  ENG --> CTX
+  ENG --> STORE
+  Q --> STORE
+  STORE --> DB
+  ENG --> UI
+  Q --> UI
+  classDef deepModule fill:#134e4a,stroke:#134e4a,color:#f0fdfa;
+  classDef leakModule fill:#fff1f2,stroke:#e11d48,stroke-dasharray:6 4,color:#9f1239;
+  classDef plain fill:#f1f5f9,stroke:#64748b,color:#1e293b;
+  class NAT,STORE,Q leakModule
+  class ENG,CTX deepModule
+  </div>
+  <p class="text-sm text-slate-500 mt-3">Leakage markers: <code>cli/queue.rs</code> owns graph-plan parsing/validation that <code>cli/analyze.rs</code> reaches across via <code>super::queue::</code>; <code>runners/native.rs</code> mixes HTTP, SSE, prompt shaping, and tool policy; <code>store/mod.rs</code> holds schema, queue-graph logic, and stats in one file.</p>
+</section>
+
+<!-- ============ CANDIDATES ============ -->
+<section class="mb-12">
+  <h2 class="text-2xl font-bold mb-6 text-slate-900">Candidates / Opportunities for Deepening</h2>
+
+  <!-- C1 -->
+  <article class="bg-white rounded-lg shadow-sm p-6 mb-8 border-t-4 border-teal-600">
+    <div class="flex flex-wrap items-center gap-3 mb-3">
+      <span class="px-3 py-1 rounded-full bg-teal-700 text-white text-sm font-semibold">Strong</span>
+      <span class="px-3 py-1 rounded-full bg-slate-800 text-white text-sm">P0</span>
+      <span class="text-sm text-slate-500">Dependency direction · testability</span>
+    </div>
+    <h3 class="text-xl font-bold mb-3">C1 — Extract a <code>QueueGraph</code> deep module from <code>src/cli/queue.rs</code></h3>
+    <p class="mb-3"><strong>Problem.</strong> <code>src/cli/queue.rs</code> is 3,403 lines mixing six responsibilities: enqueue plumbing (L131–290), graph-plan parsing and validation (L340–720), job lifecycle commands (L722–908), sequential + parallel schedulers (L994–1,238), ANSI stream teeing (L1,239–1,300+), and shutdown-flag globals (L30–53). The graph validator is already a cross-seam dependency: <code>src/cli/analyze.rs</code> L76/L82 calls <code>super::queue::parse_graph_plan</code> and <code>super::queue::validate_graph_dependencies</code> — an <code>analyze</code> handler importing internals of a <code>queue</code> handler. That is Leakage: the dependency graph points the wrong way (handler → handler).</p>
+    <p class="mb-3"><strong>Solution.</strong> Promote graph parsing/validation into a <code>src/cli/graph.rs</code> (or <code>src/engine/graph.rs</code>) deep module: simple interface (<code>parse_graph_plan(text) → Nodes</code>, <code>validate_graph_dependencies(nodes, labels) → order</code>, <code>acyclicity + roots</code>), profound implementation (ADR 018/019 invariants). Then split the scheduler loop into its own module behind the store seam. The queue handler shrinks to argument handling and store calls.</p>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 my-4">
+      <div>
+        <p class="text-sm font-semibold text-rose-700 mb-2">Before — responsibilities dispersed across one file</p>
+        <div class="module-box leak text-sm space-y-1">
+          <p>cli/queue.rs · 3,403 lines</p>
+          <p>├ enqueue · retry · list · cancel · stop · remove</p>
+          <p>├ graph parse + validate <span class="text-rose-600">← analyze.rs reaches in here</span></p>
+          <p>├ sequential &amp; parallel slot schedulers</p>
+          <p>├ tee_stream · strip_ansi · shutdown globals</p>
+        </div>
+      </div>
+      <div>
+        <p class="text-sm font-semibold text-teal-700 mb-2">After — deep module behind a small interface</p>
+        <div class="text-sm space-y-2">
+          <div class="module-box">cli/queue.rs <span class="text-slate-500">(thin handler)</span></div>
+          <p class="diagram-arrow text-center">↓</p>
+          <div class="module-box deep">graph.rs — QueueGraph <span class="opacity-80">parse · validate · topological order</span></div>
+          <p class="diagram-arrow text-center">↓</p>
+          <div class="module-box">store — claim / submit / propagate</div>
+        </div>
+        <p class="text-xs text-slate-500 mt-2"><code>analyze.rs</code> and <code>queue.rs</code> become peers importing the same seam.</p>
+      </div>
+    </div>
+    <table class="w-full text-sm border-collapse">
+      <tr class="bg-slate-100"><th class="p-2 text-left">Metric</th><th class="p-2 text-left">Expected gain</th></tr>
+      <tr><td class="p-2 font-semibold">Leverage</td><td class="p-2">One validator serves <code>enqueue --graph</code>, <code>queue graph</code>, and <code>analyze --graph</code> through a documented interface instead of cross-handler imports.</td></tr>
+      <tr><td class="p-2 font-semibold">Locality</td><td class="p-2">ADR 018/019 invariants (acyclicity, allow-roots, label resolution) live in one place next to their tests.</td></tr>
+      <tr><td class="p-2 font-semibold">Tests</td><td class="p-2">Graph tests (currently inside <code>queue_cli_test.rs</code>, 48 tests) can move to a dedicated <code>graph_test.rs</code>; scheduler tests stop competing with enqueue tests.</td></tr>
+    </table>
+  </article>
+
+  <!-- C2 -->
+  <article class="bg-white rounded-lg shadow-sm p-6 mb-8 border-t-4 border-teal-600">
+    <div class="flex flex-wrap items-center gap-3 mb-3">
+      <span class="px-3 py-1 rounded-full bg-teal-700 text-white text-sm font-semibold">Strong</span>
+      <span class="px-3 py-1 rounded-full bg-slate-800 text-white text-sm">P1</span>
+      <span class="text-sm text-slate-500">Locality · runner seam hygiene</span>
+    </div>
+    <h3 class="text-xl font-bold mb-3">C2 — Split <code>src/runners/native.rs</code>: SSE transport vs. tool policy vs. budget logic</h3>
+    <p class="mb-3"><strong>Problem.</strong> At 2,566 lines this module is the largest implementation file and concentrates four distinct domains: (a) HTTP/SSE transport — <code>pooled_http_client</code>, <code>consume_sse_stream_bytes</code>, <code>process_sse_line</code>, <code>parse_sse_payload_str</code> (L47–640); (b) prompt shaping — <code>split_system_user_prompt</code>, <code>resolve_reasoning_effort</code> (L642–707); (c) token budgeting — <code>estimate_messages_tokens</code>, <code>should_prune_tool_results</code>, <code>prune_old_tool_results</code>, <code>cap_run_cmd_output</code> (L708–920); (d) tool policy + guardrails — <code>tool_allowed</code>, <code>filter_tool_definitions</code>, <code>failed_call_signature</code>, read-ledger caching (L880–920, L1,749–1,870). ADR 021/022/023 invariants are all tested, but every change to any one domain requires reading the whole file — the opposite of a deep module.</p>
+    <p class="mb-3"><strong>Solution.</strong> Keep <code>native.rs</code> as the runner adapter (the Seam the engine already uses) but delegate: extract <code>runners/sse.rs</code> (stream consumption as a pure iterator over lines), <code>runners/budget.rs</code> (token estimation + pruning as a pure message-transformation function), and fold tool policy into the existing <code>tools.rs</code> <code>ReadLedger</code> neighborhood. Each extracted module gets a small interface and its own test file.</p>
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 my-4">
+      <div>
+        <p class="text-sm font-semibold text-rose-700 mb-2">Before — one file, four domains</p>
+        <div class="module-box leak text-sm">
+          <p>runners/native.rs · 2,566 lines</p>
+          <p>HTTP/SSE · prompts · budgets · tools · guardrails · repetition loop</p>
+          <p class="text-rose-600 mt-1">Any invariant change ⇒ full-file context</p>
+        </div>
+      </div>
+      <div>
+        <p class="text-sm font-semibold text-teal-700 mb-2">After — adapter + three focused modules</p>
+        <div class="text-sm space-y-2">
+          <div class="module-box">native.rs <span class="text-slate-500">(runner adapter — engine Seam)</span></div>
+          <div class="grid grid-cols-3 gap-2">
+            <div class="module-box deep text-center">sse.rs</div>
+            <div class="module-box deep text-center">budget.rs</div>
+            <div class="module-box deep text-center">tools.rs<br/><span class="opacity-80">(+policy)</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <table class="w-full text-sm border-collapse">
+      <tr class="bg-slate-100"><th class="p-2 text-left">Metric</th><th class="p-2 text-left">Expected gain</th></tr>
+      <tr><td class="p-2 font-semibold">Leverage</td><td class="p-2">SSE parsing becomes reusable by any future OpenAI-compatible runner without copying L216–640.</td></tr>
+      <tr><td class="p-2 font-semibold">Locality</td><td class="p-2">ADR 021 (KV-cache prefix rules), ADR 023 (compaction) and ADR 022 (read ledger) each get a physical home.</td></tr>
+      <tr><td class="p-2 font-semibold">Tests</td><td class="p-2"><code>native_runner_test.rs</code> splits per module; pure functions (pruning, signatures) become trivially unit-testable without tokio/HTTP.</td></tr>
+    </table>
+  </article>
+
+  <!-- C3 -->
+  <article class="bg-white rounded-lg shadow-sm p-6 mb-8 border-t-4 border-amber-500">
+    <div class="flex flex-wrap items-center gap-3 mb-3">
+      <span class="px-3 py-1 rounded-full bg-amber-500 text-white text-sm font-semibold">Worth exploring</span>
+      <span class="px-3 py-1 rounded-full bg-slate-800 text-white text-sm">P1</span>
+      <span class="text-sm text-slate-500">Internal decomposition · schema ownership</span>
+    </div>
+    <h3 class="text-xl font-bold mb-3">C3 — Decompose <code>src/store/mod.rs</code> internally behind the unchanged <code>RunStore</code> facade</h3>
+    <p class="mb-3"><strong>Problem.</strong> 2,365 lines in one file hold: schema migrations (schema 6), run/phase CRUD, queue-job lifecycle with <code>BEGIN IMMEDIATE</code> claims, dependency-graph logic (<code>propagate_failed_dependencies</code> L1,604, <code>detect_graph_cycles</code> L1,658, ready-set queries L1,556–1,603), stats snapshots (<code>read_stats_snapshot_since</code> L1,798), usage/timings formatting (L1,734–1,797), and spec artifacts. The <code>RunStore</code> interface itself is a good Seam — consumers never touch SQL — but the implementation has no internal structure, so queue-graph logic (ADR 018) sits ~1,500 lines from the migration that created its columns.</p>
+    <p class="mb-3"><strong>Solution.</strong> Split into <code>store/schema.rs</code>, <code>store/runs.rs</code>, <code>store/queue.rs</code>, <code>store/stats.rs</code> as private submodules re-exported through a single <code>RunStore</code> type. No interface change; zero consumer edits. This is pure Locality work.</p>
+    <div class="my-4">
+      <div class="module-box leak text-sm mb-2">store/mod.rs · 2,365 lines — schema + runs + queue-graph + stats + artifacts + formatting</div>
+      <p class="diagram-arrow text-center">↓ same <code>RunStore</code> interface</p>
+      <div class="flex flex-wrap gap-2 text-sm">
+        <div class="module-box deep">schema.rs</div>
+        <div class="module-box deep">runs.rs</div>
+        <div class="module-box deep">queue.rs</div>
+        <div class="module-box deep">stats.rs</div>
+      </div>
+    </div>
+    <table class="w-full text-sm border-collapse">
+      <tr class="bg-slate-100"><th class="p-2 text-left">Metric</th><th class="p-2 text-left">Expected gain</th></tr>
+      <tr><td class="p-2 font-semibold">Leverage</td><td class="p-2">Facade unchanged — all 21 test files and every CLI handler keep working; risk is near zero.</td></tr>
+      <tr><td class="p-2 font-semibold">Locality</td><td class="p-2">Queue-graph SQL lives beside its ADR 018 comments; stats SQL beside ADR 017 logic.</td></tr>
+      <tr><td class="p-2 font-semibold">Tests</td><td class="p-2"><code>store_test.rs</code> (15 tests) and <code>stats_parity_test.rs</code> (638 lines) map 1:1 to submodules.</td></tr>
+    </table>
+  </article>
+
+  <!-- C4 -->
+  <article class="bg-white rounded-lg shadow-sm p-6 mb-8 border-t-4 border-amber-500">
+    <div class="flex flex-wrap items-center gap-3 mb-3">
+      <span class="px-3 py-1 rounded-full bg-amber-500 text-white text-sm font-semibold">Worth exploring</span>
+      <span class="px-3 py-1 rounded-full bg-slate-200 text-slate-700 text-sm">P2</span>
+      <span class="text-sm text-slate-500">CLI/Engine split completion (ADR 012)</span>
+    </div>
+    <h3 class="text-xl font-bold mb-3">C4 — Finish the CLI/Engine split in <code>src/main.rs</code></h3>
+    <p class="mb-3"><strong>Problem.</strong> ADR 012 declares the CLI/Engine split, yet <code>src/main.rs</code> still holds a 1,077-line file whose <code>dispatch</code> match (from L354) inlines argument-shaping logic — e.g. the <code>--slots</code> range validation at L257 and the <code>Enqueue</code> graph-vs-args branch — plus an inline <code>mod tests</code> (L630+) that re-implements argv builders. Handlers already exist in <code>src/cli/*</code>; <code>main.rs</code> is the leftover middle layer.</p>
+    <p class="mb-3"><strong>Solution.</strong> Move every arm's body into its <code>cli::</code> handler (most already exist: <code>cli::queue</code>, <code>cli::stats</code>, <code>cli::history</code>…), leaving <code>main.rs</code> as pure clap wiring. Move inline tests into <code>tests/cli_adapter_test.rs</code> or the relevant handler module.</p>
+    <table class="w-full text-sm border-collapse">
+      <tr class="bg-slate-100"><th class="p-2 text-left">Metric</th><th class="p-2 text-left">Expected gain</th></tr>
+      <tr><td class="p-2 font-semibold">Leverage</td><td class="p-2">Adding a subcommand becomes a one-line match arm + one handler file.</td></tr>
+      <tr><td class="p-2 font-semibold">Locality</td><td class="p-2">Argument validation (slots range, allow-roots defaults) sits with its handler, not in the binary root.</td></tr>
+      <tr><td class="p-2 font-semibold">Tests</td><td class="p-2">Inline tests (~450 lines) join the integration suite where they belong.</td></tr>
+    </table>
+  </article>
+
+  <!-- C5 -->
+  <article class="bg-white rounded-lg shadow-sm p-6 mb-8 border-t-4 border-rose-400">
+    <div class="flex flex-wrap items-center gap-3 mb-3">
+      <span class="px-3 py-1 rounded-full bg-rose-500 text-white text-sm font-semibold">Speculative</span>
+      <span class="px-3 py-1 rounded-full bg-slate-200 text-slate-700 text-sm">P2</span>
+      <span class="text-sm text-slate-500">Minor duplication</span>
+    </div>
+    <h3 class="text-xl font-bold mb-3">C5 — Unify the duplicated shutdown/sleep helpers in <code>src/cli/queue.rs</code></h3>
+    <p class="mb-3"><strong>Problem.</strong> Two parallel implementations of the same shutdown-aware polling loop: <code>sleep_with_shutdown</code> (L53, used by the sequential scheduler at L1,012) and <code>sleep_with_shutdown_async</code> (L1,069, used by the parallel scheduler at L1,141–1,175), plus a global <code>shutdown_requested()</code> flag (L30–48) read from both. The duplication is small but the global flag is a hidden dependency across the scheduler seam — SIGINT handling (ADR 014) is testable only by resetting process-global state (<code>reset_shutdown_flag</code>).</p>
+    <p class="mb-3"><strong>Solution.</strong> Fold both into one shutdown-aware sleep (tokio-based, since the engine is already async), and pass an explicit shutdown token into the schedulers instead of reading a global. Low urgency; do it opportunistically alongside C1's scheduler extraction.</p>
+    <table class="w-full text-sm border-collapse">
+      <tr class="bg-slate-100"><th class="p-2 text-left">Metric</th><th class="p-2 text-left">Expected gain</th></tr>
+      <tr><td class="p-2 font-semibold">Leverage</td><td class="p-2">One shutdown semantic instead of two near-identical loops.</td></tr>
+      <tr><td class="p-2 font-semibold">Locality</td><td class="p-2">Signal handling colocated with the scheduler it controls.</td></tr>
+      <tr><td class="p-2 font-semibold">Tests</td><td class="p-2">Shutdown behavior testable via injected token, no global reset.</td></tr>
+    </table>
+  </article>
+</section>
+
+<!-- ============ TOP RECOMMENDATION ============ -->
+<section class="mb-12">
+  <h2 class="text-2xl font-bold mb-4 text-slate-900">Top Recommendation</h2>
+  <div class="bg-teal-900 text-teal-50 rounded-lg p-6">
+    <p class="serif text-xl font-bold mb-3">Start with C1: extract the <code>QueueGraph</code> deep module.</p>
+    <p class="leading-relaxed mb-3">It is the Seam that unlocks the others. <code>cli/analyze.rs</code> already proves the need by reaching across into <code>cli/queue.rs</code> internals (L76, L82) — today that cross-handler import is the only reason the graph logic can't be tested or reused independently. Once parsing/validation lives behind a small interface, C3's store-side queue split has a stable consumer to verify against, C1's scheduler extraction can proceed without touching graph invariants, and C5's shutdown unification lands in a file that is 30% smaller.</p>
+    <p class="leading-relaxed">Postponing it preserves the Leakage: every new queue feature (more ADRs are landing — 018 and 019 both touched this file within days) adds another responsibility to the 3,403-line handler, and the dependency direction keeps pointing the wrong way.</p>
+  </div>
+</section>
+
+<!-- ============ USAGE MODES ============ -->
+<section class="mb-12">
+  <h2 class="text-2xl font-bold mb-4 text-slate-900">Usage Modes</h2>
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+    <div class="module-box"><p class="font-semibold mb-1">1. Multi-phase workflow runs</p><p class="text-sm text-slate-600"><code>flow --profile X "goal"</code> drives plan → step loop → handoff → complete via <code>src/engine/mod.rs</code> with fail-closed verify and auto-repair.</p></div>
+    <div class="module-box"><p class="font-semibold mb-1">2. Parallel job queue with dependencies</p><p class="text-sm text-slate-600"><code>flow enqueue --label A -- "..."</code>, <code>--after</code>/<code>queue graph</code> DAGs, <code>queue run --slots 1..4</code> with per-repo exclusivity (ADR 014/018, <code>src/cli/queue.rs</code>).</p></div>
+    <div class="module-box"><p class="font-semibold mb-1">3. Read-only analytics</p><p class="text-sm text-slate-600"><code>flow stats [--days N] [--json]</code> and <code>flow analyze --graph</code> read <code>runs.db</code> / prompts without writing (ADR 017/019, <code>src/cli/stats.rs</code>, <code>src/cli/analyze.rs</code>).</p></div>
+    <div class="module-box"><p class="font-semibold mb-1">4. Context-layer injection</p><p class="text-sm text-slate-600"><code>CONTEXT.md</code> + ADRs + ranked file map injected into every prompt with KV-cache-friendly ordering (ADR 020/021, <code>src/context/layer.rs</code>, <code>packer.rs</code>).</p></div>
+    <div class="module-box"><p class="font-semibold mb-1">5. Automatic SemVer + deploy chain</p><p class="text-sm text-slate-600"><code>complete</code> classifies changes from commit evidence and bumps versions, then chains git → version → deploy (ADR 015/016, <code>src/integrations/</code>).</p></div>
+    <div class="module-box"><p class="font-semibold mb-1">6. Multi-runner profiles</p><p class="text-sm text-slate-600">Native OpenAI-compatible SSE runner, pi-dev adapter, and external CLI runner selected per phase via profile/workflow routing (ADR 010, <code>src/runners/</code>, <code>src/engine/router.rs</code>).</p></div>
+  </div>
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <div class="border-2 border-teal-600 rounded-lg p-5 bg-white">
+      <p class="font-bold text-teal-800 mb-2">Ready for...</p>
+      <ul class="text-sm space-y-1 list-disc pl-5 text-slate-700">
+        <li>Daily deterministic orchestration of local LLM coding sessions (verified: all 459 tests green, clippy clean).</li>
+        <li>Queued batch work with DAG dependencies and bounded parallelism.</li>
+        <li>Model-usage attribution and reporting from persistent state.</li>
+      </ul>
+    </div>
+    <div class="border-2 border-amber-500 rounded-lg p-5 bg-white">
+      <p class="font-bold text-amber-700 mb-2">Still requires integration...</p>
+      <ul class="text-sm space-y-1 list-disc pl-5 text-slate-700">
+        <li>The god-file splits (C1–C3) — behavior is complete but maintainability of <code>queue.rs</code>/<code>native.rs</code>/<code>store</code> degrades with each ADR.</li>
+        <li>The ADR 012 CLI/Engine split is only partially realized (<code>main.rs</code> residual logic, C4).</li>
+        <li>No external UI control plane beyond queue logs; the <code>docs/specs/</code> backlog shows recent work is hardening, not new capability.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<!-- ============ FOOTER ============ -->
+<footer class="border-t border-slate-300 pt-6 text-sm text-slate-500">
+  <p>Verification performed 2026-12-28: <code>cargo fmt --check</code> ✓ · <code>cargo clippy --all-targets -- -D warnings</code> ✓ · <code>cargo test</code> ✓ (459 passed, 0 failed). Working tree clean at review time; branch <code>main</code>.</p>
+  <p class="mt-1">Created: 2026-12-28 · Updated: 2026-12-28 · Generated by generate-architectural-review skill.</p>
+</footer>
+
+</div>
+<script>mermaid.initialize({ startOnLoad: true, theme: 'neutral' });</script>
+</body>
+</html>

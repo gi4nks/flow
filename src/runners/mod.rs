@@ -1,6 +1,9 @@
+pub mod budget;
 pub mod cli;
 pub mod native;
 pub mod pidev;
+pub mod sse;
+pub mod tool_policy;
 pub mod tools;
 pub mod usage;
 

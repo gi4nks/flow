@@ -3,14 +3,14 @@
 > Keep short (<100 lines); link details via `.flow.toml` `[context.rules]`.
 
 ## Architecture
-- `src/cli/` — handlers; `queue.rs`: raw ANSI logs (ADR 013), `--slots 1..=4` under `queue.lock` (ADR 014), `--bump auto` in `args_json` (ADR 015), `--label`/`--after`/`queue graph`/`--allow-root` (ADR 018); `stats.rs` (ADR 017); `analyze.rs` (ADR 019).
+- `src/cli/` — handlers; `args.rs`: clap `Cli`/`Commands`/`QueueAction` definitions (ADR 012 split, tested from `tests/cli_args_test.rs`); `graph.rs`: pure graph-plan parse/validate/topological-order Seam shared by `enqueue --graph`, `queue graph`, `analyze --graph` (ADR 018/019); `queue.rs`: raw ANSI logs (ADR 013), `--slots 1..=4` under `queue.lock` (ADR 014), `--bump auto` in `args_json` (ADR 015), `--label`/`--after` (ADR 018), unified `shutdown_step` polling core for sync+async schedulers; `stats.rs` (ADR 017); `analyze.rs` (ADR 019).
 - `src/config/` — TOML config resolution (`config.toml` + `.flow.toml`, `ContextConfig`, `ProfileConfig`, `WorkflowConfig`).
 - `src/context/` — `budget.rs` (dynamic sizing), `layer.rs` (`CONTEXT.md`, ADRs, globs, `check`, prompt injection), `packer.rs` (symbol truncation, ranked file map), `skills.rs`.
 - `src/engine/` — Orchestrator (`plan`, `step loop`, `handoff`, `complete`, auto-repair on verify failure, `plan.rs` parser + post-PLAN re-split gate, `router.rs` profile/workflow routing).
-- `src/runners/` — `pidev.rs`, `cli.rs`, `native.rs`, `tools.rs` (`ReadLedger`), `usage.rs` (`UsageAdapter` trait for token usage parsing).
+- `src/runners/` — `pidev.rs`, `cli.rs`, `native.rs` (runner adapter only), `sse.rs` (SSE transport, `RepetitionGuard`, `TurnCompletion`), `budget.rs` (pure token estimation + tool-output compaction, ADR 021/023), `tool_policy.rs` (`ToolAccess` mapping, hints, failed-call signatures, ADR 011), `tools.rs` (`ReadLedger`), `usage.rs` (`UsageAdapter` trait for token usage parsing). `native.rs` re-exports moved items so `flow::runners::native::*` paths stay stable.
 - `src/integrations/` — git, deploy (default `version` before `push` unless `--bump skip`; spec artifact pointer, ADR 016), `version.rs` (`ChangeEvidence`, evidence-based SemVer classifier; ADR 015).
 - `src/hooks.rs` — Generic shell hook runner; `src/benchmark.rs` benchmark manifest/CLI; `src/doctor.rs`, `src/prompts.rs`.
-- `src/store/` — SQLite schema 6, token usage, `BEGIN IMMEDIATE` `claim_next_pending_job`/`attach_queue_job_log` (ADR 014); `queue.label`/`depends_on_json`, `submit_graph_jobs`, ready-set, failure propagation (ADR 018); `read_stats_snapshot_since` (ADR 017).
+- `src/store/` — SQLite schema 6; `mod.rs` keeps the `RunStore` facade + open/migrations + `map_sql`; `runs.rs` (run/phase/event/artifact persistence + timings formatting); `queue.rs` (`BEGIN IMMEDIATE` claims, graph deps, ready-set, failure propagation, ADR 014/018); `stats.rs` (read-only `read_stats_snapshot_since`, ADR 017). Re-exports keep `crate::store::*` paths stable.
 - `src/ui/` — ANSI CLI output, compact mobile-friendly banners, `format_usage_line`.
 
 ## Shared Helpers (Reuse First)

@@ -73,13 +73,13 @@ fn fenced_json_block(text: &str) -> Option<&str> {
 /// already injected into workflow args.
 pub fn build_graph_plan(text: &str) -> Result<String, FlowError> {
     let raw = extract_graph_json(text)?;
-    let nodes = super::queue::parse_graph_plan(&raw, &[])?;
+    let nodes = super::graph::parse_graph_plan(&raw, &[])?;
     let labels: HashMap<String, usize> = nodes
         .iter()
         .enumerate()
         .filter_map(|(idx, node)| node.label.as_ref().map(|label| (label.clone(), idx)))
         .collect();
-    let order = super::queue::validate_graph_dependencies(&nodes, &labels, &HashSet::new())?;
+    let order = super::graph::validate_graph_dependencies(&nodes, &labels, &HashSet::new())?;
     let ordered_nodes: Vec<Value> = order
         .into_iter()
         .map(|idx| {
@@ -303,7 +303,7 @@ mod tests {
             json!(["--dry-run", "app", "--bump", "auto"])
         );
         assert_eq!(nodes[1]["after"], json!(["lib"]));
-        crate::cli::queue::parse_graph_plan(&plan_str, &[]).expect("output is a valid graph plan");
+        crate::cli::graph::parse_graph_plan(&plan_str, &[]).expect("output is a valid graph plan");
     }
 
     #[test]

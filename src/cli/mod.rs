@@ -1,9 +1,11 @@
 pub mod analyze;
+pub mod args;
 pub mod benchmark;
 pub mod complete;
 pub mod config;
 pub mod context;
 pub mod craft;
+pub mod graph;
 pub mod history;
 pub mod json_output;
 pub mod loop_cmd;
