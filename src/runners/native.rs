@@ -174,18 +174,22 @@ pub fn warm_continuation_user_prompt_dedup(prompt: &str, known_files: &HashSet<S
 /// Resolves the effective `reasoning_effort` value for a request.
 ///
 /// Honors `req_thinking` explicitly:
-/// - `"off"` / `"none"` -> `None` (field omitted so reasoning tokens are not spent)
+/// - `"off"` / `"none"` -> `Some("none")` (sent explicitly so servers whose
+///   default is `low`/`high`, such as Strata/llama.cpp/OpenAI, actually disable
+///   reasoning instead of falling back to their server default)
 /// - `"minimal"` -> `Some("low")`
 /// - other explicit values -> forwarded verbatim
-/// - `None` or empty -> falls back to `provider_default` (applying the same normalization)
+/// - `None` or empty -> falls back to `provider_default` (empty string omits the field)
 pub fn resolve_reasoning_effort<'a>(
     req_thinking: Option<&'a str>,
     provider_default: &'a str,
 ) -> Option<&'a str> {
     let normalize = |raw: &'a str| -> Option<&'a str> {
         let t = raw.trim();
-        if t.is_empty() || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+        if t.is_empty() {
             None
+        } else if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") {
+            Some("none")
         } else if t.eq_ignore_ascii_case("minimal") {
             Some("low")
         } else {

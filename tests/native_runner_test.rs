@@ -643,9 +643,10 @@ async fn system_user_split_cache_prompt_and_thinking_mapping() {
         body1.get("cache_prompt").is_none(),
         "cache_prompt must be omitted when None"
     );
-    assert!(
-        body1.get("reasoning_effort").is_none(),
-        "reasoning_effort must be omitted for thinking=off"
+    assert_eq!(
+        body1.get("reasoning_effort").and_then(Value::as_str),
+        Some("none"),
+        "thinking=off must send reasoning_effort=\"none\" explicitly so servers do not fall back to default"
     );
     let msgs1 = body1["messages"].as_array().expect("messages array");
     assert_eq!(msgs1.len(), 2);

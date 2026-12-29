@@ -374,7 +374,7 @@ pub async fn execute_tool_with_ledger(
             let max_chars = args
                 .get("max_chars")
                 .and_then(Value::as_u64)
-                .unwrap_or(12_000) as usize;
+                .unwrap_or(24_000) as usize;
             let offset = args
                 .get("offset")
                 .and_then(Value::as_u64)
@@ -392,7 +392,7 @@ pub async fn execute_tool_with_ledger(
                 let all_lines: Vec<&str> = content.lines().collect();
                 let total_lines = all_lines.len();
                 let start_idx = offset.saturating_sub(1);
-                let slice: &[&str] = if start_idx >= total_lines {
+                let requested_slice: &[&str] = if start_idx >= total_lines {
                     &[]
                 } else {
                     let end_idx = match limit {
@@ -401,9 +401,27 @@ pub async fn execute_tool_with_ledger(
                     };
                     &all_lines[start_idx..end_idx]
                 };
+
+                // Bound the returned lines to `max_chars` BEFORE recording in
+                // ReadLedger so truncated reads never falsely mark unread tail
+                // lines as already-read.
+                let mut taken_lines = 0usize;
+                let mut acc_chars = 0usize;
+                let mut truncated = false;
+                for (i, line) in requested_slice.iter().enumerate() {
+                    let line_chars = line.chars().count() + usize::from(i > 0);
+                    if i > 0 && acc_chars + line_chars > max_chars {
+                        truncated = true;
+                        break;
+                    }
+                    acc_chars += line_chars;
+                    taken_lines += 1;
+                }
+                let actual_slice = &requested_slice[..taken_lines];
+
                 let mut recorded_ranges: Option<Vec<(usize, usize)>> = None;
-                if let (Some(ledger), false) = (&ledger, slice.is_empty()) {
-                    let end_line = start_idx + slice.len();
+                if let (Some(ledger), false) = (&ledger, actual_slice.is_empty()) {
+                    let end_line = start_idx + actual_slice.len();
                     let key = path.display().to_string();
                     let mut guard = ledger.ranges.lock().unwrap_or_else(|e| e.into_inner());
                     let ranges = merge_ranges(guard.get(&key).cloned().unwrap_or_default());
@@ -427,10 +445,10 @@ pub async fn execute_tool_with_ledger(
                     *entry = merge_ranges(std::mem::take(entry));
                     recorded_ranges = Some(entry.clone());
                 }
-                let header = if slice.is_empty() {
+                let header = if actual_slice.is_empty() {
                     format!("[lines 0-0 of {total_lines}]\n")
                 } else {
-                    let end_line = start_idx + slice.len();
+                    let end_line = start_idx + actual_slice.len();
                     let ranges = recorded_ranges.unwrap_or_else(|| vec![(offset, end_line)]);
                     format!(
                         "[lines {offset}-{end_line} of {total_lines} · next offset={} · already-read: {}]\n",
@@ -438,8 +456,7 @@ pub async fn execute_tool_with_ledger(
                         format_ranges(&ranges)
                     )
                 };
-                let body = slice.join("\n");
-                let mut truncated = false;
+                let body = actual_slice.join("\n");
                 let mut cutoff = body.len();
                 for (char_count, (idx, _)) in body.char_indices().enumerate() {
                     if char_count == max_chars {
@@ -1508,5 +1525,55 @@ mod tests {
         let grep_out =
             execute_tool(dir.path(), "grep", &json!({ "pattern": "needle" })).expect("grep");
         assert_eq!(grep_out, "small.txt:1: needle");
+    }
+
+    #[tokio::test]
+    async fn read_file_truncation_records_only_returned_lines_in_ledger() {
+        let dir = tempdir().expect("tempdir");
+        let lines: Vec<String> = (1..=100)
+            .map(|i| format!("line-{i:03}: {}", "x".repeat(40)))
+            .collect();
+        fs::write(dir.path().join("big.txt"), lines.join("\n")).expect("write big.txt");
+
+        let ledger = ReadLedger::new();
+        // Read without limit, small max_chars cap (~20 lines fit in 1000 chars).
+        let first = execute_tool_with_ledger(
+            dir.path(),
+            "read_file",
+            &json!({ "path": "big.txt", "max_chars": 1000 }),
+            None,
+            Some(&ledger),
+        )
+        .await
+        .expect("first read");
+        assert!(first.contains("...[truncated]"));
+        assert!(
+            !first.contains("of 100 · next offset=101"),
+            "must NOT falsely claim all 100 lines were read: {first}"
+        );
+
+        // Extract next offset from header and verify reading the tail succeeds (not stubbed!).
+        let next_offset: usize = first
+            .split("next offset=")
+            .nth(1)
+            .and_then(|s| s.split(' ').next())
+            .and_then(|s| s.parse().ok())
+            .expect("header should report valid next offset");
+        assert!(next_offset > 1 && next_offset < 100);
+
+        let second = execute_tool_with_ledger(
+            dir.path(),
+            "read_file",
+            &json!({ "path": "big.txt", "offset": next_offset, "limit": 100, "max_chars": 10_000 }),
+            None,
+            Some(&ledger),
+        )
+        .await
+        .expect("second read");
+        assert!(
+            !second.starts_with("[already read lines"),
+            "tail read must NOT be blocked as duplicate: {second}"
+        );
+        assert!(second.contains("line-100:"));
     }
 }

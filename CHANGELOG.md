@@ -2,6 +2,11 @@
 
 All notable changes to `pi-flow` are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [2.5.3] - 2026-12-29
+
+- Fix `resolve_reasoning_effort` for `thinking = "off"` / `"none"`: send `"reasoning_effort": "none"` explicitly instead of omitting the field so servers with a non-off default (e.g. Strata/llama.cpp defaulting to `low`) actually disable thinking during `STEP`.
+- Fix `read_file` + `ReadLedger` truncation accounting: bound returned lines to `max_chars` (default raised from 12,000 to 24,000) before recording in `ReadLedger` and computing `end_line` / `next offset`, so reading large files without `limit` never falsely marks unread tail lines as already-read.
+
 ## [2.5.2] - 2026-12-29
 
 - Align warm-session reset and compaction thresholds (`warm_session_reset_threshold` = 50% < compaction = 70% of `max_prompt_tokens`), ensuring warm sessions never enter the compaction zone and thrash KV prefix cache.
