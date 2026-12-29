@@ -2,6 +2,10 @@
 
 All notable changes to `pi-flow` are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [2.5.2] - 2026-12-29
+
+- Align warm-session reset and compaction thresholds (`warm_session_reset_threshold` = 50% < compaction = 70% of `max_prompt_tokens`), ensuring warm sessions never enter the compaction zone and thrash KV prefix cache.
+
 ## [2.5.1] - 2026-12-29
 
 - Surgical warm-session optimizations (ADR 024 follow-up):

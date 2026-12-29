@@ -72,15 +72,16 @@ pub fn estimate_messages_tokens(messages: &[Value]) -> usize {
 }
 
 /// Returns `true` when pruning old tool results is warranted: the estimated
-/// prompt size exceeds 40% of `max_prompt_tokens` (bounded absolute floor of
-/// 3000 tokens). Below the token threshold the message list stays append-only
-/// to preserve KV prefix cache hits on high-context servers even on long steps.
+/// Returns `true` when pruning old tool results is warranted: the estimated
+/// prompt size exceeds 70% of `max_prompt_tokens` (bounded absolute floor of
+/// 3000 tokens). Keeping compaction strictly above the warm-session reset
+/// ceiling (50%) guarantees warm threads never enter KV-thrashing pruning.
 pub fn should_prune_tool_results_with_turns(
     messages: &[Value],
     max_prompt_tokens: usize,
     _assistant_tool_turns: usize,
 ) -> bool {
-    let threshold = (max_prompt_tokens * 40 / 100).max(3000);
+    let threshold = (max_prompt_tokens * 70 / 100).max(3000);
     estimate_messages_tokens(messages) > threshold
 }
 
@@ -91,9 +92,10 @@ pub fn should_prune_tool_results(messages: &[Value], max_prompt_tokens: usize) -
 }
 
 /// Token ceiling above which a warm cross-step conversation thread is reset
-/// to a fresh session before starting the next task (ADR 024).
+/// to a fresh session before starting the next task (ADR 024). Kept strictly
+/// below the 70% compaction threshold so warm sessions never thrash KV cache.
 pub fn warm_session_reset_threshold(max_prompt_tokens: usize) -> usize {
-    (max_prompt_tokens * 60 / 100).max(12_000)
+    (max_prompt_tokens * 50 / 100).max(12_000)
 }
 
 /// Compacts older tool result payloads beyond the rolling window while preserving
@@ -224,14 +226,14 @@ mod budget_tests {
         let small = vec![json!({"role": "user", "content": "x".repeat(100)})];
         assert!(!should_prune_tool_results(&small, 1_000_000));
 
-        // Below 40% of budget (and below the 3000-token floor) -> no prune.
-        // 10_000 tokens budget -> threshold max(4000, 3000) = 4000 tokens
-        // -> 16_000 chars; 12_000 chars = 3000 tokens stays below.
-        let below = vec![json!({"role": "user", "content": "x".repeat(12_000)})];
+        // Below 70% of budget -> no prune.
+        // 10_000 tokens budget -> threshold max(7000, 3000) = 7000 tokens
+        // -> 28_000 chars; 24_000 chars = 6000 tokens stays below.
+        let below = vec![json!({"role": "user", "content": "x".repeat(24_000)})];
         assert!(!should_prune_tool_results(&below, 10_000));
 
-        // Above 40% of budget -> prune.
-        let above = vec![json!({"role": "user", "content": "x".repeat(20_000)})];
+        // Above 70% of budget -> prune (32_000 chars = 8000 tokens > 7000).
+        let above = vec![json!({"role": "user", "content": "x".repeat(32_000)})];
         assert!(should_prune_tool_results(&above, 10_000));
 
         // Floor respected: 1000-token budget -> threshold max(400, 3000) = 3000

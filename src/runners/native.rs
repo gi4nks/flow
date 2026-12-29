@@ -1404,7 +1404,7 @@ mod usage_tests {
 
     #[test]
     fn warm_session_reset_threshold_and_reset_clears_state() {
-        assert_eq!(warm_session_reset_threshold(65_000), 39_000);
+        assert_eq!(warm_session_reset_threshold(65_000), 32_500);
         assert_eq!(warm_session_reset_threshold(10_000), 12_000);
 
         let r = NativeOpenAiRunner::new("test", ProviderConfig::default()).with_warm_session(true);
