@@ -166,6 +166,42 @@ impl Default for WorkflowConfig {
     }
 }
 
+/// Minimum effective context window (in tokens) required for `StepSessionMode::Auto`
+/// to enable warm KV-cached step sessions across consecutive tasks (ADR 024).
+pub const WARM_SESSION_MIN_CONTEXT_WINDOW: usize = 131_072;
+
+/// Controls whether consecutive `STEP` executions reuse a warm conversation
+/// thread to preserve KV prefix cache hits on high-RAM / large-context hosts
+/// (ADR 024).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StepSessionMode {
+    /// Automatically enable warm sessions when `context_window >= 131_072`
+    /// and the provider has `cache_prompt = true`; otherwise start fresh.
+    #[default]
+    Auto,
+    /// Always start a clean conversation per step (strict anti-context-rot).
+    Fresh,
+    /// Reuse the native runner's conversation thread across consecutive
+    /// successful steps, resetting on token threshold or step failure/retry.
+    Warm,
+}
+
+impl StepSessionMode {
+    /// Resolves whether warm step sessions should be enabled for the given
+    /// effective context window and provider `cache_prompt` capability.
+    pub fn resolve_warm(self, effective_context_window: Option<usize>, cache_prompt: bool) -> bool {
+        match self {
+            StepSessionMode::Fresh => false,
+            StepSessionMode::Warm => true,
+            StepSessionMode::Auto => {
+                cache_prompt
+                    && effective_context_window.unwrap_or(0) >= WARM_SESSION_MIN_CONTEXT_WINDOW
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfileConfig {
@@ -181,6 +217,9 @@ pub struct ProfileConfig {
     pub context_window: Option<usize>,
     pub model: Option<String>,
     pub step_thinking: String,
+    /// Step session continuity mode: `"auto"` (default), `"fresh"`, or `"warm"` (ADR 024).
+    #[serde(default)]
+    pub step_session: StepSessionMode,
     /// Opt-in permission bypass for CLI adapters that support it (e.g. agy
     /// passes `--dangerously-skip-permissions`). Defaults to `false`.
     #[serde(default)]
@@ -220,6 +259,7 @@ impl Default for ProfileConfig {
             context_window: None,
             model: None,
             step_thinking: "minimal".to_string(),
+            step_session: StepSessionMode::Auto,
             allow_skip_permissions: false,
             max_turns_per_step: None,
         }

@@ -2,6 +2,14 @@
 
 All notable changes to `pi-flow` are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [2.5.0] - 2026-12-29
+
+- Hardware-adaptive execution & warm step sessions (ADR 024):
+  - `context_options_from` now inherits `provider.context_window` when `profile.context_window` is unset, enabling `ContextBudget::for_window` automatic sizing (64K -> 3 files/16k; 128K -> 6 files/32k; 256K+ -> 10 files/65k) without hardcoded per-machine profile caps.
+  - Added `ProfileConfig.step_session` (`"auto"` default, `"fresh"`, `"warm"`): `"auto"` enables warm cross-step KV-cached threads in `NativeOpenAiRunner` when `context_window >= 131_072` and `cache_prompt = true`, appending task-specific `## File:` + dynamic sections cleanly and resetting automatically above `max(60% of max_prompt_tokens, 12_000)` tokens or on any verify failure / guardrail abort / `MaxTurnsReached`.
+  - Added multi-tool batching rule in `prompts/step.md` to reduce LLM round-trips across all hardware tiers.
+  - Added ADR 024 (`docs/adr/024-hardware-adaptive-execution-and-warm-step-sessions.md`).
+
 ## [2.4.1] - 2026-12-28
 
 - Architecture deepening (C1-C5 from the architecture review): extracted `cli/graph.rs` (graph-plan Seam), split `runners/native.rs` into `sse.rs` / `budget.rs` / `tool_policy.rs`, decomposed `store/mod.rs` into `runs.rs` / `queue.rs` / `stats.rs` behind the unchanged `RunStore` facade, moved the clap surface to `cli/args.rs` (main.rs now pure wiring), and unified queue shutdown polling.

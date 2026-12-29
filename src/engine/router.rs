@@ -35,10 +35,11 @@ impl PhaseRouter {
                     p_plan.allow_skip_permissions,
                     cfg,
                 )?,
-                step: resolve_runner_with_model(
+                step: resolve_runner_with_options(
                     p_step.runner_spec(),
                     p_step.model.as_deref(),
                     p_step.allow_skip_permissions,
+                    Some(p_step),
                     cfg,
                 )?,
                 triage: resolve_runner_with_model(
@@ -65,7 +66,13 @@ impl PhaseRouter {
         let p = &cfg.active_profile;
         Ok(Self {
             plan: resolve_runner(p.runner_spec(), p.allow_skip_permissions, cfg)?,
-            step: resolve_runner(p.runner_spec(), p.allow_skip_permissions, cfg)?,
+            step: resolve_runner_with_options(
+                p.runner_spec(),
+                p.model.as_deref(),
+                p.allow_skip_permissions,
+                Some(p),
+                cfg,
+            )?,
             triage: resolve_runner(p.runner_spec(), p.allow_skip_permissions, cfg)?,
             handoff: resolve_runner(p.runner_spec(), p.allow_skip_permissions, cfg)?,
             complete: resolve_runner(p.runner_spec(), p.allow_skip_permissions, cfg)?,
@@ -112,6 +119,16 @@ pub fn resolve_runner_with_model(
     allow_skip_permissions: bool,
     cfg: &ResolvedConfig,
 ) -> Result<Arc<dyn PhaseRunner>, FlowError> {
+    resolve_runner_with_options(spec, default_model, allow_skip_permissions, None, cfg)
+}
+
+fn resolve_runner_with_options(
+    spec: &str,
+    default_model: Option<&str>,
+    allow_skip_permissions: bool,
+    step_profile: Option<&crate::config::ProfileConfig>,
+    cfg: &ResolvedConfig,
+) -> Result<Arc<dyn PhaseRunner>, FlowError> {
     let (base_spec, inline_model) = match spec.split_once('@') {
         Some((r, m)) if !m.trim().is_empty() => (r, Some(m.trim().to_string())),
         _ => (spec, None),
@@ -145,10 +162,20 @@ pub fn resolve_runner_with_model(
             })?;
         let max_turns =
             effective_max_turns_for_profile(Some(&cfg.active_profile_name), &cfg.project);
+        let warm_session = step_profile
+            .map(|p| {
+                let effective_window = p
+                    .context_window
+                    .or_else(|| (provider.context_window > 0).then_some(provider.context_window));
+                let cache_prompt = provider.cache_prompt.unwrap_or(false);
+                p.step_session.resolve_warm(effective_window, cache_prompt)
+            })
+            .unwrap_or(false);
         return Ok(Arc::new(
             NativeOpenAiRunner::new(spec, provider)
                 .with_max_turns(Some(max_turns))
-                .with_pre_exec(cfg.global.hooks.pre_exec.clone()),
+                .with_pre_exec(cfg.global.hooks.pre_exec.clone())
+                .with_warm_session(warm_session),
         ));
     }
     Err(FlowError::Config(format!(

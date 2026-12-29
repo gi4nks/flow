@@ -127,4 +127,8 @@ pub trait PhaseRunner: Send + Sync {
         req: PhaseRequest,
         events: mpsc::Sender<RunEvent>,
     ) -> BoxFuture<'a, Result<PhaseResult, FlowError>>;
+
+    /// Clears any warm conversation thread retained across steps (ADR 024).
+    /// Default is a no-op for stateless runners.
+    fn reset_session(&self) {}
 }

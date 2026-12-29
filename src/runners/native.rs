@@ -11,9 +11,9 @@ use crate::engine::state::RunControlState;
 use crate::error::FlowError;
 pub use crate::runners::budget::{
     cap_run_cmd_output, estimate_messages_tokens, prune_old_tool_results, resolve_max_tool_turns,
-    should_prune_tool_results, should_prune_tool_results_with_turns, DEFAULT_MAX_TOOL_TURNS,
-    KEEP_RECENT_TOOL_TURNS, MAX_TOOL_TURNS_SAFETY_CAP, PRUNE_TOOL_OUTPUT_CHARS,
-    RUN_CMD_RECENT_OUTPUT_CHARS,
+    should_prune_tool_results, should_prune_tool_results_with_turns, warm_session_reset_threshold,
+    DEFAULT_MAX_TOOL_TURNS, KEEP_RECENT_TOOL_TURNS, MAX_TOOL_TURNS_SAFETY_CAP,
+    PRUNE_TOOL_OUTPUT_CHARS, RUN_CMD_RECENT_OUTPUT_CHARS,
 };
 pub(crate) use crate::runners::sse::{
     consume_sse_stream_bytes, error_mentions_stream_options, error_rejects_streaming,
@@ -97,6 +97,29 @@ pub fn split_system_user_prompt(prompt: &str) -> (Option<&str>, &str) {
         }
     }
     (None, prompt)
+}
+
+/// Extracts the task-specific continuation turn for a warm cross-step session
+/// (ADR 024): strips only the repeated static `step.md` prefix while retaining
+/// pre-loaded `## File:` blocks and dynamic sections (`## PROGRESS.md`,
+/// `## Active Task`, etc.) so the next step gets fresh files without mutating
+/// the earlier KV prefix.
+pub fn warm_continuation_user_prompt(prompt: &str) -> &str {
+    let mut earliest: Option<usize> = prompt.find("\n## File:");
+    for marker in DYNAMIC_SECTION_MARKERS {
+        if let Some(pos) = prompt.find(marker) {
+            if earliest.is_none_or(|cur| pos < cur) {
+                earliest = Some(pos);
+            }
+        }
+    }
+    if let Some(pos) = earliest {
+        let tail = prompt[pos + 1..].trim_start();
+        if !tail.is_empty() {
+            return tail;
+        }
+    }
+    prompt
 }
 
 /// Resolves the effective `reasoning_effort` value for a request.
@@ -217,6 +240,11 @@ pub struct NativeOpenAiRunner {
     pub pre_exec: HookConfig,
     /// Cached streaming negotiation flags, shared across steps (`PERF-V2-06`).
     pub streaming_flags: Arc<Mutex<StreamingFlags>>,
+    /// Whether consecutive `Step` executions reuse a warm conversation thread
+    /// to preserve KV prefix cache hits (ADR 024).
+    pub warm_session: bool,
+    /// Retained conversation messages for warm step continuity.
+    pub warm_messages: Arc<Mutex<Vec<Value>>>,
 }
 
 impl NativeOpenAiRunner {
@@ -233,7 +261,14 @@ impl NativeOpenAiRunner {
             api_key,
             pre_exec: HookConfig::default(),
             streaming_flags: Arc::new(Mutex::new(StreamingFlags::enabled())),
+            warm_session: false,
+            warm_messages: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn with_warm_session(mut self, enabled: bool) -> Self {
+        self.warm_session = enabled;
+        self
     }
 
     /// Overrides the tool-turn cap. The value is clamped to
@@ -363,6 +398,12 @@ impl PhaseRunner for NativeOpenAiRunner {
         &self.name_label
     }
 
+    fn reset_session(&self) {
+        if let Ok(mut guard) = self.warm_messages.lock() {
+            guard.clear();
+        }
+    }
+
     fn run<'a>(
         &'a self,
         req: PhaseRequest,
@@ -387,13 +428,62 @@ impl PhaseRunner for NativeOpenAiRunner {
                 self.provider.base_url.trim_end_matches('/')
             );
 
-            let mut messages = match split_system_user_prompt(&req.prompt) {
-                (Some(sys), user) => vec![
-                    json!({ "role": "system", "content": sys }),
-                    json!({ "role": "user", "content": user }),
-                ],
-                (None, user) => vec![json!({ "role": "user", "content": user })],
+            let mut warm_status_info: Option<String> = None;
+            let mut messages = if self.warm_session && req.phase == PhaseKind::Step {
+                let retained = self
+                    .warm_messages
+                    .lock()
+                    .ok()
+                    .map(|mut g| std::mem::take(&mut *g))
+                    .unwrap_or_default();
+                if !retained.is_empty() {
+                    let est = estimate_messages_tokens(&retained);
+                    let ceiling = warm_session_reset_threshold(self.provider.max_prompt_tokens);
+                    if est <= ceiling {
+                        let mut thread = retained;
+                        let continuation = warm_continuation_user_prompt(&req.prompt);
+                        thread.push(json!({ "role": "user", "content": continuation }));
+                        warm_status_info = Some(format!(
+                            "warm session: continuing KV thread (~{:.1}k / {:.1}k tokens)",
+                            est as f64 / 1000.0,
+                            ceiling as f64 / 1000.0
+                        ));
+                        thread
+                    } else {
+                        warm_status_info = Some(format!(
+                            "warm session: reset to fresh thread (~{:.1}k > {:.1}k ceiling)",
+                            est as f64 / 1000.0,
+                            ceiling as f64 / 1000.0
+                        ));
+                        match split_system_user_prompt(&req.prompt) {
+                            (Some(sys), user) => vec![
+                                json!({ "role": "system", "content": sys }),
+                                json!({ "role": "user", "content": user }),
+                            ],
+                            (None, user) => vec![json!({ "role": "user", "content": user })],
+                        }
+                    }
+                } else {
+                    match split_system_user_prompt(&req.prompt) {
+                        (Some(sys), user) => vec![
+                            json!({ "role": "system", "content": sys }),
+                            json!({ "role": "user", "content": user }),
+                        ],
+                        (None, user) => vec![json!({ "role": "user", "content": user })],
+                    }
+                }
+            } else {
+                match split_system_user_prompt(&req.prompt) {
+                    (Some(sys), user) => vec![
+                        json!({ "role": "system", "content": sys }),
+                        json!({ "role": "user", "content": user }),
+                    ],
+                    (None, user) => vec![json!({ "role": "user", "content": user })],
+                }
             };
+            if let Some(info) = warm_status_info {
+                let _ = events.send(RunEvent::Info(info)).await;
+            }
             let tools = filter_tool_definitions(tool_definitions_json(), req.tool_access);
             let mut final_text = String::new();
             let mut read_cache: HashMap<ReadFileCacheKey, ReadCacheEntry> = HashMap::new();
@@ -523,6 +613,12 @@ impl PhaseRunner for NativeOpenAiRunner {
                     .unwrap_or_default();
 
                 if tool_calls.is_empty() {
+                    if self.warm_session && req.phase == PhaseKind::Step {
+                        messages.push(msg.clone());
+                        if let Ok(mut guard) = self.warm_messages.lock() {
+                            *guard = messages;
+                        }
+                    }
                     return Ok(PhaseResult {
                         exit_code: 0,
                         output_text: final_text,
@@ -992,6 +1088,7 @@ impl PhaseRunner for NativeOpenAiRunner {
             // the engine can still run the task's Verify: command. All other
             // phases keep the fail-closed error behavior.
             if req.phase == PhaseKind::Step {
+                self.reset_session();
                 emit(
                     &events,
                     &mut control,
@@ -1184,5 +1281,41 @@ mod usage_tests {
             OpenAiUsageAdapter.parse_usage_json(&json!({"usage": {}})),
             None
         );
+    }
+
+    #[test]
+    fn step_session_mode_resolves_hardware_adaptively() {
+        use crate::config::StepSessionMode;
+
+        assert!(!StepSessionMode::Fresh.resolve_warm(Some(524_288), true));
+        assert!(StepSessionMode::Warm.resolve_warm(Some(32_768), false));
+        assert!(!StepSessionMode::Auto.resolve_warm(Some(65_536), true));
+        assert!(!StepSessionMode::Auto.resolve_warm(Some(524_288), false));
+        assert!(StepSessionMode::Auto.resolve_warm(Some(131_072), true));
+        assert!(StepSessionMode::Auto.resolve_warm(Some(524_288), true));
+    }
+
+    #[test]
+    fn warm_continuation_prompt_strips_static_step_prefix_and_keeps_files() {
+        let prompt = "Execute ONLY the current task.\n\n## File: src/a.rs (complete)\n```rs\nfn a() {}\n```\n\n## PROGRESS.md (recent)\nok\n\n## Active Task\n- [ ] T2";
+        let cont = warm_continuation_user_prompt(prompt);
+        assert!(cont.starts_with("## File: src/a.rs"));
+        assert!(cont.contains("## Active Task"));
+        assert!(!cont.contains("Execute ONLY the current task."));
+    }
+
+    #[test]
+    fn warm_session_reset_threshold_and_reset_clears_messages() {
+        assert_eq!(warm_session_reset_threshold(65_000), 39_000);
+        assert_eq!(warm_session_reset_threshold(10_000), 12_000);
+
+        let r = NativeOpenAiRunner::new("test", ProviderConfig::default()).with_warm_session(true);
+        r.warm_messages
+            .lock()
+            .unwrap()
+            .push(json!({"role": "user", "content": "hi"}));
+        assert_eq!(r.warm_messages.lock().unwrap().len(), 1);
+        r.reset_session();
+        assert!(r.warm_messages.lock().unwrap().is_empty());
     }
 }

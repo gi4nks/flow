@@ -31,6 +31,7 @@
 - Local read state (ADR 022): per-run `ReadLedger` tracks merged ranges; >50% overlap or offset-1 restart returns compact stub; >3 duplicate reads stop reading; mutating tools invalidate.
 - Guardrails & budgets (ADR 023): one-shot hint at ≥4 `read_file` on one path or ≥70% `max_turns` with ≤1 edit; local profiles default 40 turns; repeated identical failed tool call rejected per step.
 - Tool-output compaction (ADR 023): prune only when estimated tokens exceed `max(40% of max_prompt_tokens, 3000)` (no unconditional turn-count trigger, preserving KV cache on high-context servers); `KEEP_RECENT_TOOL_TURNS = 6`, preserves `tool_call_id` pairs, skips `ERROR:`/stub markers.
+- Hardware-adaptive execution (ADR 024): `context_options_from` inherits `provider.context_window` into `ContextBudget::for_window`; `ProfileConfig.step_session` (`auto`|`fresh`|`warm`, default `auto` -> `warm` when `context_window >= 131_072` and `cache_prompt = true`) reuses native runner threads across clean steps, resetting above `max(60% of max_prompt_tokens, 12_000)` tokens or on retry/abort; `prompts/step.md` batches independent tools per turn.
 - Post-PLAN re-split (ADR 023): `should_resplit_plan` triggers ONE extra PLAN round (even in `block`) on density warnings against the step profile's limit, then applies `plan_gate_mode`.
 - Graph-plan analysis (ADR 019): `flow analyze --graph` emits validated topological JSON with `--bump auto`, never opens store or enqueues.
 - Stats (ADR 017): `flow stats [--days N] [--json]` reads schema 6 read-only; completed phases only for token/tps; JSON v2 / flowstate `1.0.0`.
@@ -38,4 +39,4 @@
 ## ADR Index (docs/adr/)
 - 001 Dogfood flow/context; 002 single-binary Rust; 003 fail-closed verify; 004 routing (superseded by 010); 005 Context Layer; 006 dynamic budget; 007 `UsageAdapter`/SQLite; 008 benchmark manifest; 009 hooks.
 - 010 Profiles/workflows/providers; 011 `ToolAccess`/`RunControlState`; 012 CLI/Engine split; 013 raw ANSI logs; 014 parallel slots; 015 auto SemVer; 016 spec artifact pointer.
-- 017 Read-only `flow stats`; 018 job dependencies (schema 6); 019 `flow analyze --graph`; 020 `render_prompt_with_context`; 021 prompt KV-cache invariants; 022 `ReadLedger`; 023 guardrails, budgets, compaction, post-PLAN re-split.
+- 017 Read-only `flow stats`; 018 job dependencies (schema 6); 019 `flow analyze --graph`; 020 `render_prompt_with_context`; 021 prompt KV-cache invariants; 022 `ReadLedger`; 023 guardrails, budgets, compaction, post-PLAN re-split; 024 hardware-adaptive execution and warm step sessions.

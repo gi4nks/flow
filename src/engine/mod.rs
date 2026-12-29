@@ -588,6 +588,8 @@ async fn run_loop_and_handoff(
     let max_turns =
         effective_max_turns_for_profile(ctx_opts.profile_name.as_deref(), &ctx_opts.project_config);
     let step_prompt = prompts::load_prompt("step")?;
+    // Ensure any retained warm session starts fresh for this step loop (ADR 024).
+    step_runner.reset_session();
     let mut stalled = false;
     let mut steps_run = 0;
     let mut total_turns = 0usize;
@@ -801,6 +803,7 @@ async fn run_loop_and_handoff(
             ))
         );
         if let Some(reason) = &stats.abort_reason {
+            step_runner.reset_session();
             eprintln!(
                 "{}",
                 color::warn(&format!("Step {i} stopped early by guardrail: {reason}"))
@@ -986,6 +989,7 @@ async fn run_loop_and_handoff(
                             )
                         });
                         retry_on_verify_failure = true;
+                        step_runner.reset_session();
                         eprintln!(
                             "{}",
                             color::warn(&format!(

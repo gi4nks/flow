@@ -90,6 +90,12 @@ pub fn should_prune_tool_results(messages: &[Value], max_prompt_tokens: usize) -
     should_prune_tool_results_with_turns(messages, max_prompt_tokens, 0)
 }
 
+/// Token ceiling above which a warm cross-step conversation thread is reset
+/// to a fresh session before starting the next task (ADR 024).
+pub fn warm_session_reset_threshold(max_prompt_tokens: usize) -> usize {
+    (max_prompt_tokens * 60 / 100).max(12_000)
+}
+
 /// Compacts older tool result payloads beyond the rolling window while preserving
 /// every OpenAI `tool_call` / `tool_result` pair (`role: "tool"` + `tool_call_id`).
 /// Returns the set of `tool_call_id`s whose contents are truncated.

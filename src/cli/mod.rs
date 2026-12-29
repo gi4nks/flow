@@ -214,10 +214,12 @@ fn spawn_cancellation_handler(
 
 pub fn context_options_from(cfg: &ResolvedConfig) -> ContextOptions {
     let provider_prompt_tokens = max_prompt_tokens_for_phase(cfg, PhaseKind::Step);
-    let budget = cfg
+    let step_provider = provider_for_phase(cfg, PhaseKind::Step);
+    let effective_context_window = cfg
         .active_profile
         .context_window
-        .map(ContextBudget::for_window);
+        .or_else(|| step_provider.map(|p| p.context_window).filter(|&w| w > 0));
+    let budget = effective_context_window.map(ContextBudget::for_window);
     let max_prompt_tokens = cfg
         .active_profile
         .max_prompt_tokens
@@ -380,5 +382,21 @@ mod tests {
 
         let mut with_default = load_resolved_config(None, dir.path()).unwrap();
         assert!(apply_workflow_override(&mut with_default, Some("custom-step".into())).is_err());
+    }
+
+    #[test]
+    fn context_options_inherits_provider_context_window_for_auto_budget() {
+        let dir = TempDir::new().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[providers.big]\ntype = \"openai-compat\"\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\ncontext_window = 524288\ncache_prompt = true\n\n[profiles.local-fast]\nrunner = \"native:big\"\nstep_thinking = \"off\"\nstep_session = \"auto\"\n",
+        )
+        .unwrap();
+        let resolved = load_resolved_config(Some(&cfg_path), dir.path()).unwrap();
+        let opts = super::context_options_from(&resolved);
+        assert_eq!(opts.max_prompt_tokens, 65_000);
+        assert_eq!(opts.max_files_per_step, 10);
+        assert_eq!(opts.max_chars_per_file, Some(32_000));
     }
 }
