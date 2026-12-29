@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -122,6 +122,55 @@ pub fn warm_continuation_user_prompt(prompt: &str) -> &str {
     prompt
 }
 
+/// Parses repo-relative paths of complete `## File: <path> (complete, ...)`
+/// blocks packed into a prompt so warm continuations avoid re-injecting them.
+pub fn extract_complete_preloaded_files(prompt: &str) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for line in prompt.lines() {
+        if let Some(rest) = line.strip_prefix("## File: ") {
+            if let Some((path, meta)) = rest.split_once(" (") {
+                if meta.starts_with("complete,") {
+                    out.insert(normalize_cache_path(path));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds the warm continuation user turn, replacing any `## File: <path>`
+/// block already present in `known_files` with a one-line pointer to avoid
+/// redundant cold prefill tokens across steps.
+pub fn warm_continuation_user_prompt_dedup(prompt: &str, known_files: &HashSet<String>) -> String {
+    let tail = warm_continuation_user_prompt(prompt);
+    if known_files.is_empty() || !tail.contains("## File: ") {
+        return tail.to_string();
+    }
+    let mut result = String::with_capacity(tail.len());
+    let mut skipping_file_section = false;
+    for line in tail.split_inclusive('\n') {
+        if line.starts_with("## ") {
+            if let Some(rest) = line.strip_prefix("## File: ") {
+                if let Some((path, _)) = rest.split_once(" (") {
+                    let norm = normalize_cache_path(path);
+                    if known_files.contains(&norm) {
+                        result.push_str(&format!(
+                            "## File: {path} (already in warm session above — do not re-read unless modified externally)\n\n"
+                        ));
+                        skipping_file_section = true;
+                        continue;
+                    }
+                }
+            }
+            skipping_file_section = false;
+        }
+        if !skipping_file_section {
+            result.push_str(line);
+        }
+    }
+    result.trim_end().to_string()
+}
+
 /// Resolves the effective `reasoning_effort` value for a request.
 ///
 /// Honors `req_thinking` explicitly:
@@ -230,6 +279,24 @@ impl StreamingFlags {
     }
 }
 
+/// Retained warm cross-step session state (ADR 024): keeps messages,
+/// server-reported `prompt_tokens` for accurate reset-ceiling checks, and the
+/// set of files already fresh in the KV-cached thread.
+#[derive(Debug, Default, Clone)]
+pub struct WarmSessionState {
+    pub messages: Vec<Value>,
+    pub last_prompt_tokens: Option<usize>,
+    pub known_files: HashSet<String>,
+}
+
+impl WarmSessionState {
+    pub fn clear(&mut self) {
+        self.messages.clear();
+        self.last_prompt_tokens = None;
+        self.known_files.clear();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NativeOpenAiRunner {
     pub name_label: String,
@@ -243,8 +310,8 @@ pub struct NativeOpenAiRunner {
     /// Whether consecutive `Step` executions reuse a warm conversation thread
     /// to preserve KV prefix cache hits (ADR 024).
     pub warm_session: bool,
-    /// Retained conversation messages for warm step continuity.
-    pub warm_messages: Arc<Mutex<Vec<Value>>>,
+    /// Retained conversation state for warm step continuity.
+    pub warm_state: Arc<Mutex<WarmSessionState>>,
 }
 
 impl NativeOpenAiRunner {
@@ -262,7 +329,7 @@ impl NativeOpenAiRunner {
             pre_exec: HookConfig::default(),
             streaming_flags: Arc::new(Mutex::new(StreamingFlags::enabled())),
             warm_session: false,
-            warm_messages: Arc::new(Mutex::new(Vec::new())),
+            warm_state: Arc::new(Mutex::new(WarmSessionState::default())),
         }
     }
 
@@ -399,7 +466,7 @@ impl PhaseRunner for NativeOpenAiRunner {
     }
 
     fn reset_session(&self) {
-        if let Ok(mut guard) = self.warm_messages.lock() {
+        if let Ok(mut guard) = self.warm_state.lock() {
             guard.clear();
         }
     }
@@ -429,30 +496,47 @@ impl PhaseRunner for NativeOpenAiRunner {
             );
 
             let mut warm_status_info: Option<String> = None;
+            let mut known_files = extract_complete_preloaded_files(&req.prompt);
+            let mut last_prompt_tokens: Option<usize> = None;
             let mut messages = if self.warm_session && req.phase == PhaseKind::Step {
                 let retained = self
-                    .warm_messages
+                    .warm_state
                     .lock()
                     .ok()
                     .map(|mut g| std::mem::take(&mut *g))
                     .unwrap_or_default();
-                if !retained.is_empty() {
-                    let est = estimate_messages_tokens(&retained);
+                if !retained.messages.is_empty() {
+                    let (used_tokens, exact_label) = match retained.last_prompt_tokens {
+                        Some(real) if real > 0 => (real, ""),
+                        _ => (estimate_messages_tokens(&retained.messages), "~"),
+                    };
                     let ceiling = warm_session_reset_threshold(self.provider.max_prompt_tokens);
-                    if est <= ceiling {
-                        let mut thread = retained;
-                        let continuation = warm_continuation_user_prompt(&req.prompt);
+                    if used_tokens <= ceiling {
+                        let mut thread = retained.messages;
+                        let continuation =
+                            warm_continuation_user_prompt_dedup(&req.prompt, &retained.known_files);
+                        let skipped_count = known_files
+                            .iter()
+                            .filter(|f| retained.known_files.contains(*f))
+                            .count();
+                        known_files.extend(retained.known_files);
+                        last_prompt_tokens = retained.last_prompt_tokens;
                         thread.push(json!({ "role": "user", "content": continuation }));
+                        let dedup_note = if skipped_count > 0 {
+                            format!(", deduped {skipped_count} file(s)")
+                        } else {
+                            String::new()
+                        };
                         warm_status_info = Some(format!(
-                            "warm session: continuing KV thread (~{:.1}k / {:.1}k tokens)",
-                            est as f64 / 1000.0,
+                            "warm session: continuing KV thread ({exact_label}{:.1}k / {:.1}k tokens{dedup_note})",
+                            used_tokens as f64 / 1000.0,
                             ceiling as f64 / 1000.0
                         ));
                         thread
                     } else {
                         warm_status_info = Some(format!(
-                            "warm session: reset to fresh thread (~{:.1}k > {:.1}k ceiling)",
-                            est as f64 / 1000.0,
+                            "warm session: reset to fresh thread ({exact_label}{:.1}k > {:.1}k ceiling)",
+                            used_tokens as f64 / 1000.0,
                             ceiling as f64 / 1000.0
                         ));
                         match split_system_user_prompt(&req.prompt) {
@@ -580,6 +664,11 @@ impl PhaseRunner for NativeOpenAiRunner {
                     .await;
                 }
                 if let Some(usage) = completion.usage {
+                    if let RunEvent::Usage { prompt_tokens, .. } = &usage {
+                        if *prompt_tokens > 0 {
+                            last_prompt_tokens = Some(*prompt_tokens as usize);
+                        }
+                    }
                     emit(&events, &mut control, usage).await;
                 }
                 let finish_reason = completion.finish_reason.as_str();
@@ -615,8 +704,10 @@ impl PhaseRunner for NativeOpenAiRunner {
                 if tool_calls.is_empty() {
                     if self.warm_session && req.phase == PhaseKind::Step {
                         messages.push(msg.clone());
-                        if let Ok(mut guard) = self.warm_messages.lock() {
-                            *guard = messages;
+                        if let Ok(mut guard) = self.warm_state.lock() {
+                            guard.messages = messages;
+                            guard.last_prompt_tokens = last_prompt_tokens;
+                            guard.known_files = known_files;
                         }
                     }
                     return Ok(PhaseResult {
@@ -1020,6 +1111,9 @@ impl PhaseRunner for NativeOpenAiRunner {
                             if name == "run_cmd" {
                                 read_cache.clear();
                                 read_ledger.clear();
+                                // Shell commands may mutate files outside tool visibility;
+                                // clear warm known_files so next step reloads fresh files.
+                                known_files.clear();
                             } else if let Some(p) = parsed_args.get("path").and_then(Value::as_str)
                             {
                                 let norm = normalize_cache_path(p);
@@ -1027,9 +1121,13 @@ impl PhaseRunner for NativeOpenAiRunner {
                                 if let Ok(canonical) = safe_resolve_path(&canonical_repo_dir, p) {
                                     read_ledger.invalidate(&canonical.display().to_string());
                                 }
+                                if !is_err && matches!(name.as_str(), "edit_file" | "write_file") {
+                                    known_files.insert(norm);
+                                }
                             } else {
                                 read_cache.clear();
                                 read_ledger.clear();
+                                known_files.clear();
                             }
 
                             emit(
@@ -1305,17 +1403,37 @@ mod usage_tests {
     }
 
     #[test]
-    fn warm_session_reset_threshold_and_reset_clears_messages() {
+    fn warm_session_reset_threshold_and_reset_clears_state() {
         assert_eq!(warm_session_reset_threshold(65_000), 39_000);
         assert_eq!(warm_session_reset_threshold(10_000), 12_000);
 
         let r = NativeOpenAiRunner::new("test", ProviderConfig::default()).with_warm_session(true);
-        r.warm_messages
-            .lock()
-            .unwrap()
-            .push(json!({"role": "user", "content": "hi"}));
-        assert_eq!(r.warm_messages.lock().unwrap().len(), 1);
+        {
+            let mut st = r.warm_state.lock().unwrap();
+            st.messages.push(json!({"role": "user", "content": "hi"}));
+            st.last_prompt_tokens = Some(42_100);
+            st.known_files.insert("src/a.rs".to_string());
+        }
+        assert_eq!(r.warm_state.lock().unwrap().messages.len(), 1);
         r.reset_session();
-        assert!(r.warm_messages.lock().unwrap().is_empty());
+        let st = r.warm_state.lock().unwrap();
+        assert!(st.messages.is_empty());
+        assert_eq!(st.last_prompt_tokens, None);
+        assert!(st.known_files.is_empty());
+    }
+
+    #[test]
+    fn warm_continuation_dedups_known_files_and_keeps_new_files() {
+        let step1 = "Execute ONLY the current task.\n\n## File: src/a.rs (complete, 10 lines — do not re-read)\n```rs\nfn a() {}\n```\n\n## Active Task\n- [ ] T1";
+        let known = extract_complete_preloaded_files(step1);
+        assert!(known.contains("src/a.rs"));
+
+        let step2 = "Execute ONLY the current task.\n\n## File: src/a.rs (complete, 10 lines — do not re-read)\n```rs\nfn a() {}\n```\n\n## File: src/b.rs (complete, 5 lines — do not re-read)\n```rs\nfn b() {}\n```\n\n## Active Task\n- [ ] T2";
+        let cont = warm_continuation_user_prompt_dedup(step2, &known);
+        assert!(cont.contains("## File: src/a.rs (already in warm session above"));
+        assert!(!cont.contains("fn a() {}"));
+        assert!(cont.contains("## File: src/b.rs (complete, 5 lines"));
+        assert!(cont.contains("fn b() {}"));
+        assert!(cont.contains("## Active Task\n- [ ] T2"));
     }
 }

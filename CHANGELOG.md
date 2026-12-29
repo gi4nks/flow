@@ -2,6 +2,12 @@
 
 All notable changes to `pi-flow` are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [2.5.1] - 2026-12-29
+
+- Surgical warm-session optimizations (ADR 024 follow-up):
+  - Check the warm-session reset ceiling against the server's real reported `prompt_tokens` (falling back to `chars/4` only when unavailable), preventing silent context growth above the 60% budget ceiling.
+  - Deduplicate already-fresh `## File:` blocks in warm step continuations (`warm_continuation_user_prompt_dedup`), replacing known files with a one-line pointer while clearing `known_files` on `run_cmd` so externally mutated files always reload fresh.
+
 ## [2.5.0] - 2026-12-29
 
 - Hardware-adaptive execution & warm step sessions (ADR 024):
