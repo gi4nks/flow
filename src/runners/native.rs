@@ -836,6 +836,7 @@ impl PhaseRunner for NativeOpenAiRunner {
                 // Execute consecutive read-only calls in parallel preserving order;
                 // mutating/shell calls run sequentially and flush preceding batches.
                 let mut results: Vec<(String, String, bool)> = Vec::with_capacity(planned.len());
+                let mut plan_md_written = false;
                 let mut i = 0;
                 while i < planned.len() {
                     match &planned[i] {
@@ -1126,6 +1127,12 @@ impl PhaseRunner for NativeOpenAiRunner {
                                     read_ledger.invalidate(&canonical.display().to_string());
                                 }
                                 if !is_err && matches!(name.as_str(), "edit_file" | "write_file") {
+                                    if req.phase == PhaseKind::Plan
+                                        && req.tool_access.is_plan_only()
+                                        && norm == "PLAN.md"
+                                    {
+                                        plan_md_written = true;
+                                    }
                                     known_files.insert(norm);
                                 }
                             } else {
@@ -1153,6 +1160,16 @@ impl PhaseRunner for NativeOpenAiRunner {
                             i += 1;
                         }
                     }
+                }
+
+                // In PLAN mode, once PLAN.md has been written cleanly, stop
+                // immediately instead of burning an extra closing LLM turn
+                // (and risking post-write compaction re-prefill).
+                if plan_md_written {
+                    return Ok(PhaseResult {
+                        exit_code: 0,
+                        output_text: final_text,
+                    });
                 }
 
                 // Emit a single guardrail hint once duplicate reads exceed the cap,

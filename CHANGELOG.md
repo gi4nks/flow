@@ -2,6 +2,10 @@
 
 All notable changes to `pi-flow` are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [2.5.4] - 2026-12-29
+
+- Exit `PLAN` (`ToolAccess::PlanOnly`) immediately once `PLAN.md` is written cleanly via `write_file`/`edit_file`, eliminating the redundant closing LLM turn and post-write compaction re-prefill.
+
 ## [2.5.3] - 2026-12-29
 
 - Fix `resolve_reasoning_effort` for `thinking = "off"` / `"none"`: send `"reasoning_effort": "none"` explicitly instead of omitting the field so servers with a non-off default (e.g. Strata/llama.cpp defaulting to `low`) actually disable thinking during `STEP`.
