@@ -374,7 +374,10 @@ echo '{{"type":"agent_end","messages":[]}}'
     assert!(lines.contains(&"--no-mcp"));
     let tools_pos = lines.iter().position(|&l| l == "--tools").expect("--tools");
     assert_eq!(lines.get(tools_pos + 1), Some(&"read,write"));
-    let thinking_pos = lines.iter().position(|&l| l == "--thinking").expect("--thinking");
+    let thinking_pos = lines
+        .iter()
+        .position(|&l| l == "--thinking")
+        .expect("--thinking");
     assert_eq!(lines.get(thinking_pos + 1), Some(&"high"));
 }
 
@@ -429,9 +432,15 @@ echo '{{"type":"agent_end","messages":[]}}'
 
     // --skill <staged_dir> must be present and follow --no-skills.
     let skill_pos = lines.iter().position(|&l| l == "--skill").expect("--skill");
-    let no_skills_pos = lines.iter().position(|&l| l == "--no-skills").expect("--no-skills");
+    let no_skills_pos = lines
+        .iter()
+        .position(|&l| l == "--no-skills")
+        .expect("--no-skills");
     assert!(skill_pos > no_skills_pos, "--skill must follow --no-skills");
-    assert_eq!(lines.get(skill_pos + 1), Some(&staged_dir.display().to_string().as_str()));
+    assert_eq!(
+        lines.get(skill_pos + 1),
+        Some(&staged_dir.display().to_string().as_str())
+    );
 
     // New isolation flags.
     assert!(lines.contains(&"--no-context-files"));
@@ -509,7 +518,10 @@ fn build_phase_args_preserves_existing_flags() {
     assert_eq!(args.get(tools_pos + 1), Some(&"read".to_string()));
 
     // Thinking level.
-    let thinking_pos = args.iter().position(|a| a == "--thinking").expect("--thinking");
+    let thinking_pos = args
+        .iter()
+        .position(|a| a == "--thinking")
+        .expect("--thinking");
     assert_eq!(args.get(thinking_pos + 1), Some(&"medium".to_string()));
 
     // New isolation flags present.
