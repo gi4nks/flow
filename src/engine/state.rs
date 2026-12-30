@@ -89,6 +89,10 @@ pub struct RunControlState {
     turns_since_edit: usize,
     /// True once the one-shot early guardrail diagnostic has been emitted.
     early_guardrail_fired: bool,
+    /// Failing shell command counts by normalized command string.
+    failing_cmd_counts: HashMap<String, usize>,
+    /// True once the repeat-failing-verify guardrail diagnostic has been emitted.
+    repeat_failing_verify_fired: bool,
 }
 
 /// Reads of the same canonical path in one step that trigger the early diagnostic.
@@ -99,6 +103,9 @@ const EARLY_NO_PROGRESS_TURNS: usize = 8;
 const EARLY_BUDGET_PERCENT: usize = 70;
 /// Maximum edit calls still considered low edit output at the budget threshold.
 const LOW_EDIT_OUTPUT_MAX_EDITS: usize = 1;
+
+/// Consecutive identical failing shell commands that trigger the repeat-failing-verify guardrail.
+const REPEAT_FAILING_VERIFY_LIMIT: usize = 3;
 
 /// Maximum number of non-edit tool calls kept in the sliding window for loop detection.
 const TOOL_LOOP_WINDOW: usize = 24;
@@ -301,6 +308,25 @@ impl RunControlState {
         None
     }
 
+    /// One-shot diagnostic for repeated identical failing shell commands.
+    pub fn check_repeat_failing_verify(&mut self) -> Option<String> {
+        if self.repeat_failing_verify_fired {
+            return None;
+        }
+        if let Some((cmd, count)) = self
+            .failing_cmd_counts
+            .iter()
+            .max_by_key(|(_, count)| **count)
+            .filter(|(_, count)| **count >= REPEAT_FAILING_VERIFY_LIMIT)
+        {
+            self.repeat_failing_verify_fired = true;
+            return Some(format!(
+                "Previous attempt repeated the same failing verify command {count} times (`{cmd}`); the test may be exposing a genuine product defect — stop iterating blindly, report the failing assertion/finding and apply a minimal fix or escalate"
+            ));
+        }
+        None
+    }
+
     pub fn on_tool_end(&mut self, tool: &str, is_error: bool) {
         if let Some(started) = self.tool_started_at.remove(tool) {
             self.tools_ms += started.elapsed().as_millis() as u64;
@@ -309,10 +335,22 @@ impl RunControlState {
             return;
         }
         if is_error {
-            self.pending_bash_cmd = None;
+            if let Some(cmd) = self.pending_bash_cmd.take() {
+                let normalized = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !normalized.is_empty() {
+                    *self.failing_cmd_counts.entry(normalized).or_insert(0) += 1;
+                }
+            }
             self.last_bash_ok_cmd = None;
         } else {
-            self.last_bash_ok_cmd = self.pending_bash_cmd.take();
+            let cmd = self.pending_bash_cmd.take();
+            if let Some(ref c) = cmd {
+                let normalized = c.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !normalized.is_empty() {
+                    self.failing_cmd_counts.remove(&normalized);
+                }
+            }
+            self.last_bash_ok_cmd = cmd;
             self.edited_after_bash = false;
         }
     }
@@ -740,6 +778,103 @@ mod tests {
         for _ in 0..3 {
             s.on_tool_start("read_file", Some("src/file_0.rs"));
         }
+        assert!(s.check_early_guardrail(40).is_none());
+    }
+
+    #[test]
+    fn repeat_failing_verify_triggers_after_three_identical_failures() {
+        let mut s = RunControlState::default();
+        for _ in 0..3 {
+            s.on_tool_start("bash", Some("cargo test"));
+            s.on_tool_end("bash", true);
+        }
+        assert_eq!(
+            s.check_repeat_failing_verify().as_deref(),
+            Some("Previous attempt repeated the same failing verify command 3 times (`cargo test`); the test may be exposing a genuine product defect — stop iterating blindly, report the failing assertion/finding and apply a minimal fix or escalate")
+        );
+    }
+
+    #[test]
+    fn repeat_failing_verify_triggers_even_with_edits_between_attempts() {
+        let mut s = RunControlState::default();
+        for _ in 0..3 {
+            s.on_tool_start("bash", Some("cargo test"));
+            s.on_tool_end("bash", true);
+            s.on_tool_start("edit", Some("src/lib.rs"));
+            s.on_tool_end("edit", false);
+        }
+        assert!(s.check_repeat_failing_verify().is_some());
+    }
+
+    #[test]
+    fn repeat_failing_verify_is_one_shot() {
+        let mut s = RunControlState::default();
+        for _ in 0..3 {
+            s.on_tool_start("bash", Some("cargo test"));
+            s.on_tool_end("bash", true);
+        }
+        assert!(s.check_repeat_failing_verify().is_some());
+        // One-shot: does not fire again.
+        assert!(s.check_repeat_failing_verify().is_none());
+    }
+
+    #[test]
+    fn repeat_failing_verify_does_not_trigger_on_distinct_failures() {
+        let mut s = RunControlState::default();
+        for cmd in ["cargo test", "cargo check", "cargo clippy"] {
+            s.on_tool_start("bash", Some(cmd));
+            s.on_tool_end("bash", true);
+        }
+        assert!(s.check_repeat_failing_verify().is_none());
+    }
+
+    #[test]
+    fn repeat_failing_verify_does_not_trigger_on_interleaved_successes() {
+        let mut s = RunControlState::default();
+        // ok, fail, ok, fail, fail -> max count is 2.
+        s.on_tool_start("bash", Some("cargo test"));
+        s.on_tool_end("bash", false);
+        s.on_tool_start("bash", Some("cargo test"));
+        s.on_tool_end("bash", true);
+        s.on_tool_start("bash", Some("cargo test"));
+        s.on_tool_end("bash", false);
+        s.on_tool_start("bash", Some("cargo test"));
+        s.on_tool_end("bash", true);
+        s.on_tool_start("bash", Some("cargo test"));
+        s.on_tool_end("bash", true);
+        assert!(s.check_repeat_failing_verify().is_none());
+    }
+
+    #[test]
+    fn repeat_failing_verify_normalizes_whitespace() {
+        let mut s = RunControlState::default();
+        for cmd in ["cargo test", "  cargo   test  ", "cargo\ttest"] {
+            s.on_tool_start("bash", Some(cmd));
+            s.on_tool_end("bash", true);
+        }
+        assert!(s.check_repeat_failing_verify().is_some());
+    }
+
+    #[test]
+    fn repeat_failing_verify_does_not_consume_early_guardrail_flag() {
+        let mut s = RunControlState::default();
+        // Trigger repeat-failing-verify.
+        for _ in 0..3 {
+            s.on_tool_start("bash", Some("cargo test"));
+            s.on_tool_end("bash", true);
+        }
+        assert!(s.check_repeat_failing_verify().is_some());
+
+        // The early guardrail should still be available and fire normally.
+        for _ in 0..8 {
+            s.on_turn_start();
+        }
+        let msg = s
+            .check_early_guardrail(40)
+            .expect("early guardrail should still fire");
+        assert!(msg.contains("8 turns without edits"));
+
+        // And it is one-shot too.
         assert!(s.check_early_guardrail(40).is_none());
     }
 }
