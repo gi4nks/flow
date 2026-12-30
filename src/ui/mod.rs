@@ -49,10 +49,15 @@ pub fn compact_count(n: u64) -> String {
     }
 }
 
-/// One short line of token usage, e.g. `  ↳ in 23.5k (cache 512) · out 1.2k (think 857)`.
+/// One short line of token usage, e.g. `  ↳ in 23.5k (cache 512, new 23.0k) · out 1.2k (think 857)`.
 pub fn format_usage_line(prompt: u64, cached: u64, completion: u64, reasoning: u64) -> String {
     let cache = if cached > 0 {
-        format!(" (cache {})", compact_count(cached))
+        let uncached = prompt.saturating_sub(cached);
+        format!(
+            " (cache {}, new {})",
+            compact_count(cached),
+            compact_count(uncached)
+        )
     } else {
         String::new()
     };
@@ -124,7 +129,7 @@ mod tests {
         assert_eq!(compact_count(23_474), "23.5k");
         assert_eq!(
             format_usage_line(23_474, 512, 1_203, 857),
-            "  ↳ in 23.5k (cache 512) · out 1.2k (think 857)"
+            "  ↳ in 23.5k (cache 512, new 23.0k) · out 1.2k (think 857)"
         );
         assert_eq!(format_usage_line(900, 0, 40, 0), "  ↳ in 900 · out 40");
     }

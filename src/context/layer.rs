@@ -596,4 +596,39 @@ mod tests {
         .await;
         assert_eq!(prompt, "Static instructions.\n\nRequirement:\nGoal Y");
     }
+
+    #[tokio::test]
+    async fn render_prompt_with_context_prefix_is_byte_identical_across_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let cfg = ContextConfig::default();
+        std::fs::write(repo.join("CONTEXT.md"), "# Repo Context\nStable.").unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/main.rs"), "fn main() {}").unwrap();
+        init_git_repo(repo);
+        stage_files(repo);
+
+        let template = "Static instructions.\n\nRequirement:\n$@";
+        let extra = Some("## Extra\nStable block");
+        let first =
+            render_prompt_with_context(repo, &cfg, template, extra, "First dynamic goal").await;
+        let second = render_prompt_with_context(
+            repo,
+            &cfg,
+            template,
+            extra,
+            "Second completely different goal",
+        )
+        .await;
+
+        let marker = "Requirement:\n";
+        let p1 = first.split_once(marker).expect("marker in first").0;
+        let p2 = second.split_once(marker).expect("marker in second").0;
+        assert_eq!(
+            p1, p2,
+            "prompt prefix must stay byte-identical across requests"
+        );
+        assert!(first.ends_with("First dynamic goal"));
+        assert!(second.ends_with("Second completely different goal"));
+    }
 }

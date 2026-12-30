@@ -85,12 +85,16 @@ pub struct RunControlState {
     read_file_path_counts: HashMap<String, usize>,
     /// Number of edit/write tool calls made in this step.
     edit_calls: usize,
+    /// Consecutive turns elapsed since the last edit/write tool call.
+    turns_since_edit: usize,
     /// True once the one-shot early guardrail diagnostic has been emitted.
     early_guardrail_fired: bool,
 }
 
 /// Reads of the same canonical path in one step that trigger the early diagnostic.
 const EARLY_READ_REPEATS: usize = 4;
+/// Consecutive turns without any edit/write tool call that trigger the early diagnostic.
+const EARLY_NO_PROGRESS_TURNS: usize = 8;
 /// Percentage of `max_turns` at which low-edit progress triggers the early diagnostic.
 const EARLY_BUDGET_PERCENT: usize = 70;
 /// Maximum edit calls still considered low edit output at the budget threshold.
@@ -111,6 +115,7 @@ const MAX_TOOL_LOOP_PERIOD: usize = 6;
 impl RunControlState {
     pub fn on_turn_start(&mut self) {
         self.turns += 1;
+        self.turns_since_edit += 1;
         self.turn_started_at = Some(Instant::now());
         self.turn_ttft_measured = false;
     }
@@ -168,6 +173,7 @@ impl RunControlState {
         if is_edit_tool(tool) {
             self.recent_non_edit_tools.clear();
             self.read_file_path_counts.clear();
+            self.turns_since_edit = 0;
             self.edit_calls += 1;
             if self.last_bash_ok_cmd.is_some() {
                 self.edited_after_bash = true;
@@ -271,6 +277,15 @@ impl RunControlState {
             self.early_guardrail_fired = true;
             return Some(format!(
                 "Previous attempt stalled: stop re-reading {path}; write the remaining report/code now"
+            ));
+        }
+        if self.turns_since_edit >= EARLY_NO_PROGRESS_TURNS
+            && self.edit_calls <= LOW_EDIT_OUTPUT_MAX_EDITS
+        {
+            self.early_guardrail_fired = true;
+            return Some(format!(
+                "Previous attempt stalled: {} turns without edits; stop exploring and write the remaining report/code now",
+                self.turns_since_edit
             ));
         }
         if max_turns > 0
@@ -625,6 +640,28 @@ mod tests {
     }
 
     #[test]
+    fn early_guardrail_fires_after_eight_turns_without_edits_and_resets_on_edit() {
+        let mut s = RunControlState::default();
+        for _ in 0..7 {
+            s.on_turn_start();
+            assert!(s.check_early_guardrail(40).is_none());
+        }
+        // An edit resets the no-progress turn streak before the threshold.
+        s.on_tool_start("edit_file", Some("src/lib.rs"));
+        for _ in 0..7 {
+            s.on_turn_start();
+            assert!(s.check_early_guardrail(40).is_none());
+        }
+        s.on_turn_start();
+        let msg = s
+            .check_early_guardrail(40)
+            .expect("8th turn without edit should trigger early guardrail");
+        assert!(msg.contains("8 turns without edits"));
+        // One-shot: does not fire again.
+        assert!(s.check_early_guardrail(40).is_none());
+    }
+
+    #[test]
     fn early_guardrail_triggers_on_same_path_across_pagination_and_dot_prefixes() {
         let mut s = RunControlState::default();
         let hints = [
@@ -652,22 +689,25 @@ mod tests {
 
     #[test]
     fn early_guardrail_triggers_at_seventy_percent_budget_with_low_edits() {
+        // When max_turns is small enough that 70% arrives before
+        // EARLY_NO_PROGRESS_TURNS (e.g. 7/10 = 70%), the budget percentage
+        // trigger fires first.
         let mut s = RunControlState::default();
-        for _ in 0..27 {
+        for _ in 0..6 {
             s.on_turn_start();
         }
-        assert!(s.check_early_guardrail(40).is_none());
-        s.on_turn_start(); // 28/40 = 70%
+        assert!(s.check_early_guardrail(10).is_none());
+        s.on_turn_start(); // 7/10 = 70%
         assert_eq!(
-            s.check_early_guardrail(40).as_deref(),
+            s.check_early_guardrail(10).as_deref(),
             Some("Previous attempt stalled: stop exploring; write the remaining report/code now")
         );
         // One-shot even on later turns with still no edits.
         s.on_turn_start();
-        assert!(s.check_early_guardrail(40).is_none());
+        assert!(s.check_early_guardrail(10).is_none());
 
-        // Editing progress (more than LOW_EDIT_OUTPUT_MAX_EDITS) avoids the
-        // low-edit budget trigger even at high turn counts.
+        // Editing progress (more than LOW_EDIT_OUTPUT_MAX_EDITS) avoids both
+        // the no-progress turn trigger and the low-edit budget trigger.
         let mut s2 = RunControlState::default();
         s2.on_tool_start("edit", Some("src/a.rs"));
         s2.on_tool_start("edit", Some("src/b.rs"));
