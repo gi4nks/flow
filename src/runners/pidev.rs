@@ -10,6 +10,65 @@ use tokio::sync::mpsc;
 use crate::error::FlowError;
 use crate::runners::{BoxFuture, PhaseRequest, PhaseResult, PhaseRunner, RunEvent};
 
+/// Build the full argument list for a `pi -p` invocation.
+///
+/// Always passes `--no-skills`, `--no-context-files`, `--no-prompt-templates`, and `--no-session`
+/// because flow already packs CONTEXT.md/AGENTS.md/ADRs and explicitly staged skills into the prompt,
+/// while `pi -p` spawns a fresh process per phase and would otherwise re-discover context/prompt templates
+/// and leave throwaway `.jsonl` session files in `~/.pi/agent/sessions/`.
+pub fn build_phase_args(model: Option<&str>, req: &PhaseRequest) -> Vec<String> {
+    let mut args = vec![
+        "-p".to_string(),
+        req.prompt.clone(),
+        "--mode".to_string(),
+        "json".to_string(),
+    ];
+
+    if let Some(m) = model {
+        args.push("--model".to_string());
+        args.push(m.to_string());
+    }
+
+    if let Some(skills_dir) = &req.skills_dir {
+        args.push("--no-skills".to_string());
+        args.push("--skill".to_string());
+        args.push(skills_dir.display().to_string());
+    } else if req.disable_default_skills {
+        args.push("--no-skills".to_string());
+    }
+
+    // Always disable context files, prompt templates, and sessions for orchestrated runs.
+    args.push("--no-context-files".to_string());
+    args.push("--no-prompt-templates".to_string());
+    args.push("--no-session".to_string());
+
+    if req.disable_extensions {
+        args.push("--no-extensions".to_string());
+    }
+    if req.disable_mcp {
+        args.push("--no-mcp".to_string());
+    }
+
+    match req.tool_access {
+        crate::runners::ToolAccess::ReadOnly => {
+            args.push("--tools".to_string());
+            args.push("read".to_string());
+        }
+        crate::runners::ToolAccess::PlanOnly => {
+            args.push("--tools".to_string());
+            args.push("read,write".to_string());
+        }
+        crate::runners::ToolAccess::Full => {}
+    }
+
+    if let Some(thinking) = &req.thinking {
+        args.push("--thinking".to_string());
+        args.push(thinking.clone());
+    }
+
+    args
+}
+
 #[derive(Debug, Clone)]
 pub struct PiDevAdapter {
     pub binary: PathBuf,
@@ -51,43 +110,12 @@ impl PhaseRunner for PiDevAdapter {
     ) -> BoxFuture<'a, Result<PhaseResult, FlowError>> {
         Box::pin(async move {
             let mut cmd = Command::new(&self.binary);
-            cmd.arg("-p")
-                .arg(&req.prompt)
-                .arg("--mode")
-                .arg("json")
+            cmd.args(build_phase_args(self.model.as_deref(), &req))
                 .current_dir(&req.repo_dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
-
-            if let Some(model) = &self.model {
-                cmd.arg("--model").arg(model);
-            }
-
-            if let Some(skills_dir) = &req.skills_dir {
-                cmd.arg("--no-skills").arg("--skill").arg(skills_dir);
-            } else if req.disable_default_skills {
-                cmd.arg("--no-skills");
-            }
-            if req.disable_extensions {
-                cmd.arg("--no-extensions");
-            }
-            if req.disable_mcp {
-                cmd.arg("--no-mcp");
-            }
-            match req.tool_access {
-                crate::runners::ToolAccess::ReadOnly => {
-                    cmd.arg("--tools").arg("read");
-                }
-                crate::runners::ToolAccess::PlanOnly => {
-                    cmd.arg("--tools").arg("read,write");
-                }
-                crate::runners::ToolAccess::Full => {}
-            }
-            if let Some(thinking) = &req.thinking {
-                cmd.arg("--thinking").arg(thinking);
-            }
 
             let mut child = cmd.spawn().map_err(|e| {
                 FlowError::Runner(format!("failed to spawn {}: {e}", self.binary.display()))
