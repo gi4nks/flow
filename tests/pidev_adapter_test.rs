@@ -265,3 +265,267 @@ fn preserves_full_command_hint_for_verify_matching() {
         other => panic!("unexpected event: {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn pidev_adapter_passes_new_isolation_flags_on_plan() {
+    let _guard = SCRIPT_TEST_LOCK.lock().await;
+    let dir = tempdir().expect("tempdir");
+    let args_file = dir.path().join("args.txt");
+    let script = dir.path().join("pi-mock");
+    write_exec_script(
+        &script,
+        &format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$@" > "{}"
+echo '{{"type":"agent_end","messages":[]}}'
+"#,
+            args_file.display()
+        ),
+    );
+
+    let adapter = PiDevAdapter::new(&script);
+    let (tx, _rx) = mpsc::channel(16);
+
+    adapter
+        .run(
+            PhaseRequest {
+                phase: PhaseKind::Plan,
+                prompt: "test plan".into(),
+                repo_dir: dir.path().to_path_buf(),
+                skills_dir: None,
+                disable_default_skills: false,
+                disable_extensions: false,
+                disable_mcp: false,
+                tool_access: ToolAccess::Full,
+                thinking: None,
+                timeout_sec: 10,
+                max_turns: None,
+            },
+            tx,
+        )
+        .await
+        .expect("should succeed");
+
+    let recorded = fs::read_to_string(&args_file).expect("read args");
+    let lines: Vec<&str> = recorded.lines().collect();
+
+    // All four new flags must be present.
+    assert!(lines.contains(&"--no-context-files"));
+    assert!(lines.contains(&"--no-prompt-templates"));
+    assert!(lines.contains(&"--no-session"));
+
+    // --no-skills is NOT added when skills_dir is None and disable_default_skills is false.
+    assert!(!lines.contains(&"--no-skills"));
+
+    // No --skill flag when skills_dir is None.
+    assert!(!lines.contains(&"--skill"));
+}
+
+#[tokio::test]
+async fn pidev_adapter_passes_all_flags_on_step_with_options() {
+    let _guard = SCRIPT_TEST_LOCK.lock().await;
+    let dir = tempdir().expect("tempdir");
+    let args_file = dir.path().join("args.txt");
+    let script = dir.path().join("pi-mock");
+    write_exec_script(
+        &script,
+        &format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$@" > "{}"
+echo '{{"type":"agent_end","messages":[]}}'
+"#,
+            args_file.display()
+        ),
+    );
+
+    let adapter = PiDevAdapter::new(&script);
+    let (tx, _rx) = mpsc::channel(16);
+
+    adapter
+        .run(
+            PhaseRequest {
+                phase: PhaseKind::Step,
+                prompt: "test step".into(),
+                repo_dir: dir.path().to_path_buf(),
+                skills_dir: None,
+                disable_default_skills: false,
+                disable_extensions: true,
+                disable_mcp: true,
+                tool_access: ToolAccess::PlanOnly,
+                thinking: Some("high".into()),
+                timeout_sec: 10,
+                max_turns: None,
+            },
+            tx,
+        )
+        .await
+        .expect("should succeed");
+
+    let recorded = fs::read_to_string(&args_file).expect("read args");
+    let lines: Vec<&str> = recorded.lines().collect();
+
+    // New isolation flags.
+    assert!(lines.contains(&"--no-context-files"));
+    assert!(lines.contains(&"--no-prompt-templates"));
+    assert!(lines.contains(&"--no-session"));
+
+    // Existing flags preserved.
+    assert!(lines.contains(&"--no-extensions"));
+    assert!(lines.contains(&"--no-mcp"));
+    let tools_pos = lines.iter().position(|&l| l == "--tools").expect("--tools");
+    assert_eq!(lines.get(tools_pos + 1), Some(&"read,write"));
+    let thinking_pos = lines
+        .iter()
+        .position(|&l| l == "--thinking")
+        .expect("--thinking");
+    assert_eq!(lines.get(thinking_pos + 1), Some(&"high"));
+}
+
+#[tokio::test]
+async fn pidev_adapter_passes_skill_flag_when_skills_dir_is_set() {
+    let _guard = SCRIPT_TEST_LOCK.lock().await;
+    let dir = tempdir().expect("tempdir");
+    let args_file = dir.path().join("args.txt");
+    let script = dir.path().join("pi-mock");
+    write_exec_script(
+        &script,
+        &format!(
+            r#"#!/usr/bin/env bash
+printf '%s\n' "$@" > "{}"
+echo '{{"type":"agent_end","messages":[]}}'
+"#,
+            args_file.display()
+        ),
+    );
+
+    let staged_dir = dir.path().join("staged-skills");
+    fs::create_dir(&staged_dir).expect("create staged dir");
+
+    let adapter = PiDevAdapter::new(&script);
+    let (tx, _rx) = mpsc::channel(16);
+
+    adapter
+        .run(
+            PhaseRequest {
+                phase: PhaseKind::Step,
+                prompt: "test with skills".into(),
+                repo_dir: dir.path().to_path_buf(),
+                skills_dir: Some(staged_dir.clone()),
+                disable_default_skills: false,
+                disable_extensions: false,
+                disable_mcp: false,
+                tool_access: ToolAccess::Full,
+                thinking: None,
+                timeout_sec: 10,
+                max_turns: None,
+            },
+            tx,
+        )
+        .await
+        .expect("should succeed");
+
+    let recorded = fs::read_to_string(&args_file).expect("read args");
+    let lines: Vec<&str> = recorded.lines().collect();
+
+    // --no-skills must be present.
+    assert!(lines.contains(&"--no-skills"));
+
+    // --skill <staged_dir> must be present and follow --no-skills.
+    let skill_pos = lines.iter().position(|&l| l == "--skill").expect("--skill");
+    let no_skills_pos = lines
+        .iter()
+        .position(|&l| l == "--no-skills")
+        .expect("--no-skills");
+    assert!(skill_pos > no_skills_pos, "--skill must follow --no-skills");
+    assert_eq!(
+        lines.get(skill_pos + 1),
+        Some(&staged_dir.display().to_string().as_str())
+    );
+
+    // New isolation flags.
+    assert!(lines.contains(&"--no-context-files"));
+    assert!(lines.contains(&"--no-prompt-templates"));
+    assert!(lines.contains(&"--no-session"));
+}
+
+#[test]
+fn build_phase_args_contains_isolation_flags() {
+    use flow::runners::pidev::build_phase_args;
+
+    let dir = tempdir().expect("tempdir");
+    let req = PhaseRequest {
+        phase: PhaseKind::Plan,
+        prompt: "test".into(),
+        repo_dir: dir.path().to_path_buf(),
+        skills_dir: None,
+        disable_default_skills: false,
+        disable_extensions: false,
+        disable_mcp: false,
+        tool_access: ToolAccess::Full,
+        thinking: None,
+        timeout_sec: 10,
+        max_turns: None,
+    };
+
+    let args = build_phase_args(None, &req);
+
+    assert!(args.contains(&"--no-context-files".to_string()));
+    assert!(args.contains(&"--no-prompt-templates".to_string()));
+    assert!(args.contains(&"--no-session".to_string()));
+    // --no-skills is not added when skills_dir is None and disable_default_skills is false.
+    assert!(!args.contains(&"--no-skills".to_string()));
+    assert!(!args.contains(&"--skill".to_string()));
+}
+
+#[test]
+fn build_phase_args_preserves_existing_flags() {
+    use flow::runners::pidev::build_phase_args;
+
+    let dir = tempdir().expect("tempdir");
+    let staged = dir.path().join("skills");
+    fs::create_dir(&staged).expect("create staged");
+
+    let req = PhaseRequest {
+        phase: PhaseKind::Step,
+        prompt: "test".into(),
+        repo_dir: dir.path().to_path_buf(),
+        skills_dir: Some(staged.clone()),
+        disable_default_skills: false,
+        disable_extensions: true,
+        disable_mcp: true,
+        tool_access: ToolAccess::ReadOnly,
+        thinking: Some("medium".into()),
+        timeout_sec: 10,
+        max_turns: None,
+    };
+
+    let args = build_phase_args(Some("gpt-4"), &req);
+
+    // Model flag.
+    let model_pos = args.iter().position(|a| a == "--model").expect("--model");
+    assert_eq!(args.get(model_pos + 1), Some(&"gpt-4".to_string()));
+
+    // Skills staging.
+    let skill_pos = args.iter().position(|a| a == "--skill").expect("--skill");
+    assert_eq!(args.get(skill_pos + 1), Some(&staged.display().to_string()));
+
+    // Extensions and MCP disabled.
+    assert!(args.contains(&"--no-extensions".to_string()));
+    assert!(args.contains(&"--no-mcp".to_string()));
+
+    // Tools allowlist.
+    let tools_pos = args.iter().position(|a| a == "--tools").expect("--tools");
+    assert_eq!(args.get(tools_pos + 1), Some(&"read".to_string()));
+
+    // Thinking level.
+    let thinking_pos = args
+        .iter()
+        .position(|a| a == "--thinking")
+        .expect("--thinking");
+    assert_eq!(args.get(thinking_pos + 1), Some(&"medium".to_string()));
+
+    // New isolation flags present.
+    assert!(args.contains(&"--no-context-files".to_string()));
+    assert!(args.contains(&"--no-prompt-templates".to_string()));
+    assert!(args.contains(&"--no-session".to_string()));
+}
