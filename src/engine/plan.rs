@@ -58,17 +58,36 @@ pub fn parse_plan(md: &str) -> PlanDocument {
             continue;
         }
         if is_task_start(line) {
-            let mut joined = line.trim_end().to_string();
-            while i + 1 < lines.len() && is_continuation_line(lines[i + 1]) {
-                i += 1;
-                joined.push(' ');
-                joined.push_str(lines[i].trim());
+            let first_line = line.trim_end();
+            let mut continuations = Vec::new();
+            let mut j = i + 1;
+            while j < lines.len() && !is_task_block_boundary(lines[j]) {
+                let trimmed = lines[j].trim();
+                if trimmed.is_empty() {
+                    // Skip blank lines only when more continuation lines follow.
+                    let mut k = j + 1;
+                    while k < lines.len() && lines[k].trim().is_empty() {
+                        k += 1;
+                    }
+                    if k < lines.len()
+                        && !is_task_block_boundary(lines[k])
+                        && is_task_continuation_line(lines[k])
+                    {
+                        j = k;
+                        continue;
+                    }
+                    break;
+                }
+                if !is_task_continuation_line(lines[j]) {
+                    break;
+                }
+                continuations.push(trimmed);
+                j += 1;
             }
-            if let Some(task) = parse_task_line(&joined) {
+            if append_task_from_block(&mut tasks, first_line, &continuations) {
                 in_goal = false;
-                tasks.push(task);
             }
-            i += 1;
+            i = j;
             continue;
         }
         if in_goal && !trimmed.is_empty() && goal.is_none() {
@@ -108,6 +127,63 @@ fn is_continuation_line(line: &str) -> bool {
             return false;
         }
     }
+    true
+}
+
+fn is_task_block_boundary(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('#') || is_task_start(line)
+}
+
+fn is_task_continuation_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.starts_with('|') {
+        return true;
+    }
+    let indented = line.starts_with(' ') || line.starts_with('\t');
+    if indented && (trimmed.starts_with("- ") || trimmed.starts_with("* ")) {
+        return true;
+    }
+    is_continuation_line(line)
+}
+
+fn append_task_from_block(
+    tasks: &mut Vec<PlanTask>,
+    first_line: &str,
+    continuations: &[&str],
+) -> bool {
+    let Some(mut task) = parse_task_line(first_line) else {
+        return false;
+    };
+    let mut folded = first_line.to_string();
+    let mut in_metadata = false;
+    for line in continuations {
+        let trimmed = line.trim();
+        let is_sub_bullet = trimmed.starts_with("- ") || trimmed.starts_with("* ");
+        if is_sub_bullet {
+            in_metadata = false;
+            continue;
+        }
+        if trimmed.starts_with('|')
+            || trimmed.starts_with("Files:")
+            || trimmed.starts_with("Verify:")
+            || trimmed.contains("| Files:")
+            || trimmed.contains("| Verify:")
+        {
+            in_metadata = true;
+        } else if !in_metadata {
+            continue;
+        }
+        folded.push(' ');
+        folded.push_str(trimmed);
+    }
+    if folded != first_line {
+        if let Some(meta) = parse_task_line(&folded) {
+            task.files = meta.files;
+            task.verify = meta.verify;
+        }
+    }
+    tasks.push(task);
     true
 }
 
@@ -579,6 +655,76 @@ Implement modular runner
             t1.verify.as_deref(),
             Some("npx vitest run tests/timezone-widget.test.ts && npm run type-check")
         );
+    }
+
+    #[test]
+    fn parses_multiline_task_with_indented_sub_bullets_and_trailing_metadata() {
+        let md = r#"
+## Active Task
+- [ ] **T1**: Extend parser
+  - Fold indented sub-bullets into the task block
+  - Stop before the next task bullet or heading
+  | Files: `src/engine/plan.rs` | Verify: `cargo test engine::plan`
+- [ ] **T2**: Update runner | Files: `src/engine/mod.rs` | Verify: `cargo test engine`
+
+## Next Section
+- Unchecked prose that must not become a task
+"#;
+        let doc = parse_plan(md);
+        assert_eq!(doc.tasks.len(), 2);
+        let t1 = &doc.tasks[0];
+        assert!(!t1.done);
+        assert_eq!(t1.id.as_deref(), Some("T1"));
+        assert_eq!(t1.files, vec!["src/engine/plan.rs"]);
+        assert_eq!(t1.verify.as_deref(), Some("cargo test engine::plan"));
+        let t2 = &doc.tasks[1];
+        assert!(!t2.done);
+        assert_eq!(t2.id.as_deref(), Some("T2"));
+        assert_eq!(t2.files, vec!["src/engine/mod.rs"]);
+        assert_eq!(t2.verify.as_deref(), Some("cargo test engine"));
+    }
+
+    #[test]
+    fn single_line_and_multiline_tasks_extract_identical_metadata() {
+        let single = "- [ ] **T1**: Add tests | Files: `src/engine/plan.rs` | Verify: `cargo test engine::plan`\n";
+        let multiline = "\
+- [ ] **T1**: Add tests
+  - Cover indented sub-bullets
+  | Files: `src/engine/plan.rs` | Verify: `cargo test engine::plan`
+";
+        let doc_single = parse_plan(single);
+        let doc_multiline = parse_plan(multiline);
+        assert_eq!(doc_single.tasks.len(), 1);
+        assert_eq!(doc_multiline.tasks.len(), 1);
+        let s = &doc_single.tasks[0];
+        let m = &doc_multiline.tasks[0];
+        assert_eq!(s.done, m.done);
+        assert_eq!(s.id, m.id);
+        assert_eq!(s.files, m.files);
+        assert_eq!(s.verify, m.verify);
+        assert!(validate_plan(&doc_single, 3).is_empty());
+        assert!(validate_plan(&doc_multiline, 3).is_empty());
+    }
+
+    #[test]
+    fn validate_plan_has_no_missing_verify_warnings_for_multiline_and_single_line_forms() {
+        let md = "\
+- [ ] **T1**: Multi-line task
+  - First sub-bullet
+  - Second sub-bullet
+  | Files: `src/engine/plan.rs` | Verify: `cargo test engine::plan`
+- [ ] **T2**: Single-line task | Files: `src/engine/mod.rs` | Verify: `cargo test engine`
+";
+        let doc = parse_plan(md);
+        assert_eq!(doc.tasks.len(), 2);
+        let warnings = validate_plan(&doc, 3);
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.contains("missing executable Verify")),
+            "unexpected missing Verify warning: {warnings:?}"
+        );
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
     }
 
     #[test]

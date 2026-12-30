@@ -767,6 +767,7 @@ async fn run_loop_and_handoff(
         let query = next.map(|t| t.title.as_str()).unwrap_or("");
         let (staged_dir, disable_defaults) = stage_skills_for_query(ctx_opts, query, skill_index)?;
         let skills_path = staged_dir.as_ref().map(|d| d.path().to_path_buf());
+        let pre_step_snapshot = status_snapshot(&opts.repo_dir, is_repo)?;
         let llm_started = Instant::now();
         let stats = invoke_phase(
             step_runner,
@@ -898,29 +899,20 @@ async fn run_loop_and_handoff(
                     // Tick against the current on-disk PLAN.md, not a possibly
                     // stale cached raw string (agent or --resume may have updated it),
                     // so the remaining task count always decreases on Verify pass.
-                    let fresh_plan_raw = std::fs::read_to_string(plan_path)
-                        .unwrap_or_else(|_| cached_plan.0.clone());
-                    if let Ok((new_raw, new_doc)) =
-                        plan_io::tick_task_in_doc(plan_path, &fresh_plan_raw, next)
-                    {
-                        after = new_doc.count_remaining();
-                        let next_label = new_doc
-                            .next_task()
-                            .and_then(|t| t.id.as_deref().map(str::to_string))
-                            .unwrap_or_else(|| "done".to_string());
-                        cached_plan = (new_raw, new_doc);
-                        plan_io::append_progress_entry_with_next(
-                            &opts.repo_dir,
-                            next,
-                            verify_cmd,
-                            &next_label,
-                        );
-                        let status_msg = if already_verified {
-                            format!("✓ Verify already passed in step; marked task done in PLAN.md & PROGRESS.md ({verify_cmd})")
-                        } else {
-                            format!("✓ Auto-verify passed; marked task done in PLAN.md & PROGRESS.md ({verify_cmd})")
-                        };
-                        println!("{}", color::ok(&status_msg));
+                    let status_msg = if already_verified {
+                        format!("✓ Verify already passed in step; marked task done in PLAN.md & PROGRESS.md ({verify_cmd})")
+                    } else {
+                        format!("✓ Auto-verify passed; marked task done in PLAN.md & PROGRESS.md ({verify_cmd})")
+                    };
+                    if mark_verified_task_done(
+                        &opts.repo_dir,
+                        plan_path,
+                        &mut cached_plan,
+                        next,
+                        verify_cmd,
+                        &status_msg,
+                    ) {
+                        after = cached_plan.1.count_remaining();
                     }
                 } else {
                     let task_label = next
@@ -1050,19 +1042,54 @@ async fn run_loop_and_handoff(
             continue;
         }
         if after >= before && stats.abort_reason.is_none() {
-            eprintln!(
-                "{}",
-                color::warn(&format!(
-                    "Warning: task count did not decrease (before={before}, after={after}). Triggering handoff."
-                ))
-            );
-            handoff_reason = Some(format!(
-                "task count did not decrease (before={before}, after={after})"
-            ));
-            stalled = true;
-            add_timings(&mut loop_timings, &step_timings);
-            finish_phase_row(ctx_opts, step_phase_id, &stats, &step_timings, "failed", 1);
-            break;
+            let post_step_snapshot = status_snapshot(&opts.repo_dir, is_repo)?;
+            if let Some(verify_cmd) =
+                stalled_step_verify_cmd(next, &pre_step_snapshot, &post_step_snapshot)
+            {
+                let verify_started = Instant::now();
+                let (verified, _) =
+                    run_step_verify(&opts.repo_dir, verify_cmd, Some(&ctx_opts.hooks.pre_exec))
+                        .await;
+                step_timings.verify_ms += verify_started.elapsed().as_millis() as u64;
+                if verified
+                    && mark_verified_task_done(
+                        &opts.repo_dir,
+                        plan_path,
+                        &mut cached_plan,
+                        next,
+                        verify_cmd,
+                        &format!(
+                            "✓ Step {i} made code changes and deterministic Verify passed; marked task done in PLAN.md & PROGRESS.md ({verify_cmd})"
+                        ),
+                    )
+                {
+                    after = cached_plan.1.count_remaining();
+                    verify_passed_cmd = Some(verify_cmd.to_string());
+                    last_verify_outcome = Some(format!("passed: `{verify_cmd}`"));
+                } else {
+                    eprintln!(
+                        "{}",
+                        color::warn(&format!(
+                            "Step {i} deterministic Verify failed for '{verify_cmd}'; failing closed."
+                        ))
+                    );
+                }
+            }
+            if after >= before {
+                eprintln!(
+                    "{}",
+                    color::warn(&format!(
+                        "Warning: task count did not decrease (before={before}, after={after}). Triggering handoff."
+                    ))
+                );
+                handoff_reason = Some(format!(
+                    "task count did not decrease (before={before}, after={after})"
+                ));
+                stalled = true;
+                add_timings(&mut loop_timings, &step_timings);
+                finish_phase_row(ctx_opts, step_phase_id, &stats, &step_timings, "failed", 1);
+                break;
+            }
         }
 
         if ctx_opts.project_config.git.auto_commit_step && is_repo {
@@ -1762,6 +1789,59 @@ pub async fn run_step_verify(
     (false, combined.trim().to_string())
 }
 
+/// Return the target task's Verify command only when a stalled step has both
+/// an executable Verify command and code changes relative to the pre-step
+/// git status snapshot. Otherwise the step must fail closed.
+fn stalled_step_verify_cmd<'a>(
+    task: Option<&'a PlanTask>,
+    pre_step: &GitStatusSnapshot,
+    post_step: &GitStatusSnapshot,
+) -> Option<&'a str> {
+    let cmd = task.and_then(|t| t.verify.as_deref())?;
+    if cmd.trim().is_empty() {
+        return None;
+    }
+    let prior_paths: Vec<&str> = pre_step
+        .paths
+        .iter()
+        .map(|entry| status_snapshot_path(entry))
+        .collect();
+    let has_new_code_changes = post_step.paths.iter().any(|entry| {
+        let path = status_snapshot_path(entry);
+        path != "PLAN.md" && path != "PROGRESS.md" && !prior_paths.contains(&path)
+    });
+    has_new_code_changes.then_some(cmd)
+}
+
+fn status_snapshot_path(entry: &str) -> &str {
+    entry.get(3..).unwrap_or(entry).trim()
+}
+
+/// Tick the target task in the on-disk PLAN.md and record its Verify entry in
+/// PROGRESS.md after a passing deterministic Verify run.
+fn mark_verified_task_done(
+    repo_dir: &Path,
+    plan_path: &Path,
+    cached_plan: &mut (String, PlanDocument),
+    next: Option<&PlanTask>,
+    verify_cmd: &str,
+    status_msg: &str,
+) -> bool {
+    let fresh_plan_raw =
+        std::fs::read_to_string(plan_path).unwrap_or_else(|_| cached_plan.0.clone());
+    let Ok((new_raw, new_doc)) = plan_io::tick_task_in_doc(plan_path, &fresh_plan_raw, next) else {
+        return false;
+    };
+    let next_label = new_doc
+        .next_task()
+        .and_then(|t| t.id.as_deref().map(str::to_string))
+        .unwrap_or_else(|| "done".to_string());
+    *cached_plan = (new_raw, new_doc);
+    plan_io::append_progress_entry_with_next(repo_dir, next, verify_cmd, &next_label);
+    println!("{}", color::ok(status_msg));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1956,5 +2036,46 @@ mod tests {
             Some(WorkflowOutcome::PlanOnly { remaining: 1 })
         ));
         assert_eq!(runner.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn stalled_step_verify_cmd_requires_verify_and_new_code_changes() {
+        let parse_task = |md: &str| parse_plan(md).tasks.remove(0);
+        let task = parse_task(
+            "- [ ] **T1**: Add feature | Files: src/a.rs | Verify: `cargo test engine`\n",
+        );
+        let no_verify = parse_task("- [ ] **T1**: Add feature | Files: src/a.rs\n");
+        let pre = GitStatusSnapshot::clean();
+        let post = GitStatusSnapshot {
+            has_code_changes: true,
+            paths: vec![" M src/a.rs".into(), " M PLAN.md".into()],
+        };
+
+        assert_eq!(
+            stalled_step_verify_cmd(Some(&task), &pre, &post),
+            Some("cargo test engine")
+        );
+        assert_eq!(stalled_step_verify_cmd(Some(&no_verify), &pre, &post), None);
+        assert_eq!(stalled_step_verify_cmd(None, &pre, &post), None);
+
+        // No code changes relative to the pre-step snapshot (even with dirty code).
+        assert_eq!(stalled_step_verify_cmd(Some(&task), &post, &post), None);
+
+        // PLAN.md/PROGRESS.md-only edits are not code changes.
+        let plan_only = GitStatusSnapshot {
+            has_code_changes: false,
+            paths: vec![" M PLAN.md".into(), " M PROGRESS.md".into()],
+        };
+        assert_eq!(stalled_step_verify_cmd(Some(&task), &pre, &plan_only), None);
+
+        // Pre-existing code changes do not count as step code changes.
+        let same_path_new_status = GitStatusSnapshot {
+            has_code_changes: true,
+            paths: vec!["M  src/a.rs".into()],
+        };
+        assert_eq!(
+            stalled_step_verify_cmd(Some(&task), &post, &same_path_new_status),
+            None
+        );
     }
 }
