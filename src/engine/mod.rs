@@ -1657,6 +1657,18 @@ async fn invoke_phase(
                     }
                     break;
                 }
+                if let Some(reason) = state.check_repeat_failing_verify() {
+                    state.abort_reason = Some(reason.clone());
+                    let _ = ui_tx
+                        .send(RunEvent::Info(format!(
+                            "guardrail triggered: {reason}; stopping runner early"
+                        )))
+                        .await;
+                    if let Some(sender) = abort_tx.take() {
+                        let _ = sender.send(reason);
+                    }
+                    break;
+                }
             }
         }
         state
