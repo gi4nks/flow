@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.7.0] - 2026-12-30
+
+### Added
+- Add deterministic prompt-prefix byte-invariance test (`src/context/layer.rs`).
+- Trigger early one-shot no-progress guardrail after 8 consecutive turns without edits (`EARLY_NO_PROGRESS_TURNS = 8`, when `edit_calls <= 1`).
+- Show uncached suffix (`new <tokens>`) alongside `cache` in per-turn console usage lines (`src/ui/mod.rs`).
+- Archive spec `docs/specs/2026-12-30-03-prefix-invariant-early-no-progress-guardrail-and-cache-suffix-metrics.md`.
+
 All notable changes to `pi-flow` are documented in this file using [Semantic Versioning](https://semver.org/).
 
 ## [2.6.0] - 2026-12-30
