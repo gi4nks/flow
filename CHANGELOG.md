@@ -2,6 +2,10 @@
 
 All notable changes to `pi-flow` are documented in this file using [Semantic Versioning](https://semver.org/).
 
+## [2.5.5] - 2026-12-30
+
+- Release v2.5.5
+
 ## [2.5.4] - 2026-12-29
 
 - Exit `PLAN` (`ToolAccess::PlanOnly`) immediately once `PLAN.md` is written cleanly via `write_file`/`edit_file`, eliminating the redundant closing LLM turn and post-write compaction re-prefill.
