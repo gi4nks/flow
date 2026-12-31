@@ -1,6 +1,6 @@
 project = "flow"
-workflow = "hybrid"
-profile = "local-fast"
+profile = "auto"
+min_tier = "balanced"
 pinned_skills = []
 # Higher step cap for opencode (~3-5s/turn); core default 25 targets local models.
 # Must stay before any [table] so it belongs to the root ProjectConfig.

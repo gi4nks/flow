@@ -5,6 +5,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub mod routing;
+
+pub use routing::{
+    classify_goal_tier, refine_step_thinking_for_task, RoutingConfig, RoutingDecision, RoutingTier,
+};
+
 use crate::error::FlowError;
 use crate::runners::PhaseKind;
 
@@ -16,6 +22,7 @@ pub struct Config {
     pub profiles: HashMap<String, ProfileConfig>,
     pub workflows: HashMap<String, WorkflowConfig>,
     pub hooks: HooksConfig,
+    pub routing: RoutingConfig,
 }
 
 impl Default for Config {
@@ -82,6 +89,7 @@ impl Default for Config {
             profiles,
             workflows,
             hooks: HooksConfig::default(),
+            routing: RoutingConfig::default(),
         }
     }
 }
@@ -216,6 +224,10 @@ pub struct ProfileConfig {
     /// explicitly configured.
     pub context_window: Option<usize>,
     pub model: Option<String>,
+    /// Optional thinking/reasoning override for the `PLAN` phase (ADR 025).
+    /// When unset, `PLAN` inherits the provider's `reasoning_effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_thinking: Option<String>,
     pub step_thinking: String,
     /// Step session continuity mode: `"auto"` (default), `"fresh"`, or `"warm"` (ADR 024).
     #[serde(default)]
@@ -263,6 +275,7 @@ impl Default for ProfileConfig {
             max_chars_per_file: None,
             context_window: None,
             model: None,
+            plan_thinking: None,
             step_thinking: "minimal".to_string(),
             step_session: StepSessionMode::Auto,
             allow_skip_permissions: false,
@@ -332,6 +345,9 @@ pub struct ProjectConfig {
     pub project: Option<String>,
     pub workflow: Option<String>,
     pub profile: Option<String>,
+    /// Optional minimum complexity tier floor when `profile = "auto"` (ADR 025).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tier: Option<RoutingTier>,
     pub pinned_skills: Vec<String>,
     /// Optional per-step turn cap (default: 25 when omitted).
     pub max_turns_per_step: Option<usize>,
@@ -544,11 +560,29 @@ pub fn load_resolved_config(
             None => None,
         };
 
-    let active_profile_name = active_workflow
+    let raw_profile = active_workflow
         .as_ref()
         .map(|wf| wf.step.clone())
         .or_else(|| project.profile.clone())
         .unwrap_or_else(|| "local-fast".to_string());
+
+    let (active_workflow_name, active_workflow, active_profile_name) =
+        if active_workflow.is_none() && raw_profile.eq_ignore_ascii_case("auto") {
+            let initial_tier = project.min_tier.unwrap_or(global.routing.default);
+            let target = global
+                .routing
+                .target_for_tier(initial_tier)
+                .unwrap_or("local-fast")
+                .to_string();
+            if let Some(wf) = global.workflows.get(&target).cloned() {
+                let step_name = wf.step.clone();
+                (Some(target), Some(wf), step_name)
+            } else {
+                (None, None, target)
+            }
+        } else {
+            (active_workflow_name, active_workflow, raw_profile)
+        };
 
     let active_profile = global
         .profiles
@@ -582,11 +616,32 @@ pub fn load_resolved_config(
 /// Apply a CLI `--profile` override: the explicit profile wins over any workflow,
 /// so the active workflow is cleared and `project.workflow`/`project.profile` are
 /// updated to keep the engine banner consistent with the real resolved profile.
+///
+/// Passing `--profile auto` activates declarative `[routing]` resolution (ADR 025)
+/// rather than looking up a literal `"auto"` profile.
 pub fn apply_profile_override(
     resolved: &mut ResolvedConfig,
     profile: Option<String>,
 ) -> Result<(), FlowError> {
     if let Some(prof_name) = profile {
+        if prof_name.eq_ignore_ascii_case("auto") {
+            resolved.active_workflow_name = None;
+            resolved.active_workflow = None;
+            resolved.project.workflow = None;
+            resolved.project.profile = Some("auto".to_string());
+            let initial_tier = resolved
+                .project
+                .min_tier
+                .unwrap_or(resolved.global.routing.default);
+            let target = resolved
+                .global
+                .routing
+                .target_for_tier(initial_tier)
+                .unwrap_or("local-fast")
+                .to_string();
+            apply_routing_target(resolved, &target)?;
+            return Ok(());
+        }
         let prof = resolved
             .global
             .profiles
@@ -601,6 +656,109 @@ pub fn apply_profile_override(
         resolved.project.profile = Some(prof_name);
     }
     Ok(())
+}
+
+/// Applies a routing target name (either a profile or a workflow in `global`)
+/// without erasing `project.profile = Some("auto")`.
+fn apply_routing_target(resolved: &mut ResolvedConfig, target: &str) -> Result<(), FlowError> {
+    if let Some(prof) = resolved.global.profiles.get(target).cloned() {
+        resolved.active_workflow_name = None;
+        resolved.active_workflow = None;
+        resolved.active_profile_name = target.to_string();
+        resolved.active_profile = prof;
+        return Ok(());
+    }
+    if let Some(wf) = resolved.global.workflows.get(target).cloned() {
+        let step_prof = resolved
+            .global
+            .profiles
+            .get(&wf.step)
+            .cloned()
+            .ok_or_else(|| {
+                FlowError::Config(format!(
+                    "unknown step profile '{}' in workflow '{target}'",
+                    wf.step
+                ))
+            })?;
+        resolved.active_workflow_name = Some(target.to_string());
+        resolved.active_workflow = Some(wf);
+        resolved.active_profile_name = step_prof
+            .runner
+            .as_deref()
+            .map(|_| resolved.active_workflow.as_ref().unwrap().step.clone())
+            .unwrap_or_else(|| resolved.active_workflow.as_ref().unwrap().step.clone());
+        resolved.active_profile = step_prof;
+        return Ok(());
+    }
+    Err(FlowError::Config(format!(
+        "routing target '{target}' is neither a known profile nor a known workflow"
+    )))
+}
+
+/// Resolves declarative `[routing]` (ADR 025) for a run.
+///
+/// Precedence:
+/// 1. Explicit `--workflow` or concrete `--profile <name>` (not `"auto"`) -> no auto routing.
+/// 2. Explicit `--tier <fast|balanced|deep>` -> maps via `[routing]` directly.
+/// 3. `--profile auto` or `.flow.toml` `profile = "auto"` -> classifies `goal`
+///    deterministically (respecting `min_tier`) and maps via `[routing]`.
+///
+/// Returns `Some(RoutingDecision)` when routing selected a target.
+pub fn resolve_routing_for_run(
+    resolved: &mut ResolvedConfig,
+    tier_override: Option<RoutingTier>,
+    goal: Option<&str>,
+    explicit_profile: Option<&str>,
+    explicit_workflow: Option<&str>,
+) -> Result<Option<RoutingDecision>, FlowError> {
+    let explicit_concrete_profile =
+        explicit_profile.is_some_and(|p| !p.eq_ignore_ascii_case("auto"));
+    if explicit_workflow.is_some() || explicit_concrete_profile {
+        return Ok(None);
+    }
+
+    let is_auto = explicit_profile.is_some_and(|p| p.eq_ignore_ascii_case("auto"))
+        || resolved
+            .project
+            .profile
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("auto"));
+
+    if tier_override.is_none() && !is_auto {
+        return Ok(None);
+    }
+
+    let (tier, reason) = match tier_override {
+        Some(t) => (t, "explicit --tier override".to_string()),
+        None => match goal.map(str::trim).filter(|g| !g.is_empty()) {
+            Some(g) => classify_goal_tier(g, resolved.project.min_tier),
+            None => {
+                let floor = resolved
+                    .project
+                    .min_tier
+                    .unwrap_or(resolved.global.routing.default);
+                (floor, "default tier (no goal text)".to_string())
+            }
+        },
+    };
+
+    let target = resolved
+        .global
+        .routing
+        .target_for_tier(tier)
+        .ok_or_else(|| {
+            FlowError::Config(format!(
+                "tier '{tier}' requested but [routing] has no configured profiles in config.toml"
+            ))
+        })?
+        .to_string();
+
+    apply_routing_target(resolved, &target)?;
+    Ok(Some(RoutingDecision {
+        tier,
+        target,
+        reason,
+    }))
 }
 
 /// Apply a CLI `--workflow` override: the explicit workflow wins over the
@@ -895,6 +1053,7 @@ pub fn init_project_config(repo_dir: &Path, force: bool) -> Result<PathBuf, Flow
         project: Some(project_name),
         workflow: Some("local".to_string()),
         profile: Some("local-fast".to_string()),
+        min_tier: None,
         pinned_skills: Vec::new(),
         max_turns_per_step: None,
         plan_gate_mode: None,

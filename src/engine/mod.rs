@@ -73,7 +73,11 @@ pub struct ContextOptions {
     pub hooks: HooksConfig,
     pub project_config: ProjectConfig,
     pub project_name: String,
+    /// Optional thinking/reasoning override for the `PLAN` phase (ADR 025).
+    pub plan_thinking: Option<String>,
     pub step_thinking: String,
+    /// Enables Post-PLAN per-task thinking refinement when `profile = "auto"` (ADR 025).
+    pub auto_step_refinement: bool,
     pub bump: Option<BumpRequest>,
     pub usage_totals: Option<std::sync::Arc<std::sync::Mutex<crate::runners::usage::TokenUsage>>>,
     pub time_budget_sec: Option<u64>,
@@ -105,7 +109,9 @@ impl Default for ContextOptions {
             hooks: HooksConfig::default(),
             project_config: ProjectConfig::default(),
             project_name: "project".to_string(),
+            plan_thinking: None,
             step_thinking: "minimal".to_string(),
+            auto_step_refinement: false,
             bump: None,
             usage_totals: None,
             time_budget_sec: None,
@@ -347,6 +353,7 @@ async fn run_plan_phase(
     let skills_path = staged_dir.as_ref().map(|d| d.path().to_path_buf());
     let started_clean = !has_dirty_code_changes_async(&opts.repo_dir).await?;
     let llm_started = Instant::now();
+    let plan_thinking = ctx_opts.plan_thinking.as_deref().unwrap_or("");
     let stats = invoke_phase(
         plan_runner,
         PhaseKind::Plan,
@@ -354,7 +361,7 @@ async fn run_plan_phase(
         opts,
         skills_path.clone(),
         disable_defaults,
-        &ctx_opts.step_thinking,
+        plan_thinking,
         Some(max_turns),
     )
     .await?;
@@ -399,7 +406,7 @@ async fn run_plan_phase(
             opts,
             skills_path.clone(),
             disable_defaults,
-            &ctx_opts.step_thinking,
+            plan_thinking,
             Some(max_turns),
         )
         .await?;
@@ -476,7 +483,7 @@ async fn run_plan_phase(
             opts,
             skills_path.clone(),
             disable_defaults,
-            &ctx_opts.step_thinking,
+            plan_thinking,
             Some(max_turns),
         )
         .await?;
@@ -769,6 +776,31 @@ async fn run_loop_and_handoff(
         let skills_path = staged_dir.as_ref().map(|d| d.path().to_path_buf());
         let pre_step_snapshot = status_snapshot(&opts.repo_dir, is_repo)?;
         let llm_started = Instant::now();
+        let effective_step_thinking = if ctx_opts.auto_step_refinement {
+            if let Some(task) = next {
+                let refined = crate::config::refine_step_thinking_for_task(
+                    &ctx_opts.step_thinking,
+                    task,
+                    ctx_opts.project_config.min_tier,
+                );
+                if refined != ctx_opts.step_thinking {
+                    println!(
+                        "{}",
+                        color::dim(&format!(
+                            "routing(step): thinking '{}' -> '{}' ({} files)",
+                            ctx_opts.step_thinking,
+                            refined,
+                            task.files.len()
+                        ))
+                    );
+                }
+                refined
+            } else {
+                ctx_opts.step_thinking.clone()
+            }
+        } else {
+            ctx_opts.step_thinking.clone()
+        };
         let stats = invoke_phase(
             step_runner,
             PhaseKind::Step,
@@ -776,7 +808,7 @@ async fn run_loop_and_handoff(
             opts,
             skills_path,
             disable_defaults,
-            &ctx_opts.step_thinking,
+            &effective_step_thinking,
             Some(max_turns),
         )
         .await?;
@@ -1682,7 +1714,14 @@ async fn invoke_phase(
             };
             (t, true, true, ToolAccess::Full)
         }
-        PhaseKind::Plan => (None, true, true, ToolAccess::PlanOnly),
+        PhaseKind::Plan => {
+            let t = if step_thinking.trim().is_empty() {
+                None
+            } else {
+                Some(step_thinking.to_string())
+            };
+            (t, true, true, ToolAccess::PlanOnly)
+        }
         PhaseKind::Handoff => (Some("off".to_string()), true, true, ToolAccess::Full),
         PhaseKind::Triage | PhaseKind::Complete => (None, false, false, ToolAccess::Full),
     };

@@ -239,6 +239,14 @@ pub fn context_options_from(cfg: &ResolvedConfig) -> ContextOptions {
     project_config.context = project_config
         .context
         .with_profile_cap(cfg.active_profile.max_context_tokens);
+    let plan_thinking = crate::config::profile_for_phase(cfg, PhaseKind::Plan)
+        .plan_thinking
+        .clone();
+    let auto_step_refinement = cfg
+        .project
+        .profile
+        .as_deref()
+        .is_some_and(|p| p.eq_ignore_ascii_case("auto"));
     ContextOptions {
         max_prompt_tokens,
         max_files_per_step,
@@ -249,7 +257,9 @@ pub fn context_options_from(cfg: &ResolvedConfig) -> ContextOptions {
         hooks: cfg.global.hooks.clone(),
         project_config,
         project_name: cfg.project_name.clone(),
+        plan_thinking,
         step_thinking: cfg.active_profile.step_thinking.clone(),
+        auto_step_refinement,
         bump: None,
         usage_totals: None,
         time_budget_sec: None,

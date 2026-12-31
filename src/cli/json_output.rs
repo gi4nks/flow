@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::config::{ProfileConfig, ProviderConfig, ResolvedConfig, WorkflowConfig};
+use crate::config::{ProfileConfig, ProviderConfig, ResolvedConfig, RoutingConfig, WorkflowConfig};
 use crate::error::FlowError;
 use crate::store::{PhaseRecord, PhaseTimings, QueueJob, RunRecord};
 
@@ -134,6 +134,7 @@ pub struct ConfigJsonOutput {
     pub providers: BTreeMap<String, ProviderConfig>,
     pub profiles: BTreeMap<String, ProfileConfig>,
     pub workflows: BTreeMap<String, WorkflowConfig>,
+    pub routing: RoutingConfig,
     pub active_workflow_name: Option<String>,
     pub active_profile_name: String,
     pub project_name: String,
@@ -164,6 +165,7 @@ impl From<&ResolvedConfig> for ConfigJsonOutput {
             providers,
             profiles,
             workflows,
+            routing: resolved.global.routing.clone(),
             active_workflow_name: resolved.active_workflow_name.clone(),
             active_profile_name: resolved.active_profile_name.clone(),
             project_name: resolved.project_name.clone(),

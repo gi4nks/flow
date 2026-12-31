@@ -1,5 +1,7 @@
 use std::env;
 
+use std::str::FromStr;
+
 use clap::Parser;
 
 use flow::cli;
@@ -7,8 +9,8 @@ use flow::cli::args::{Cli, Commands, QueueAction};
 use flow::cli::loop_cmd::LoopArgs;
 use flow::config::{
     apply_phase_profile_overrides, apply_profile_override, apply_workflow_override,
-    default_global_config_path, init_project_config, load_resolved_config, setup_global_config,
-    timeout_sec_for_phase, upgrade_global_config,
+    default_global_config_path, init_project_config, load_resolved_config, resolve_routing_for_run,
+    setup_global_config, timeout_sec_for_phase, upgrade_global_config, RoutingTier,
 };
 use flow::doctor::run_doctor;
 use flow::engine::plan::archive_plan_to_spec;
@@ -248,8 +250,33 @@ async fn dispatch(parsed: Cli) -> Result<(), FlowError> {
                 return Ok(());
             }
             let mut resolved = load_resolved_config(global_path.as_deref(), &cwd)?;
+            let tier_override = parsed
+                .tier
+                .as_deref()
+                .map(RoutingTier::from_str)
+                .transpose()?;
+            let goal_preview = if parsed.args.is_empty() {
+                None
+            } else {
+                Some(parsed.args.join(" "))
+            };
             apply_workflow_override(&mut resolved, parsed.workflow.clone())?;
             apply_profile_override(&mut resolved, parsed.profile.clone())?;
+            if let Some(decision) = resolve_routing_for_run(
+                &mut resolved,
+                tier_override,
+                goal_preview.as_deref(),
+                parsed.profile.as_deref(),
+                parsed.workflow.as_deref(),
+            )? {
+                println!(
+                    "{}",
+                    color::dim(&format!(
+                        "routing: {} -> {} ({})",
+                        decision.tier, decision.target, decision.reason
+                    ))
+                );
+            }
             apply_phase_profile_overrides(
                 &mut resolved,
                 parsed.plan_profile.clone(),

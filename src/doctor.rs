@@ -138,6 +138,43 @@ pub async fn collect_checks(cfg: &ResolvedConfig) -> Vec<CheckItem> {
         fix: None,
     }];
 
+    if cfg.global.routing.is_configured() {
+        let missing: Vec<String> = cfg
+            .global
+            .routing
+            .referenced_targets()
+            .into_iter()
+            .filter(|(_, target)| {
+                !cfg.global.profiles.contains_key(*target)
+                    && !cfg.global.workflows.contains_key(*target)
+            })
+            .map(|(tier, target)| format!("{tier}='{target}'"))
+            .collect();
+        if missing.is_empty() {
+            let summary = cfg
+                .global
+                .routing
+                .referenced_targets()
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            items.push(CheckItem {
+                name: "routing".into(),
+                ok: true,
+                detail: format!("{summary} (default={})", cfg.global.routing.default),
+                fix: None,
+            });
+        } else {
+            items.push(CheckItem {
+                name: "routing".into(),
+                ok: false,
+                detail: format!("unknown routing target(s): {}", missing.join(", ")),
+                fix: Some("Fix [routing] entries in ~/.config/flow/config.toml to reference valid profiles or workflows".into()),
+            });
+        }
+    }
+
     // Always verify git is installed and usable.
     let (git_ok, git_det) = check_binary("git").await;
     items.push(CheckItem {

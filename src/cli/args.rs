@@ -62,9 +62,13 @@ pub struct Cli {
     #[arg(short = 'w', long = "workflow", value_name = "NAME")]
     pub workflow: Option<String>,
 
-    /// Override profile name from config (e.g. local-fast, agy)
+    /// Override profile name from config (e.g. local-fast, agy, auto)
     #[arg(long = "profile", value_name = "NAME")]
     pub profile: Option<String>,
+
+    /// Select complexity tier via [routing] in config.toml ('fast', 'balanced', 'deep')
+    #[arg(long = "tier", value_name = "TIER")]
+    pub tier: Option<String>,
 
     /// Override only the PLAN phase profile (e.g. local-fast)
     #[arg(long = "plan-profile", value_name = "NAME")]
