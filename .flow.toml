@@ -34,9 +34,9 @@ steps = [
 [context]
 file = "CONTEXT.md"
 adr_dir = "docs/adr"
-max_lines = 100
-max_tokens = 2000
-max_rule_tokens = 400
+max_lines = 150
+max_tokens = 3500
+max_rule_tokens = 600
 
 [context.rules]
 "src/**" = "Keep code minimal, run cargo fmt and clippy clean (-D warnings). All documentation and ADRs in English."

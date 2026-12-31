@@ -157,9 +157,9 @@ fn context_config_rejects_unknown_fields_and_defaults_when_omitted() {
     assert_eq!(resolved.project.context, defaults);
     assert_eq!(resolved.project.context.file, "CONTEXT.md");
     assert_eq!(resolved.project.context.adr_dir, "docs/adr");
-    assert_eq!(resolved.project.context.max_lines, 100);
-    assert_eq!(resolved.project.context.max_tokens, 2000);
-    assert_eq!(resolved.project.context.max_rule_tokens, 400);
+    assert_eq!(resolved.project.context.max_lines, 150);
+    assert_eq!(resolved.project.context.max_tokens, 3500);
+    assert_eq!(resolved.project.context.max_rule_tokens, 600);
     assert!(resolved.project.context.rules.is_empty());
     assert_eq!(resolved.project.context.adr_template, None);
 }

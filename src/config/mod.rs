@@ -227,6 +227,11 @@ pub struct ProfileConfig {
     /// Optional per-step tool-turn cap for this profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_turns_per_step: Option<usize>,
+    /// Optional per-profile cap (in tokens) overriding `[context].max_tokens`
+    /// when injecting `CONTEXT.md` into phase prompts (e.g. wider on M1 Max,
+    /// tighter on M4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_context_tokens: Option<usize>,
 }
 
 /// Default `max_files_per_step`; a profile left at this value adopts the derived budget.
@@ -262,6 +267,7 @@ impl Default for ProfileConfig {
             step_session: StepSessionMode::Auto,
             allow_skip_permissions: false,
             max_turns_per_step: None,
+            max_context_tokens: None,
         }
     }
 }
@@ -350,15 +356,27 @@ pub struct ContextConfig {
     pub rules: BTreeMap<String, String>,
 }
 
+impl ContextConfig {
+    /// Returns a copy with `max_tokens` overridden when the active profile
+    /// specifies `max_context_tokens`.
+    pub fn with_profile_cap(&self, max_context_tokens: Option<usize>) -> Self {
+        let mut cfg = self.clone();
+        if let Some(cap) = max_context_tokens {
+            cfg.max_tokens = cap;
+        }
+        cfg
+    }
+}
+
 impl Default for ContextConfig {
     fn default() -> Self {
         Self {
             file: "CONTEXT.md".to_string(),
             adr_dir: "docs/adr".to_string(),
             adr_template: None,
-            max_lines: 100,
-            max_tokens: 2000,
-            max_rule_tokens: 400,
+            max_lines: 150,
+            max_tokens: 3500,
+            max_rule_tokens: 600,
             rules: BTreeMap::new(),
         }
     }
@@ -1175,4 +1193,27 @@ fn migrate_legacy_phase_runner_keys(
     let rewritten = toml::to_string(&value)
         .map_err(|e| FlowError::Config(format!("failed to rewrite migrated config: {e}")))?;
     Ok((rewritten, notes))
+}
+
+#[cfg(test)]
+mod context_budget_tests {
+    use super::*;
+
+    #[test]
+    fn context_config_defaults_are_raised() {
+        let cfg = ContextConfig::default();
+        assert_eq!(cfg.max_lines, 150);
+        assert_eq!(cfg.max_tokens, 3500);
+        assert_eq!(cfg.max_rule_tokens, 600);
+    }
+
+    #[test]
+    fn profile_max_context_tokens_deserializes_optionally() {
+        let without: ProfileConfig = toml::from_str("step_thinking = \"low\"\n").unwrap();
+        assert_eq!(without.max_context_tokens, None);
+
+        let with: ProfileConfig =
+            toml::from_str("step_thinking = \"low\"\nmax_context_tokens = 4000\n").unwrap();
+        assert_eq!(with.max_context_tokens, Some(4000));
+    }
 }

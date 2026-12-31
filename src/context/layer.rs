@@ -234,16 +234,28 @@ pub fn check_context_layer(
         if let Ok(raw) = std::fs::read_to_string(&ctx_path) {
             report.lines = raw.lines().count();
             report.approx_tokens = approx_tokens(&raw);
-            if report.lines > cfg.max_lines {
+            let line_hard_limit = cfg.max_lines.saturating_mul(120) / 100;
+            let token_hard_limit = cfg.max_tokens.saturating_mul(120) / 100;
+            if report.lines > line_hard_limit {
                 report.errors.push(format!(
-                    "`{}` has {} lines (max_lines = {}). Move details to rule files or ADRs.",
-                    cfg.file, report.lines, cfg.max_lines
+                    "`{}` has {} lines (max_lines = {}, hard limit = {}). Move details to rule files or ADRs.",
+                    cfg.file, report.lines, cfg.max_lines, line_hard_limit
+                ));
+            } else if report.lines > cfg.max_lines {
+                report.warnings.push(format!(
+                    "`{}` has {} lines (max_lines = {}, soft warning up to {}). Consider moving details to ADRs.",
+                    cfg.file, report.lines, cfg.max_lines, line_hard_limit
                 ));
             }
-            if report.approx_tokens > cfg.max_tokens {
+            if report.approx_tokens > token_hard_limit {
                 report.errors.push(format!(
-                    "`{}` is ~{} tokens (max_tokens = {}). Compact it to keep prompts fast.",
-                    cfg.file, report.approx_tokens, cfg.max_tokens
+                    "`{}` is ~{} tokens (max_tokens = {}, hard limit = {}). Compact it to keep prompts fast.",
+                    cfg.file, report.approx_tokens, cfg.max_tokens, token_hard_limit
+                ));
+            } else if report.approx_tokens > cfg.max_tokens {
+                report.warnings.push(format!(
+                    "`{}` is ~{} tokens (max_tokens = {}, soft warning up to {}). Consider compacting or moving details to ADRs.",
+                    cfg.file, report.approx_tokens, cfg.max_tokens, token_hard_limit
                 ));
             }
         }
@@ -630,5 +642,63 @@ mod tests {
         );
         assert!(first.ends_with("First dynamic goal"));
         assert!(second.ends_with("Second completely different goal"));
+    }
+
+    #[test]
+    fn check_context_layer_uses_twenty_percent_soft_warning_band() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let cfg = ContextConfig {
+            max_lines: 10,
+            max_tokens: 100,
+            ..ContextConfig::default()
+        };
+
+        // 11 lines (<= 12 hard limit) and ~110 tokens (<= 120 hard limit) -> warnings only.
+        let warn_body = (0..11)
+            .map(|i| format!("line-{i:02} {}", "x".repeat(31)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(repo.join("CONTEXT.md"), warn_body).unwrap();
+        let warn_report = check_context_layer(repo, &cfg, &[]);
+        assert!(warn_report.is_ok(), "soft band should not fail check");
+        assert!(
+            warn_report.warnings.len() >= 2,
+            "expected line and token warnings"
+        );
+
+        // 13 lines (> 12) and > 120 tokens -> hard errors.
+        let err_body = (0..13)
+            .map(|i| format!("line-{i:02} {}", "x".repeat(35)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(repo.join("CONTEXT.md"), err_body).unwrap();
+        let err_report = check_context_layer(repo, &cfg, &[]);
+        assert!(!err_report.is_ok(), "exceeding +20% hard limit must fail");
+        assert!(
+            err_report.errors.len() >= 2,
+            "expected line and token errors"
+        );
+    }
+
+    #[test]
+    fn load_context_index_respects_profile_max_context_tokens_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let content = "a".repeat(800);
+        std::fs::write(repo.join("CONTEXT.md"), &content).unwrap();
+
+        let base = ContextConfig {
+            max_tokens: 50,
+            ..ContextConfig::default()
+        };
+        let base_rendered = load_context_index(repo, &base).unwrap();
+        let widened = base.with_profile_cap(Some(200));
+        let widened_rendered = load_context_index(repo, &widened).unwrap();
+        assert!(widened_rendered.len() > base_rendered.len());
+
+        let tightened = base.with_profile_cap(Some(20));
+        let tightened_rendered = load_context_index(repo, &tightened).unwrap();
+        assert!(tightened_rendered.len() < base_rendered.len());
     }
 }

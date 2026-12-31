@@ -35,8 +35,11 @@ pub async fn run(
         ))
     );
     let q_template = load_prompt("craft_questions")?;
-    let q_prompt =
-        render_prompt_with_context(&cwd, &resolved.project.context, &q_template, None, &idea).await;
+    let ctx_cfg = resolved
+        .project
+        .context
+        .with_profile_cap(resolved.active_profile.max_context_tokens);
+    let q_prompt = render_prompt_with_context(&cwd, &ctx_cfg, &q_template, None, &idea).await;
     let questions = run_readonly_prompt(&router, &cwd, q_prompt, timeout_sec).await?;
     println!(
         "\n{}",

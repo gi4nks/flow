@@ -235,6 +235,10 @@ pub fn context_options_from(cfg: &ResolvedConfig) -> ContextOptions {
         .active_profile
         .max_chars_per_file
         .or(budget.map(|b| b.max_chars_per_file));
+    let mut project_config = cfg.project.clone();
+    project_config.context = project_config
+        .context
+        .with_profile_cap(cfg.active_profile.max_context_tokens);
     ContextOptions {
         max_prompt_tokens,
         max_files_per_step,
@@ -243,7 +247,7 @@ pub fn context_options_from(cfg: &ResolvedConfig) -> ContextOptions {
         pinned_skills: cfg.project.pinned_skills.clone(),
         skills_root: default_skills_root(),
         hooks: cfg.global.hooks.clone(),
-        project_config: cfg.project.clone(),
+        project_config,
         project_name: cfg.project_name.clone(),
         step_thinking: cfg.active_profile.step_thinking.clone(),
         bump: None,

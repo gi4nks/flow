@@ -138,8 +138,11 @@ pub async fn run_with_options(
     apply_profile_override(&mut resolved, profile)?;
     let router = PhaseRouter::from_config(&resolved)?;
     let template = load_prompt(if graph { "analyze_graph" } else { "analyze" })?;
-    let prompt =
-        render_prompt_with_context(cwd, &resolved.project.context, &template, None, &query).await;
+    let ctx_cfg = resolved
+        .project
+        .context
+        .with_profile_cap(resolved.active_profile.max_context_tokens);
+    let prompt = render_prompt_with_context(cwd, &ctx_cfg, &template, None, &query).await;
 
     // Graph mode keeps stdout strictly machine-readable (pure JSON), so banners,
     // status lines and the topological order summary go to stderr instead.
