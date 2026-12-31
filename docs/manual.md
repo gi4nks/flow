@@ -33,6 +33,8 @@ See the [README](../README.md) for a quickstart guide with Ollama and common fir
 
 `flow` separates **global configuration** (providers, profiles, workflows, hooks, state DB) from **project configuration** (`.flow.toml` in each repository).
 
+See the [Hardware-Adaptive Execution & Configuration Guide](hardware-and-configuration.md) for hardware-tuned presets (M1 Max 64 GB vs Mac mini M4 16 GB), adaptive context budgets, and operational troubleshooting.
+
 ### Config file precedence
 `flow` resolves the global configuration file in this order:
 1. `FLOW_CONFIG` environment variable (if set and non-empty; legacy `PI_FLOW_CONFIG` is checked next as a fallback)
