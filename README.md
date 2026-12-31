@@ -159,5 +159,6 @@ Real excerpt from [`docs/specs/2026-12-20-04-add-a-unit-test-in-tests-config-tes
 ## Documentation & Release
 
 - [docs/manual.md](docs/manual.md) — full user manual and configuration reference.
+- [docs/hardware-and-configuration.md](docs/hardware-and-configuration.md) — hardware-adaptive execution, M1 Max vs Mac mini M4 sizing presets, and troubleshooting.
 - [CHANGELOG.md](CHANGELOG.md) — release history (`make version`, `make release-dry-run`, `make release-patch|minor|major|auto`, `make package`).
 - Licensed under [MIT](LICENSE).
