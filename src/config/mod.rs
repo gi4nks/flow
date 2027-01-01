@@ -125,6 +125,12 @@ pub struct ProviderConfig {
     pub timeout_sec: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_prompt: Option<bool>,
+    /// Optional concurrency cap for `flow queue run --slots N` (ADR 026).
+    /// Jobs sharing the same normalized `base_url` endpoint share one bucket;
+    /// set `1` on single-call local Metal servers (e.g. Strata) so cloud jobs
+    /// can run in parallel without ever overlapping local inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_jobs: Option<usize>,
 }
 
 impl Default for ProviderConfig {
@@ -148,6 +154,7 @@ impl ProviderConfig {
             reasoning_effort: "low".to_string(),
             timeout_sec: 0,
             cache_prompt: None,
+            max_concurrent_jobs: None,
         }
     }
 }
@@ -754,6 +761,11 @@ pub fn resolve_routing_for_run(
         .to_string();
 
     apply_routing_target(resolved, &target)?;
+    // An explicit `--tier` override fixes the tier for the whole run (do not let
+    // Post-PLAN auto-refinement silently flip it back).
+    if tier_override.is_some() {
+        resolved.project.profile = Some(target.clone());
+    }
     Ok(Some(RoutingDecision {
         tier,
         target,

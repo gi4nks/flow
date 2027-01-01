@@ -39,4 +39,4 @@
 ## ADR Index (docs/adr/)
 - 001 Dogfood flow/context; 002 single-binary Rust; 003 fail-closed verify; 004 routing (superseded by 010); 005 Context Layer; 006 dynamic budget; 007 `UsageAdapter`/SQLite; 008 benchmark manifest; 009 hooks.
 - 010 Profiles/workflows/providers; 011 `ToolAccess`/`RunControlState`; 012 CLI/Engine split; 013 raw ANSI logs; 014 parallel slots; 015 auto SemVer; 016 spec artifact pointer.
-- 017 Read-only `flow stats`; 018 job dependencies (schema 6); 019 `flow analyze --graph`; 020 `render_prompt_with_context`; 021 prompt KV-cache invariants; 022 `ReadLedger`; 023 guardrails, budgets, compaction, post-PLAN re-split; 024 hardware-adaptive execution and warm step sessions.
+- 017 Read-only `flow stats`; 018 job dependencies (schema 6); 019 `flow analyze --graph`; 020 `render_prompt_with_context`; 021 prompt KV-cache invariants; 022 `ReadLedger`; 023 guardrails, budgets, compaction, post-PLAN re-split; 024 hardware-adaptive execution and warm step sessions; 025 complexity-tier routing (`[routing]`, `profile = "auto"`, `--tier`, `plan_thinking`); 026 per-provider queue concurrency limits (`max_concurrent_jobs` bucketed by `base_url`).

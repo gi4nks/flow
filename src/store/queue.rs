@@ -376,6 +376,20 @@ impl RunStore {
         &self,
         exclude_repos: &HashSet<String>,
     ) -> Result<Option<QueueJob>, FlowError> {
+        self.claim_next_pending_job_where(exclude_repos, |_| true)
+    }
+
+    /// Atomically claims the oldest eligible pending job that passes `can_claim`
+    /// (used by the parallel queue coordinator to enforce per-provider
+    /// `max_concurrent_jobs` caps alongside per-repo exclusivity, ADR 026).
+    pub fn claim_next_pending_job_where<F>(
+        &self,
+        exclude_repos: &HashSet<String>,
+        mut can_claim: F,
+    ) -> Result<Option<QueueJob>, FlowError>
+    where
+        F: FnMut(&QueueJob) -> bool,
+    {
         let now = Utc::now().to_rfc3339();
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -408,7 +422,7 @@ impl RunStore {
                     break;
                 }
             }
-            if !eligible {
+            if !eligible || !can_claim(&job) {
                 continue;
             }
             let changed = tx

@@ -1,15 +1,19 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
-use crate::config::{expand_tilde, load_resolved_config};
+use crate::config::{
+    apply_profile_override, apply_workflow_override, expand_tilde, load_resolved_config,
+    resolve_routing_for_run, RoutingTier,
+};
 use crate::error::FlowError;
 use crate::store::{parse_depends_on_ids, QueueJob, RunStore};
 use crate::ui::{color, format_startup_header};
@@ -546,7 +550,7 @@ pub fn run_queue_with_options(
     let store = RunStore::open(&db_path)?;
     let exe = std::env::current_exe()
         .map_err(|e| FlowError::Runner(format!("failed to resolve current executable: {e}")))?;
-    run_queue_with_exe_options(
+    run_queue_with_exe_and_config(
         &store,
         &state_dir,
         &exe,
@@ -555,6 +559,7 @@ pub fn run_queue_with_options(
         quiet,
         job_timeout_secs,
         slots,
+        global_path,
     )
 }
 
@@ -568,6 +573,32 @@ pub fn run_queue_with_exe_options(
     quiet: bool,
     job_timeout_secs: u64,
     slots: usize,
+) -> Result<(), FlowError> {
+    let default_global = crate::config::default_global_config_path();
+    run_queue_with_exe_and_config(
+        store,
+        state_dir,
+        exe,
+        watch,
+        stop_on_fail,
+        quiet,
+        job_timeout_secs,
+        slots,
+        default_global.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_queue_with_exe_and_config(
+    store: &RunStore,
+    state_dir: &Path,
+    exe: &Path,
+    watch: bool,
+    stop_on_fail: bool,
+    quiet: bool,
+    job_timeout_secs: u64,
+    slots: usize,
+    global_path: Option<&Path>,
 ) -> Result<(), FlowError> {
     if slots == 0 {
         return Err(FlowError::Usage("slots must be at least 1".into()));
@@ -603,6 +634,7 @@ pub fn run_queue_with_exe_options(
         quiet,
         job_timeout_secs,
         slots,
+        global_path,
     )
 }
 
@@ -654,10 +686,102 @@ fn run_queue_sequential(
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JobConcurrencyBucket {
+    key: String,
+    limit: usize,
+}
+
+/// Inspects a pending job's raw CLI args + repository `.flow.toml` + global config
+/// to determine whether its target provider declares `max_concurrent_jobs` (ADR 026).
+///
+/// Providers sharing the same normalized `base_url` (e.g. `aristotele`,
+/// `aristotele-nemochonk`, `aristotele-qwen4`) share one concurrency bucket so
+/// single-GPU local servers never receive overlapping jobs even when `--slots > 1`.
+fn resolve_job_concurrency_bucket(
+    job: &QueueJob,
+    global_path: Option<&Path>,
+) -> Option<JobConcurrencyBucket> {
+    let args: Vec<String> = serde_json::from_str(&job.args_json).unwrap_or_default();
+    let mut workflow_arg: Option<String> = None;
+    let mut profile_arg: Option<String> = None;
+    let mut tier_arg: Option<RoutingTier> = None;
+    let mut idx = 0;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if (a == "-w" || a == "--workflow") && idx + 1 < args.len() {
+            workflow_arg = Some(args[idx + 1].clone());
+            idx += 2;
+        } else if let Some(val) = a.strip_prefix("--workflow=") {
+            workflow_arg = Some(val.to_string());
+            idx += 1;
+        } else if a == "--profile" && idx + 1 < args.len() {
+            profile_arg = Some(args[idx + 1].clone());
+            idx += 2;
+        } else if let Some(val) = a.strip_prefix("--profile=") {
+            profile_arg = Some(val.to_string());
+            idx += 1;
+        } else if a == "--tier" && idx + 1 < args.len() {
+            tier_arg = RoutingTier::from_str(&args[idx + 1]).ok();
+            idx += 2;
+        } else if let Some(val) = a.strip_prefix("--tier=") {
+            tier_arg = RoutingTier::from_str(val).ok();
+            idx += 1;
+        } else {
+            idx += 1;
+        }
+    }
+
+    let mut resolved = load_resolved_config(global_path, Path::new(&job.repo_path)).ok()?;
+    let _ = apply_workflow_override(&mut resolved, workflow_arg.clone());
+    let _ = apply_profile_override(&mut resolved, profile_arg.clone());
+    let goal = goal_from_args(&args);
+    let _ = resolve_routing_for_run(
+        &mut resolved,
+        tier_arg,
+        Some(goal.as_str()),
+        profile_arg.as_deref(),
+        workflow_arg.as_deref(),
+    );
+
+    let mut candidate_runners = vec![resolved.active_profile.runner_spec()];
+    if let Some(wf) = &resolved.active_workflow {
+        if let Some(plan_prof) = resolved.global.profiles.get(&wf.plan) {
+            candidate_runners.push(plan_prof.runner_spec());
+        }
+    }
+
+    for runner in candidate_runners {
+        let Some(provider_name) = runner.strip_prefix("native:") else {
+            continue;
+        };
+        let Some(provider) = resolved.global.providers.get(provider_name) else {
+            continue;
+        };
+        let Some(raw_limit) = provider.max_concurrent_jobs else {
+            continue;
+        };
+        let limit = raw_limit.max(1);
+        let normalized_url = provider
+            .base_url
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let key = if normalized_url.is_empty() {
+            format!("native:{provider_name}")
+        } else {
+            normalized_url
+        };
+        return Some(JobConcurrencyBucket { key, limit });
+    }
+    None
+}
+
 #[derive(Default)]
 struct SlotState {
     in_flight_repos: HashSet<String>,
     failed_repos: HashSet<String>,
+    in_flight_buckets: HashMap<String, usize>,
 }
 
 impl SlotState {
@@ -666,21 +790,45 @@ impl SlotState {
         excluded.extend(self.in_flight_repos.iter().cloned());
         excluded
     }
+
+    fn bucket_has_capacity(&self, bucket: &JobConcurrencyBucket) -> bool {
+        self.in_flight_buckets
+            .get(&bucket.key)
+            .copied()
+            .unwrap_or(0)
+            < bucket.limit
+    }
+
+    fn acquire_bucket(&mut self, key: &str) {
+        *self.in_flight_buckets.entry(key.to_string()).or_insert(0) += 1;
+    }
+
+    fn release_bucket(&mut self, key: &str) {
+        if let Some(count) = self.in_flight_buckets.get_mut(key) {
+            if *count <= 1 {
+                self.in_flight_buckets.remove(key);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
 }
 
-/// Ensures an in-flight repository slot is always released, even on panic.
+/// Ensures an in-flight repository slot and its provider concurrency bucket are
+/// always released, even on panic.
 struct InFlightRepoGuard {
     state: Arc<Mutex<SlotState>>,
     repo_path: String,
+    bucket_key: Option<String>,
 }
 
 impl Drop for InFlightRepoGuard {
     fn drop(&mut self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .in_flight_repos
-            .remove(&self.repo_path);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.in_flight_repos.remove(&self.repo_path);
+        if let Some(key) = self.bucket_key.as_deref() {
+            guard.release_bucket(key);
+        }
     }
 }
 
@@ -736,6 +884,7 @@ fn run_queue_parallel(
     quiet: bool,
     job_timeout_secs: u64,
     slots: usize,
+    global_path: Option<&Path>,
 ) -> Result<(), FlowError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -764,7 +913,22 @@ fn run_queue_parallel(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .excluded_repos();
-            let Some(job) = store.claim_next_pending_job(&excluded)? else {
+            let mut claimed_bucket: Option<String> = None;
+            let Some(job) = store.claim_next_pending_job_where(&excluded, |candidate| {
+                let Some(bucket) = resolve_job_concurrency_bucket(candidate, global_path) else {
+                    claimed_bucket = None;
+                    return true;
+                };
+                let ok = state
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .bucket_has_capacity(&bucket);
+                if ok {
+                    claimed_bucket = Some(bucket.key);
+                }
+                ok
+            })?
+            else {
                 drop(permit);
                 drain_finished_slot_tasks(&mut handles, &mut first_error).await;
                 if watch {
@@ -795,16 +959,19 @@ fn run_queue_parallel(
             };
 
             poll_interval = WATCH_POLL_INITIAL;
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .in_flight_repos
-                .insert(job.repo_path.clone());
+            {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.in_flight_repos.insert(job.repo_path.clone());
+                if let Some(key) = claimed_bucket.as_deref() {
+                    guard.acquire_bucket(key);
+                }
+            }
 
             let worker_store = store.clone();
             let worker_state = state.clone();
             let logs_dir = logs_dir.to_path_buf();
             let exe = exe.to_path_buf();
+            let bucket_key = claimed_bucket;
             handles.push(tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let job_id = job.id;
@@ -812,6 +979,7 @@ fn run_queue_parallel(
                 let _repo_guard = InFlightRepoGuard {
                     state: worker_state.clone(),
                     repo_path: repo_path.clone(),
+                    bucket_key,
                 };
                 let outcome = execute_claimed_job(
                     &worker_store,
@@ -2460,10 +2628,15 @@ mod tests {
             .insert("/tmp/repo-x".into());
 
         let state_clone = state.clone();
+        state
+            .lock()
+            .unwrap()
+            .acquire_bucket("http://192.168.1.153:8080/v1");
         let res = std::panic::catch_unwind(move || {
             let _guard = InFlightRepoGuard {
                 state: state_clone,
                 repo_path: "/tmp/repo-x".into(),
+                bucket_key: Some("http://192.168.1.153:8080/v1".into()),
             };
             panic!("simulated slot panic");
         });
@@ -2473,6 +2646,114 @@ mod tests {
             .unwrap()
             .in_flight_repos
             .contains("/tmp/repo-x"));
+        assert!(!state
+            .lock()
+            .unwrap()
+            .in_flight_buckets
+            .contains_key("http://192.168.1.153:8080/v1"));
+    }
+
+    #[test]
+    fn provider_concurrency_bucket_serializes_same_host_and_allows_cloud_parallel() {
+        let dir = TempDir::new().unwrap();
+        let global_path = dir.path().join("config.toml");
+        fs::write(
+            &global_path,
+            r#"
+[providers.aristotele-a]
+type = "openai-compat"
+base_url = "http://192.168.1.153:8080/v1/"
+model = "m1"
+max_concurrent_jobs = 1
+
+[providers.aristotele-b]
+type = "openai-compat"
+base_url = "http://192.168.1.153:8080/v1"
+model = "m2"
+max_concurrent_jobs = 1
+
+[profiles.local-fast]
+runner = "native:aristotele-a"
+
+[profiles.local-a]
+runner = "native:aristotele-a"
+
+[profiles.local-b]
+runner = "native:aristotele-b"
+
+[profiles.cloud]
+runner = "opencode"
+"#,
+        )
+        .unwrap();
+
+        let repo_a = dir.path().join("repo-a");
+        let repo_b = dir.path().join("repo-b");
+        let repo_c = dir.path().join("repo-c");
+        fs::create_dir_all(&repo_a).unwrap();
+        fs::create_dir_all(&repo_b).unwrap();
+        fs::create_dir_all(&repo_c).unwrap();
+
+        let store = RunStore::open(&dir.path().join("runs.db")).unwrap();
+        let j1 = store
+            .enqueue_job(
+                repo_a.to_str().unwrap(),
+                r#"["--profile","local-a","goal 1"]"#,
+            )
+            .unwrap();
+        let j2 = store
+            .enqueue_job(
+                repo_b.to_str().unwrap(),
+                r#"["--profile","local-b","goal 2"]"#,
+            )
+            .unwrap();
+        let j3 = store
+            .enqueue_job(
+                repo_c.to_str().unwrap(),
+                r#"["--profile","cloud","goal 3"]"#,
+            )
+            .unwrap();
+
+        let mut slot_state = SlotState::default();
+        // Claim job 1 (local-a -> aristotele host bucket, limit=1).
+        let first = store
+            .claim_next_pending_job_where(&HashSet::new(), |cand| {
+                resolve_job_concurrency_bucket(cand, Some(&global_path))
+                    .map(|b| slot_state.bucket_has_capacity(&b))
+                    .unwrap_or(true)
+            })
+            .unwrap()
+            .expect("claim j1");
+        assert_eq!(first.id, j1);
+        let b1 = resolve_job_concurrency_bucket(&first, Some(&global_path)).unwrap();
+        assert_eq!(b1.key, "http://192.168.1.153:8080/v1");
+        slot_state.in_flight_repos.insert(first.repo_path.clone());
+        slot_state.acquire_bucket(&b1.key);
+
+        // Next claim must SKIP j2 (different provider name, SAME host URL!) and claim j3 (cloud).
+        let excluded = slot_state.excluded_repos();
+        let second = store
+            .claim_next_pending_job_where(&excluded, |cand| {
+                resolve_job_concurrency_bucket(cand, Some(&global_path))
+                    .map(|b| slot_state.bucket_has_capacity(&b))
+                    .unwrap_or(true)
+            })
+            .unwrap()
+            .expect("claim j3 over j2");
+        assert_eq!(second.id, j3);
+        assert_eq!(store.get_queue_job(j2).unwrap().unwrap().status, "pending");
+
+        // Releasing bucket allows j2 to be claimed immediately.
+        slot_state.release_bucket(&b1.key);
+        let third = store
+            .claim_next_pending_job_where(&excluded, |cand| {
+                resolve_job_concurrency_bucket(cand, Some(&global_path))
+                    .map(|b| slot_state.bucket_has_capacity(&b))
+                    .unwrap_or(true)
+            })
+            .unwrap()
+            .expect("claim j2 after release");
+        assert_eq!(third.id, j2);
     }
 
     #[test]

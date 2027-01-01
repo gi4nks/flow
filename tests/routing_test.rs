@@ -113,6 +113,7 @@ fn auto_profile_routes_by_goal_and_respects_min_tier_and_overrides() {
     .expect("routing decision");
     assert_eq!(d_tier.tier, RoutingTier::Fast);
     assert_eq!(r_tier.active_profile_name, "turbo");
+    assert!(!context_options_from(&r_tier).auto_step_refinement);
 
     // Explicit concrete --profile overrides auto routing completely
     let mut r_explicit = load_resolved_config(Some(&global_path), dir.path()).unwrap();
