@@ -574,7 +574,6 @@ pub fn run_queue_with_exe_options(
     job_timeout_secs: u64,
     slots: usize,
 ) -> Result<(), FlowError> {
-    let default_global = crate::config::default_global_config_path();
     run_queue_with_exe_and_config(
         store,
         state_dir,
@@ -584,7 +583,7 @@ pub fn run_queue_with_exe_options(
         quiet,
         job_timeout_secs,
         slots,
-        default_global.as_deref(),
+        None,
     )
 }
 
@@ -2503,7 +2502,7 @@ mod tests {
         let id_a = enqueue_in_store_default(&store, &repo_a, &["-c".into(), script_a]).unwrap();
         let id_b = enqueue_in_store_default(&store, &repo_b, &["-c".into(), script_b]).unwrap();
 
-        run_queue_with_exe_options(
+        run_queue_with_exe_and_config(
             &store,
             dir.path(),
             Path::new("/bin/sh"),
@@ -2512,6 +2511,7 @@ mod tests {
             true,
             0,
             2,
+            None,
         )
         .unwrap();
 
@@ -2550,7 +2550,7 @@ mod tests {
         let second =
             enqueue_in_store_default(&store, &repo, &["-c".into(), script_second]).unwrap();
 
-        run_queue_with_exe_options(
+        run_queue_with_exe_and_config(
             &store,
             dir.path(),
             Path::new("/bin/sh"),
@@ -2559,6 +2559,7 @@ mod tests {
             true,
             0,
             2,
+            None,
         )
         .unwrap();
 

@@ -157,6 +157,11 @@ impl RunControlState {
                     if let Ok(ms) = raw.trim().parse::<u64>() {
                         // Prefer stream-measured ttft when available.
                         if !self.turn_ttft_measured {
+                            // Consume turn_started_at so a subsequent ToolStart
+                            // or non-streaming TextDelta on the same turn (e.g.
+                            // 0-think tool-only turns) cannot double-count TTFT
+                            // via record_ttft().
+                            let _ = self.turn_started_at.take();
                             self.llm_ttft_ms += ms;
                         }
                     }
@@ -523,6 +528,45 @@ mod tests {
             hint: Some("src/lib.rs".into()),
         });
         assert!(s.turn_ttft_measured);
+    }
+
+    #[test]
+    fn runner_reported_ttft_prevents_tool_start_double_count() {
+        // Reproduces 0-think tool-only turns (e.g. nemochonk-turbo):
+        // TurnStart -> SSE tool_calls (no Thinking/TextDelta) -> Info("llm_ttft_ms=...")
+        // -> ToolStart. Previously turn_started_at was left armed, so ToolStart added
+        // the full turn duration a second time (~1.8x llm_total_ms).
+        let mut s = RunControlState::default();
+        let phase_started = Instant::now();
+
+        for _ in 0..3 {
+            s.on_event(&RunEvent::TurnStart);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            s.on_event(&RunEvent::Info("llm_ttft_ms=10".into()));
+            // Subsequent ToolStart / non-streaming TextDelta must NOT add another TTFT sample.
+            s.on_event(&RunEvent::ToolStart {
+                tool: "read_file".into(),
+                hint: Some("src/lib.rs".into()),
+            });
+            s.on_event(&RunEvent::TextDelta("done".into()));
+            s.on_event(&RunEvent::ToolEnd {
+                tool: "read_file".into(),
+                is_error: false,
+                message: None,
+            });
+        }
+
+        let phase_total_ms = phase_started.elapsed().as_millis() as u64;
+        assert_eq!(
+            s.llm_ttft_ms, 30,
+            "must count runner TTFT exactly once per turn"
+        );
+        assert!(
+            s.llm_ttft_ms <= phase_total_ms,
+            "summed ttft ({}) must never exceed phase total ({})",
+            s.llm_ttft_ms,
+            phase_total_ms
+        );
     }
 
     #[test]
